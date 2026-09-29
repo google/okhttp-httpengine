@@ -2,7 +2,7 @@ apply plugin: 'com.android.application'
 
 android {
   namespace 'com.google.net.cronet.testing.testapp'
-  testNamespace 'com.google.net.cronet.okhttptransport'
+  testNamespace 'com.google.net.okhttphttpengine'
   compileSdk 37
 
   defaultConfig {
@@ -19,7 +19,7 @@ android {
 
     androidTest {
       java.srcDirs = ['../../javatests']
-      manifest.srcFile '../../javatests/com/google/net/cronet/okhttptransport/InstrumentationTestManifest.xml'
+      manifest.srcFile '../../javatests/com/google/net/okhttphttpengine/InstrumentationTestManifest.xml'
       res.srcDirs = ['../../java/com/google/net/cronet/testing/testapp/res']
     }
   }

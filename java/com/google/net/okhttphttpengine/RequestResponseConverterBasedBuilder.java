@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-package com.google.net.cronet.okhttptransport;
+package com.google.net.okhttphttpengine;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkNotNull;

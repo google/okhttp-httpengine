@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-package com.google.net.cronet.okhttptransport;
+package com.google.net.okhttphttpengine;
 
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
 

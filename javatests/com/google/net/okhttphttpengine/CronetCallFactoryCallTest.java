@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-package com.google.net.cronet.okhttptransport;
+package com.google.net.okhttphttpengine;
 
 import androidx.test.ext.junit.runners.AndroidJUnit4;
 import com.google.net.cronet.testing.CronetEngineTestAppRule;

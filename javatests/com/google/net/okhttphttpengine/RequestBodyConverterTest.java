@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-package com.google.net.cronet.okhttptransport;
+package com.google.net.okhttphttpengine;
 
 import static com.google.common.truth.Truth.assertThat;
 import static org.junit.Assert.assertThrows;
@@ -22,8 +22,8 @@ import static org.junit.Assert.assertThrows;
 import androidx.test.ext.junit.runners.AndroidJUnit4;
 import com.google.common.util.concurrent.SettableFuture;
 import com.google.common.util.concurrent.Uninterruptibles;
-import com.google.net.cronet.okhttptransport.RequestBodyConverterImpl.InMemoryRequestBodyConverter;
-import com.google.net.cronet.okhttptransport.RequestBodyConverterImpl.StreamingRequestBodyConverter;
+import com.google.net.okhttphttpengine.RequestBodyConverterImpl.InMemoryRequestBodyConverter;
+import com.google.net.okhttphttpengine.RequestBodyConverterImpl.StreamingRequestBodyConverter;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.concurrent.ExecutionException;

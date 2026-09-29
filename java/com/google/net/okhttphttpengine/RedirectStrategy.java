@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-package com.google.net.cronet.okhttptransport;
+package com.google.net.okhttphttpengine;
 
 /** Defines a redirect strategy for the Cronet OkHttp transport layer. */
 public abstract class RedirectStrategy {

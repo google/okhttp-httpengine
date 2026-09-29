@@ -21,9 +21,7 @@ import android.os.Bundle;
 import androidx.annotation.VisibleForTesting;
 import org.chromium.net.CronetEngine;
 
-/**
- * Entry point for the test application.
- */
+/** Entry point for the test application. */
 public final class MainActivity extends Activity {
 
   private CronetEngine cronetEngine;

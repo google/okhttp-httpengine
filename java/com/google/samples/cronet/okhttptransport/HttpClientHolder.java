@@ -22,7 +22,7 @@ import android.content.Context;
 import android.util.Log;
 import com.google.android.gms.net.CronetProviderInstaller;
 import com.google.android.gms.tasks.Task;
-import com.google.net.cronet.okhttptransport.CronetInterceptor;
+import com.google.net.okhttphttpengine.CronetInterceptor;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import javax.annotation.Nullable;

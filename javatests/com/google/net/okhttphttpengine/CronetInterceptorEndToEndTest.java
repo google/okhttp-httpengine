@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-package com.google.net.cronet.okhttptransport;
+package com.google.net.okhttphttpengine;
 
 import static com.google.common.truth.Truth.assertThat;
 import static java.nio.charset.StandardCharsets.UTF_8;
@@ -53,8 +53,7 @@ public class CronetInterceptorEndToEndTest {
 
   // 2 MiB
   private static final byte[] BODY_CONTENT =
-      Strings.repeat("*Long body part, 32 bytes each* ", 2048 * 1024 / 32)
-          .getBytes(UTF_8);
+      Strings.repeat("*Long body part, 32 bytes each* ", 2048 * 1024 / 32).getBytes(UTF_8);
 
   private static final Dispatcher ECHO_RESPONSE_DISPATCHER =
       new Dispatcher() {

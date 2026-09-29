@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-package com.google.net.cronet.okhttptransport;
+package com.google.net.okhttphttpengine;
 
 import static com.google.common.truth.Truth.assertThat;
 import static java.nio.charset.StandardCharsets.UTF_8;
@@ -92,8 +92,7 @@ public class ResponseConverterTest {
           }
         };
 
-    mockRequestCallback =
-        createMockCallback(responseInfo, createGoogleComBodySource());
+    mockRequestCallback = createMockCallback(responseInfo, createGoogleComBodySource());
 
     Response actualResponse = underTest.toResponse(GOOGLE_COM_REQUEST, mockRequestCallback);
 
@@ -113,8 +112,7 @@ public class ResponseConverterTest {
           }
         };
 
-    mockRequestCallback =
-        createMockCallback(responseInfo, createGoogleComBodySource());
+    mockRequestCallback = createMockCallback(responseInfo, createGoogleComBodySource());
 
     Response actualResponse = underTest.toResponse(GOOGLE_COM_REQUEST, mockRequestCallback);
 
