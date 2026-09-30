@@ -21,6 +21,7 @@ import static com.google.common.base.Preconditions.checkNotNull;
 import static com.google.common.base.Preconditions.checkState;
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
 
+import android.net.http.HttpEngine;
 import android.util.Log;
 import com.google.common.util.concurrent.FutureCallback;
 import com.google.common.util.concurrent.Futures;
@@ -39,7 +40,6 @@ import okhttp3.Request;
 import okhttp3.Response;
 import okio.AsyncTimeout;
 import okio.Timeout;
-import org.chromium.net.CronetEngine;
 
 /** A {@link Call.Factory} implementation using Cronet as the transport layer. */
 public final class CronetCallFactory implements Call.Factory {
@@ -69,7 +69,7 @@ public final class CronetCallFactory implements Call.Factory {
     this.callTimeoutMillis = callTimeoutMillis;
   }
 
-  public static Builder newBuilder(CronetEngine cronetEngine) {
+  public static Builder newBuilder(HttpEngine cronetEngine) {
     return new Builder(cronetEngine);
   }
 
@@ -307,7 +307,7 @@ public final class CronetCallFactory implements Call.Factory {
     private int callTimeoutMillis = 0; // No timeout
     private ExecutorService callbackExecutorService = null;
 
-    Builder(CronetEngine cronetEngine) {
+    Builder(HttpEngine cronetEngine) {
       super(cronetEngine, CronetCallFactory.Builder.class);
     }
 

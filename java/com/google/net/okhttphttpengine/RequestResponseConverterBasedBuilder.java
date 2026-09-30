@@ -19,17 +19,17 @@ package com.google.net.okhttphttpengine;
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkNotNull;
 
+import android.net.http.HttpEngine;
+import android.net.http.UploadDataProvider;
 import java.util.concurrent.Executor;
 import java.util.concurrent.Executors;
-import org.chromium.net.CronetEngine;
-import org.chromium.net.UploadDataProvider;
 
 abstract class RequestResponseConverterBasedBuilder<
     SubBuilderT extends RequestResponseConverterBasedBuilder<?, ? extends ObjectBeingBuiltT>,
     ObjectBeingBuiltT> {
   private static final int DEFAULT_THREAD_POOL_SIZE = 4;
 
-  private final CronetEngine cronetEngine;
+  private final HttpEngine cronetEngine;
   private int uploadDataProviderExecutorSize = DEFAULT_THREAD_POOL_SIZE;
   // Not setting the default straight away to lazy initialize the object if it ends up not being
   // used.
@@ -37,7 +37,7 @@ abstract class RequestResponseConverterBasedBuilder<
   private final SubBuilderT castedThis;
 
   @SuppressWarnings("unchecked") // checked as a precondition
-  RequestResponseConverterBasedBuilder(CronetEngine cronetEngine, Class<SubBuilderT> clazz) {
+  RequestResponseConverterBasedBuilder(HttpEngine cronetEngine, Class<SubBuilderT> clazz) {
     this.cronetEngine = checkNotNull(cronetEngine);
     checkArgument(this.getClass().equals(clazz));
     castedThis = (SubBuilderT) this;
@@ -47,7 +47,7 @@ abstract class RequestResponseConverterBasedBuilder<
    * Sets the size of upload data provider executor. The same executor is used for all upload data
    * providers within the interceptor.
    *
-   * @see org.chromium.net.UrlRequest.Builder#setUploadDataProvider(UploadDataProvider, Executor)
+   * @see android.net.http.UrlRequest.Builder#setUploadDataProvider(UploadDataProvider, Executor)
    */
   public final SubBuilderT setUploadDataProviderExecutorSize(int size) {
     checkArgument(size > 0, "The number of threads must be positive!");

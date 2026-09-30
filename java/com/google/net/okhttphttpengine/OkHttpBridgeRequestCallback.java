@@ -20,6 +20,9 @@ import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
 
+import android.net.http.HttpException;
+import android.net.http.UrlRequest;
+import android.net.http.UrlResponseInfo;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.common.util.concurrent.SettableFuture;
 import java.io.IOException;
@@ -35,9 +38,6 @@ import javax.annotation.Nullable;
 import okio.Buffer;
 import okio.Source;
 import okio.Timeout;
-import org.chromium.net.CronetException;
-import org.chromium.net.UrlRequest;
-import org.chromium.net.UrlResponseInfo;
 
 /**
  * An implementation of Cronet's callback. This is the heart of the bridge and deals with most of
@@ -52,7 +52,7 @@ import org.chromium.net.UrlResponseInfo;
  * request in flight (which is safe to assume), and relies on reasonable fairness of thread
  * scheduling, especially when handling cancellations.
  */
-class OkHttpBridgeRequestCallback extends UrlRequest.Callback {
+class OkHttpBridgeRequestCallback implements UrlRequest.Callback {
 
   /**
    * The byte buffer capacity for reading Cronet response bodies. Each response callback will
@@ -175,7 +175,7 @@ class OkHttpBridgeRequestCallback extends UrlRequest.Callback {
   }
 
   @Override
-  public void onFailed(UrlRequest urlRequest, UrlResponseInfo urlResponseInfo, CronetException e) {
+  public void onFailed(UrlRequest urlRequest, UrlResponseInfo urlResponseInfo, HttpException e) {
     // If this was called before we start reading the body, the exception will
     // propagate in the future providing headers and the body wrapper.
     if (headersFuture.setException(e) && bodySourceFuture.setException(e)) {
@@ -378,9 +378,9 @@ class OkHttpBridgeRequestCallback extends UrlRequest.Callback {
 
   private static class CallbackResult {
     private final CallbackStep callbackStep;
-    @Nullable private final CronetException exception;
+    @Nullable private final HttpException exception;
 
-    private CallbackResult(CallbackStep callbackStep, @Nullable CronetException exception) {
+    private CallbackResult(CallbackStep callbackStep, @Nullable HttpException exception) {
       this.callbackStep = callbackStep;
       this.exception = exception;
     }

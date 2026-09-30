@@ -19,16 +19,16 @@ package com.google.samples.cronet.okhttptransport;
 import static java.util.concurrent.TimeUnit.SECONDS;
 
 import android.content.Context;
+import android.net.http.HttpEngine;
 import android.util.Log;
-import com.google.android.gms.net.CronetProviderInstaller;
 import com.google.android.gms.tasks.Task;
+import com.google.android.gms.tasks.Tasks;
 import com.google.net.okhttphttpengine.CronetInterceptor;
+import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import javax.annotation.Nullable;
 import okhttp3.OkHttpClient;
-import org.chromium.net.CronetEngine;
-import org.chromium.net.CronetProvider;
 
 final class HttpClientHolder {
   private static final String TAG = "HttpClientHolder";
@@ -56,7 +56,7 @@ final class HttpClientHolder {
   }
 
   /**
-   * Attempts to initialize the Cronet transport layer and an OkHttp client using it.
+   * Attempts to initialize the HttpEngine transport layer and an OkHttp client using it.
    *
    * <p>While it's not necessary to invoke this method early on, it's desirable to begin the
    * initialization early in the application's lifecycle process to make the most of performance
@@ -68,29 +68,12 @@ final class HttpClientHolder {
       return asyncInitTask;
     }
     asyncInitTask =
-        CronetProviderInstaller.installProvider(context)
+        Tasks.call(
+                Executors.newSingleThreadExecutor(),
+                () -> setupCronetEngine(new HttpEngine.Builder(context)).build())
             .continueWith(
                 task -> {
-                  // Call to propagate any errors from the first invocation. Don't attempt to
-                  // recover from the error as it involves installing updates or other UX-disturbing
-                  // activities with a lot of friction. We're better off just using plain OkHttp
-                  // in such a case.
-                  task.getResult();
-
-                  for (CronetProvider provider : CronetProvider.getAllProviders(context)) {
-                    // We're not interested in using the fallback, we're better off sticking with
-                    // the default OkHttp client in that case.
-                    if (!provider.isEnabled()
-                        || provider.getName().equals(CronetProvider.PROVIDER_NAME_FALLBACK)) {
-                      continue;
-                    }
-                    return setupCronetEngine(provider.createBuilder()).build();
-                  }
-                  throw new IllegalStateException("No enabled Cronet providers found!");
-                })
-            .continueWith(
-                task -> {
-                  CronetEngine engine = task.getResult();
+                  HttpEngine engine = task.getResult();
 
                   CronetInterceptor cronetInterceptor =
                       CronetInterceptor.newBuilder(engine).build();
@@ -114,15 +97,15 @@ final class HttpClientHolder {
   }
 
   /**
-   * Customizes the Cronet engine parameters in the provided builder.
+   * Customizes the HttpEngine parameters in the provided builder.
    *
    * <p>The application should alter this method to match its needs. For demonstration purposes, we
    * enable Brotli.
    *
    * @return the received parameter for chaining
    */
-  private CronetEngine.Builder setupCronetEngine(CronetEngine.Builder engineBuilder) {
-    return engineBuilder.enableBrotli(true);
+  private HttpEngine.Builder setupCronetEngine(HttpEngine.Builder engineBuilder) {
+    return engineBuilder.setEnableBrotli(true);
   }
 
   /**

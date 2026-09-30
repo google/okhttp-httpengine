@@ -16,6 +16,8 @@
 
 package com.google.net.okhttphttpengine;
 
+import android.net.http.HttpEngine;
+import android.net.http.UrlRequest;
 import android.util.Log;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.common.util.concurrent.MoreExecutors;
@@ -25,8 +27,6 @@ import okhttp3.MediaType;
 import okhttp3.Request;
 import okhttp3.RequestBody;
 import okhttp3.Response;
-import org.chromium.net.CronetEngine;
-import org.chromium.net.UrlRequest;
 
 /** Converts OkHttp requests to Cronet requests. */
 final class RequestResponseConverter {
@@ -35,14 +35,14 @@ final class RequestResponseConverter {
   private static final String CONTENT_TYPE_HEADER_DEFAULT_VALUE = "application/octet-stream";
   private static final String TAG = "CronetTransportForOkHttp";
 
-  private final CronetEngine cronetEngine;
+  private final HttpEngine cronetEngine;
   private final Executor uploadDataProviderExecutor;
   private final ResponseConverter responseConverter;
   private final RequestBodyConverter requestBodyConverter;
   private final RedirectStrategy redirectStrategy;
 
   RequestResponseConverter(
-      CronetEngine cronetEngine,
+      HttpEngine cronetEngine,
       Executor uploadDataProviderExecutor,
       RequestBodyConverter requestBodyConverter,
       ResponseConverter responseConverter,
@@ -83,8 +83,8 @@ final class RequestResponseConverter {
     UrlRequest.Builder builder =
         cronetEngine
             .newUrlRequestBuilder(
-                okHttpRequest.url().toString(), callback, MoreExecutors.directExecutor())
-            .allowDirectExecutor();
+                okHttpRequest.url().toString(), MoreExecutors.directExecutor(), callback)
+            .setDirectExecutorAllowed(true);
 
     builder.setHttpMethod(okHttpRequest.method());
 

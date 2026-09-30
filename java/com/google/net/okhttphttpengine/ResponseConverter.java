@@ -19,6 +19,7 @@ package com.google.net.okhttphttpengine;
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkNotNull;
 
+import android.net.http.UrlResponseInfo;
 import androidx.annotation.NonNull;
 import com.google.common.base.Ascii;
 import com.google.common.base.Splitter;
@@ -44,11 +45,10 @@ import okhttp3.Response;
 import okhttp3.ResponseBody;
 import okio.Okio;
 import okio.Source;
-import org.chromium.net.UrlResponseInfo;
 
 /**
  * Converts Cronet's responses (or, more precisely, its chunks as they come from Cronet's {@link
- * org.chromium.net.UrlRequest.Callback}), to OkHttp's {@link Response}.
+ * android.net.http.UrlRequest.Callback}), to OkHttp's {@link Response}.
  */
 final class ResponseConverter {
   private static final String CONTENT_LENGTH_HEADER_NAME = "Content-Length";
@@ -125,7 +125,7 @@ final class ResponseConverter {
 
     for (String contentEncodingHeaderValue :
         getOrDefault(
-            cronetResponseInfo.getAllHeaders(),
+            cronetResponseInfo.getHeaders().getAsMap(),
             CONTENT_ENCODING_HEADER_NAME,
             Collections.emptyList())) {
       Iterables.addAll(contentEncodingItems, COMMA_SPLITTER.split(contentEncodingHeaderValue));
@@ -163,7 +163,7 @@ final class ResponseConverter {
       responseBuilder.body(responseBody);
     }
 
-    for (Map.Entry<String, String> header : cronetResponseInfo.getAllHeadersAsList()) {
+    for (Map.Entry<String, String> header : cronetResponseInfo.getHeaders().getAsList()) {
       boolean copyHeader = true;
       if (!keepEncodingAffectedHeaders) {
         if (Ascii.equalsIgnoreCase(header.getKey(), CONTENT_LENGTH_HEADER_NAME)
@@ -243,7 +243,7 @@ final class ResponseConverter {
   /** Returns the last header value for the given name, or null if the header isn't present. */
   @Nullable
   private static String getLastHeaderValue(String name, UrlResponseInfo responseInfo) {
-    List<String> headers = responseInfo.getAllHeaders().get(name);
+    List<String> headers = responseInfo.getHeaders().getAsMap().get(name);
     if (headers == null || headers.isEmpty()) {
       return null;
     }

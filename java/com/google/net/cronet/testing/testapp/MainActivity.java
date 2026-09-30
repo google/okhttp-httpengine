@@ -17,14 +17,14 @@
 package com.google.net.cronet.testing.testapp;
 
 import android.app.Activity;
+import android.net.http.HttpEngine;
 import android.os.Bundle;
 import androidx.annotation.VisibleForTesting;
-import org.chromium.net.CronetEngine;
 
 /** Entry point for the test application. */
 public final class MainActivity extends Activity {
 
-  private CronetEngine cronetEngine;
+  private HttpEngine cronetEngine;
 
   @Override
   protected void onCreate(Bundle savedInstanceState) {
@@ -33,11 +33,11 @@ public final class MainActivity extends Activity {
   }
 
   private void initCronetEngine() {
-    cronetEngine = new CronetEngine.Builder(this).enableBrotli(true).build();
+    cronetEngine = new HttpEngine.Builder(this).setEnableBrotli(true).build();
   }
 
   @VisibleForTesting
-  public CronetEngine getCronetEngine() {
+  public HttpEngine getCronetEngine() {
     return cronetEngine;
   }
 }

@@ -18,6 +18,7 @@ package com.google.net.okhttphttpengine;
 
 import static com.google.common.base.Preconditions.checkState;
 
+import android.net.http.UploadDataSink;
 import android.util.Pair;
 import com.google.common.util.concurrent.Futures;
 import com.google.common.util.concurrent.SettableFuture;
@@ -31,12 +32,11 @@ import java.util.concurrent.atomic.AtomicReference;
 import okio.Buffer;
 import okio.Sink;
 import okio.Timeout;
-import org.chromium.net.UploadDataSink;
 
 final class UploadBodyDataBroker implements Sink {
 
   /**
-   * The read request calls to {@link org.chromium.net.UploadDataProvider#read(UploadDataSink,
+   * The read request calls to {@link android.net.http.UploadDataProvider#read(UploadDataSink,
    * ByteBuffer)} associated with this broker that we haven't started handling.
    *
    * <p>We don't expect more than one parallel read call for a single request body provider.

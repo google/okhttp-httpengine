@@ -19,6 +19,8 @@ package com.google.net.okhttphttpengine;
 import static com.google.common.truth.Truth.assertThat;
 import static java.nio.charset.StandardCharsets.UTF_8;
 
+import android.net.http.HeaderBlock;
+import android.net.http.UrlResponseInfo;
 import androidx.test.ext.junit.runners.AndroidJUnit4;
 import com.google.common.base.Supplier;
 import com.google.common.collect.ImmutableList;
@@ -37,7 +39,6 @@ import okhttp3.Request;
 import okhttp3.Response;
 import okio.Buffer;
 import okio.Source;
-import org.chromium.net.UrlResponseInfo;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 
@@ -204,13 +205,18 @@ public class ResponseConverterTest {
     }
 
     @Override
-    public List<Entry<String, String>> getAllHeadersAsList() {
-      return ImmutableList.copyOf(getHeadersMultimap().entries());
-    }
+    public HeaderBlock getHeaders() {
+      return new HeaderBlock() {
+        @Override
+        public List<Entry<String, String>> getAsList() {
+          return ImmutableList.copyOf(getHeadersMultimap().entries());
+        }
 
-    @Override
-    public Map<String, List<String>> getAllHeaders() {
-      return Multimaps.asMap(getHeadersMultimap());
+        @Override
+        public Map<String, List<String>> getAsMap() {
+          return Multimaps.asMap(getHeadersMultimap());
+        }
+      };
     }
 
     private ListMultimap<String, String> getHeadersMultimap() {
@@ -240,11 +246,6 @@ public class ResponseConverterTest {
     @Override
     public String getNegotiatedProtocol() {
       return "h2";
-    }
-
-    @Override
-    public String getProxyServer() {
-      return ":0";
     }
 
     @Override

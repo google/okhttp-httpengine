@@ -19,6 +19,8 @@ package com.google.net.okhttphttpengine;
 import static com.google.common.truth.Truth.assertThat;
 import static org.junit.Assert.assertThrows;
 
+import android.net.http.UploadDataProvider;
+import android.net.http.UploadDataSink;
 import androidx.test.ext.junit.runners.AndroidJUnit4;
 import com.google.common.util.concurrent.SettableFuture;
 import com.google.common.util.concurrent.Uninterruptibles;
@@ -32,8 +34,6 @@ import okhttp3.MediaType;
 import okhttp3.RequestBody;
 import okio.Buffer;
 import okio.BufferedSink;
-import org.chromium.net.UploadDataProvider;
-import org.chromium.net.UploadDataSink;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.Timeout;

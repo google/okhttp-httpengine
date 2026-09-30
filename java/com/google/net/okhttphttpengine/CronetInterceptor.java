@@ -19,6 +19,8 @@ package com.google.net.okhttphttpengine;
 import static com.google.common.base.Preconditions.checkNotNull;
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
 
+import android.net.http.HttpEngine;
+import android.net.http.UrlRequest;
 import android.util.Log;
 import com.google.net.okhttphttpengine.RequestResponseConverter.CronetRequestAndOkHttpResponse;
 import java.io.IOException;
@@ -34,8 +36,6 @@ import okhttp3.Interceptor;
 import okhttp3.Request;
 import okhttp3.Response;
 import okhttp3.ResponseBody;
-import org.chromium.net.CronetEngine;
-import org.chromium.net.UrlRequest;
 
 /**
  * An OkHttp interceptor that redirects HTTP traffic to use Cronet instead of using the OkHttp
@@ -116,7 +116,7 @@ public final class CronetInterceptor implements Interceptor, AutoCloseable {
   }
 
   /** Creates a {@link CronetInterceptor} builder. */
-  public static Builder newBuilder(CronetEngine cronetEngine) {
+  public static Builder newBuilder(HttpEngine cronetEngine) {
     return new Builder(cronetEngine);
   }
 
@@ -129,7 +129,7 @@ public final class CronetInterceptor implements Interceptor, AutoCloseable {
   public static final class Builder
       extends RequestResponseConverterBasedBuilder<Builder, CronetInterceptor> {
 
-    Builder(CronetEngine cronetEngine) {
+    Builder(HttpEngine cronetEngine) {
       super(cronetEngine, Builder.class);
     }
 

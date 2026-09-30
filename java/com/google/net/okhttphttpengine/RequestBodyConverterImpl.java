@@ -18,6 +18,8 @@ package com.google.net.okhttphttpengine;
 
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
 
+import android.net.http.UploadDataProvider;
+import android.net.http.UploadDataSink;
 import androidx.annotation.VisibleForTesting;
 import com.google.common.base.Verify;
 import com.google.common.util.concurrent.FutureCallback;
@@ -37,8 +39,6 @@ import okhttp3.RequestBody;
 import okio.Buffer;
 import okio.BufferedSink;
 import okio.Okio;
-import org.chromium.net.UploadDataProvider;
-import org.chromium.net.UploadDataSink;
 
 final class RequestBodyConverterImpl implements RequestBodyConverter {
 

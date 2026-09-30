@@ -16,21 +16,21 @@
 
 package com.google.net.cronet.testing;
 
+import android.net.http.HttpEngine;
 import android.os.StrictMode;
 import android.os.StrictMode.ThreadPolicy;
 import androidx.test.core.app.ActivityScenario;
 import androidx.test.core.app.ActivityScenario.ActivityAction;
 import com.google.net.cronet.testing.testapp.MainActivity;
-import org.chromium.net.CronetEngine;
 import org.junit.rules.TestRule;
 import org.junit.runner.Description;
 import org.junit.runners.model.Statement;
 
 public final class CronetEngineTestAppRule implements TestRule {
 
-  private CronetEngine engine;
+  private HttpEngine engine;
 
-  public CronetEngine getEngine() {
+  public HttpEngine getEngine() {
     return engine;
   }
 
@@ -73,6 +73,6 @@ public final class CronetEngineTestAppRule implements TestRule {
   }
 
   interface CronetEngineAction {
-    void perform(CronetEngine engine) throws Throwable;
+    void perform(HttpEngine engine) throws Throwable;
   }
 }

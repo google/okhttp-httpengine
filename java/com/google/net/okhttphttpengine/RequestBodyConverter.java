@@ -16,9 +16,9 @@
 
 package com.google.net.okhttphttpengine;
 
+import android.net.http.UploadDataProvider;
 import java.io.IOException;
 import okhttp3.RequestBody;
-import org.chromium.net.UploadDataProvider;
 
 /** An interface for classes converting from OkHttp to Cronet request bodies. */
 interface RequestBodyConverter {
