@@ -55,7 +55,7 @@ CronetProviderInstaller.installProvider(context);
 
 Note that the `installProvider` call is asynchronous. We omit handling of
 failures and synchronization here for brevity - check the
-[sample application provided with the library](java/com/google/samples/cronet/okhttptransport/HttpClientHolder.java)
+[sample application provided with the library](sample/src/main/java/com/google/samples/cronet/okhttptransport/HttpClientHolder.java)
 for an example which is more appropriate for production use.
 
 Finally, you can create a `CronetEngine` instance. Check out the

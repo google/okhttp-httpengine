@@ -10,20 +10,6 @@ android {
     targetSdk 37
   }
 
-  sourceSets {
-    main {
-      java.srcDirs = ['../../java/com/google/net/cronet/testing/testapp']
-      manifest.srcFile '../../java/com/google/net/cronet/testing/testapp/AndroidManifest.xml'
-      res.srcDirs = ['../../java/com/google/net/cronet/testing/testapp/res']
-    }
-
-    androidTest {
-      java.srcDirs = ['../../javatests']
-      manifest.srcFile '../../javatests/com/google/net/okhttphttpengine/InstrumentationTestManifest.xml'
-      res.srcDirs = ['../../java/com/google/net/cronet/testing/testapp/res']
-    }
-  }
-
   buildTypes {
     proguard {
       proguardFiles 'main.pro'

@@ -25,6 +25,7 @@ import androidx.test.filters.SdkSuppress;
 import androidx.test.platform.app.InstrumentationRegistry;
 import com.google.common.io.ByteStreams;
 import com.google.net.cronet.testing.CronetEngineTestAppRule;
+import com.google.net.cronet.testing.testapp.R;
 import java.io.IOException;
 import java.io.InputStream;
 import java.security.KeyFactory;
@@ -158,7 +159,7 @@ public class LargeReadBenchmarkTest {
    */
   @Before
   public void setUpHttps() throws Exception {
-    Context context = InstrumentationRegistry.getInstrumentation().getContext();
+    Context context = InstrumentationRegistry.getInstrumentation().getTargetContext();
 
     final X509Certificate certificate;
     try (InputStream certIs = context.getResources().openRawResource(R.raw.localhost_cert)) {

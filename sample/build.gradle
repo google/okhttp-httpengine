@@ -8,14 +8,6 @@ android {
     minSdk 34
     targetSdk 37
   }
-
-  sourceSets {
-    main {
-      java.srcDirs = ['../../java/com/google/samples/cronet/okhttptransport']
-      manifest.srcFile '../../java/com/google/samples/cronet/okhttptransport/AndroidManifest.xml'
-      res.srcDirs = ['../../java/com/google/samples/cronet/okhttptransport/res']
-    }
-  }
 }
 
 dependencies {
