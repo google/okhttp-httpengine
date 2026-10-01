@@ -1,0 +1,32 @@
+apply plugin: 'com.android.library'
+
+android {
+  namespace 'com.google.net.okhttphttpengine'
+  compileSdk 37
+
+  defaultConfig {
+    minSdk 34
+    targetSdk 37
+  }
+
+  compileOptions {
+    sourceCompatibility JavaVersion.VERSION_17
+    targetCompatibility JavaVersion.VERSION_17
+  }
+
+  sourceSets {
+    main {
+      java.srcDirs = ['../../java/com/google/net/okhttphttpengine']
+      manifest.srcFile '../../java/com/google/net/okhttphttpengine/AndroidManifest.xml'
+    }
+  }
+}
+
+dependencies {
+  implementation 'androidx.annotation:annotation:1.9.1'
+  implementation 'com.google.code.findbugs:jsr305:3.0.2'
+  implementation 'com.google.guava:guava:31.1-android'
+  implementation 'com.squareup.okhttp3:okhttp:5.4.0'
+  implementation 'com.squareup.okio:okio:3.16.4'
+  implementation 'org.jetbrains.kotlin:kotlin-stdlib:2.2.21'
+}

@@ -1,3 +1,6 @@
+include 'library'
+project(':library').projectDir = file('gradle/library')
+
 include 'sample'
 project(':sample').projectDir = file('gradle/sample')
 

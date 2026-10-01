@@ -1,8 +1,5 @@
 // Copyright 2026 Google LLC
 
-// Note this Gradle build script can only build the sample app and test code. It
-// does not build the library itself.
-
 buildscript {
     repositories {
         google()
