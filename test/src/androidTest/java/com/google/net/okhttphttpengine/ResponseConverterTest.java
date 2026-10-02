@@ -236,7 +236,7 @@ public class ResponseConverterTest {
       return Multimaps.unmodifiableListMultimap(multimap);
     }
 
-    void customizeHeadersMultimap(ListMultimap<String, String> multimap) {}
+    void customizeHeadersMultimap(ListMultimap<String, String> unusedMultimap) {}
 
     @Override
     public boolean wasCached() {

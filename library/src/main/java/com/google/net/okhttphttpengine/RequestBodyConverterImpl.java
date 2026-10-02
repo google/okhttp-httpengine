@@ -147,6 +147,10 @@ final class RequestBodyConverterImpl implements RequestBodyConverter {
         }
       }
 
+      // We deliberately interrupt the background body-reading task on timeout so
+      // UploadBodyDataBroker#getPendingCronetRead (which blocks on pendingRead.take()) unblocks
+      // and terminates instead of leaking the executor thread.
+      @SuppressWarnings("Interruption")
       private void readKnownBodyLength(UploadDataSink uploadDataSink, ByteBuffer byteBuffer)
           throws IOException {
         try {
@@ -206,6 +210,7 @@ final class RequestBodyConverterImpl implements RequestBodyConverter {
         uploadDataSink.onReadSucceeded(false);
       }
 
+      @SuppressWarnings("Interruption") // See comment on readKnownBodyLength.
       private void readUnknownBodyLength(UploadDataSink uploadDataSink, ByteBuffer byteBuffer) {
         try {
           UploadBodyDataBroker.ReadResult readResult = readFromOkHttp(byteBuffer);

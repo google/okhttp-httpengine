@@ -21,11 +21,13 @@ import static java.util.concurrent.TimeUnit.MILLISECONDS;
 import android.annotation.SuppressLint;
 import android.app.Activity;
 import android.os.Bundle;
+import android.os.SystemClock;
 import android.view.View;
 import android.widget.TextView;
 import android.widget.Toast;
 import com.google.android.gms.tasks.Task;
 import com.google.common.base.Stopwatch;
+import com.google.common.base.Ticker;
 import java.io.IOException;
 import java.util.Locale;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -53,7 +55,14 @@ public final class OkHttpActivity extends Activity {
     AtomicInteger finishedRequests = new AtomicInteger();
     AtomicBoolean failed = new AtomicBoolean();
 
-    Stopwatch stopwatch = Stopwatch.createUnstarted();
+    Stopwatch stopwatch =
+        Stopwatch.createUnstarted(
+            new Ticker() {
+              @Override
+              public long read() {
+                return SystemClock.elapsedRealtimeNanos();
+              }
+            });
 
     Callback callback =
         new Callback() {
@@ -116,7 +125,6 @@ public final class OkHttpActivity extends Activity {
         });
   }
 
-  @SuppressWarnings("unchecked") // correct by definition
   private CronetTransportApplication getCastedApplication() {
     return (CronetTransportApplication) getApplication();
   }

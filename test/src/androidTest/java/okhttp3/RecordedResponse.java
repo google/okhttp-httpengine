@@ -125,10 +125,8 @@ public final class RecordedResponse {
 
   public RecordedResponse assertFailure(Class<? extends Throwable>... allowedExceptionTypes) {
     assertWithMessage(
-            "Expected exception type among "
-                + Arrays.toString(allowedExceptionTypes)
-                + ", got "
-                + failure)
+            "Expected exception type among %s, got %s",
+            Arrays.toString(allowedExceptionTypes), failure)
         .that(failure.getClass())
         .isIn(Arrays.asList(allowedExceptionTypes));
 
@@ -136,14 +134,16 @@ public final class RecordedResponse {
   }
 
   public RecordedResponse assertFailure(String... messages) {
-    assertWithMessage("No failure found, got " + response).that(failure).isNotNull();
+    assertWithMessage("No failure found, got %s", response).that(failure).isNotNull();
     assertThat(failure).hasMessageThat().isIn(Arrays.asList(messages));
     return this;
   }
 
   public RecordedResponse assertFailureMatches(String... patterns) {
     assertThat(failure).isNotNull();
-    ExtendedStringSubject.assertThat(failure.getMessage()).matchesAny(Arrays.asList(patterns));
+    assertAbout(ExtendedStringSubject::new)
+        .that(failure.getMessage())
+        .matchesAny(Arrays.asList(patterns));
     return this;
   }
 
@@ -174,10 +174,6 @@ public final class RecordedResponse {
   private static class ExtendedStringSubject extends StringSubject {
 
     @Nullable private final String actual;
-
-    public static ExtendedStringSubject assertThat(@Nullable String s) {
-      return assertAbout(ExtendedStringSubject::new).that(s);
-    }
 
     protected ExtendedStringSubject(FailureMetadata metadata, @Nullable String string) {
       super(metadata, string);

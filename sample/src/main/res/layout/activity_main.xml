@@ -32,14 +32,14 @@
       android:id="@+id/initButton"
       android:layout_width="match_parent"
       android:layout_height="wrap_content"
-      android:text="Initialize Cronet transport"
+      android:text="@string/init_cronet_transport"
       android:textColor="#455A64"
       android:onClick="onInitButtonClicked"/>
   <Button
       android:id="@+id/requestButton"
       android:layout_width="match_parent"
       android:layout_height="wrap_content"
-      android:text="Send requests"
+      android:text="@string/send_requests"
       android:textColor="#455A64"
       android:onClick="onRequestButtonClicked" />
 </LinearLayout>

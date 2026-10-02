@@ -69,7 +69,7 @@ public final class CronetInterceptor implements Interceptor, AutoCloseable {
     // TODO(danstahr): There's no other way to know if the call is canceled but polling
     //  (https://github.com/square/okhttp/issues/7164).
     ScheduledFuture<?> unusedFuture =
-        scheduledExecutor.scheduleAtFixedRate(
+        scheduledExecutor.scheduleWithFixedDelay(
             () -> {
               Iterator<Entry<Call, UrlRequest>> activeCallsIterator =
                   activeCalls.entrySet().iterator();

@@ -157,7 +157,7 @@ final class RequestResponseConverter {
     private final UrlRequest request;
     private final ResponseSupplier responseSupplier;
 
-    CronetRequestAndOkHttpResponse(UrlRequest request, ResponseSupplier responseSupplier) {
+    private CronetRequestAndOkHttpResponse(UrlRequest request, ResponseSupplier responseSupplier) {
       this.request = request;
       this.responseSupplier = responseSupplier;
     }
