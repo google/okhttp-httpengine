@@ -22,49 +22,7 @@ implementation 'com.google.net.cronet:cronet-okhttp:VERSION'
 ```
 
 You'll also need to specify a dependency on OkHttp (which you likely already
-have) and add a dependency on core Cronet, which we cover in the next section.
-
-### Adding a Cronet dependency
-
-There are several ways to obtain a `CronetEngine` instance, which is necessary
-to initialize this library.
-
-#### From the Play Services
-
-We recommend using a Google Play Services provider which loads Cronet
-implementation from the platform. This way the application doesn't need to pay
-the binary size cost of carrying Cronet and the platform ensures that the latest
-updates and security fixes are delivered. We also recommend falling back on
-using plain OkHttp if the platform-wide Cronet isn't available (e.g. because the
-device doesn't integrate with Google Play Services, or the platform has been
-tampered with).
-
-In order to use the Play Services Cronet provider, add the following dependency
-to your project:
-
-```
-implementation "com.google.android.gms:play-services-cronet:18.1.1"
-```
-
-Before creating a Cronet engine, you also need to initialize the bindings
-between your application and Google Play Services by calling
-
-```java
-CronetProviderInstaller.installProvider(context);
-```
-
-Note that the `installProvider` call is asynchronous. We omit handling of
-failures and synchronization here for brevity - check the
-[sample application provided with the library](sample/src/main/java/com/google/samples/cronet/okhttptransport/HttpClientHolder.java)
-for an example which is more appropriate for production use.
-
-Finally, you can create a `CronetEngine` instance. Check out the
-[documentation](https://developer.android.com/guide/topics/connectivity/cronet/reference/org/chromium/net/CronetEngine.Builder)
-for custom `CronetEngine.Builder` configuration options.
-
-```java
-CronetEngine cronetEngine = new CronetEngine.Builder(context).build();
-```
+have).
 
 ### Setting up the library
 

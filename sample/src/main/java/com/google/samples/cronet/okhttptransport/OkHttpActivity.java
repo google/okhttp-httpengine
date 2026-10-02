@@ -25,11 +25,11 @@ import android.os.SystemClock;
 import android.view.View;
 import android.widget.TextView;
 import android.widget.Toast;
-import com.google.android.gms.tasks.Task;
 import com.google.common.base.Stopwatch;
 import com.google.common.base.Ticker;
 import java.io.IOException;
 import java.util.Locale;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import okhttp3.Call;
@@ -109,20 +109,21 @@ public final class OkHttpActivity extends Activity {
   }
 
   public void onInitButtonClicked(View v) {
-    Task<OkHttpClient> task = getCastedApplication().invokeAsyncHttpClientInit();
-    task.addOnCompleteListener(
-        lambdaTask -> {
-          String message;
+    CompletableFuture<OkHttpClient> task = getCastedApplication().invokeAsyncHttpClientInit();
+    CompletableFuture<?> unused =
+        task.whenComplete(
+            (result, exception) -> {
+              String message;
 
-          if (lambdaTask.isSuccessful()) {
-            message = "Successfully initialized Cronet transport";
-          } else {
-            message = "An error has occurred: " + lambdaTask.getException().getMessage();
-          }
+              if (exception == null) {
+                message = "Successfully initialized Cronet transport";
+              } else {
+                message = "An error has occurred: " + exception.getMessage();
+              }
 
-          runOnUiThread(
-              () -> Toast.makeText(getApplicationContext(), message, Toast.LENGTH_LONG).show());
-        });
+              runOnUiThread(
+                  () -> Toast.makeText(getApplicationContext(), message, Toast.LENGTH_LONG).show());
+            });
   }
 
   private CronetTransportApplication getCastedApplication() {

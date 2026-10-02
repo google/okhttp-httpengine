@@ -21,9 +21,8 @@ import static java.util.concurrent.TimeUnit.SECONDS;
 import android.content.Context;
 import android.net.http.HttpEngine;
 import android.util.Log;
-import com.google.android.gms.tasks.Task;
-import com.google.android.gms.tasks.Tasks;
 import com.google.net.okhttphttpengine.CronetInterceptor;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
@@ -36,7 +35,7 @@ final class HttpClientHolder {
   private final AtomicReference<OkHttpClient> client = new AtomicReference<>();
   private final AtomicBoolean syncInitInvoked = new AtomicBoolean();
   private final AtomicBoolean asyncInitInvoked = new AtomicBoolean();
-  private volatile Task<OkHttpClient> asyncInitTask = null;
+  private volatile CompletableFuture<OkHttpClient> asyncInitTask = null;
 
   @Nullable
   OkHttpClient getHttpClient() {
@@ -62,28 +61,26 @@ final class HttpClientHolder {
    * initialization early in the application's lifecycle process to make the most of performance
    * benefits of the transport layer.
    */
-  Task<OkHttpClient> slowAsynchronousInit(Context context) {
+  CompletableFuture<OkHttpClient> slowAsynchronousInit(Context context) {
     if (asyncInitInvoked.getAndSet(true)) {
       // Already invoked
       return asyncInitTask;
     }
     asyncInitTask =
-        Tasks.call(
-                Executors.newSingleThreadExecutor(),
-                () -> setupCronetEngine(new HttpEngine.Builder(context)).build())
-            .continueWith(
-                task -> {
-                  HttpEngine engine = task.getResult();
-
+        CompletableFuture.supplyAsync(
+                () -> setupCronetEngine(new HttpEngine.Builder(context)).build(),
+                Executors.newSingleThreadExecutor())
+            .thenApply(
+                engine -> {
                   CronetInterceptor cronetInterceptor =
                       CronetInterceptor.newBuilder(engine).build();
 
                   return createOkHttpBuilder().addInterceptor(cronetInterceptor).build();
                 })
-            .addOnCompleteListener(
-                task -> {
-                  if (task.isSuccessful()) {
-                    client.set(task.getResult());
+            .whenComplete(
+                (result, exception) -> {
+                  if (exception == null) {
+                    client.set(result);
                   } else if (!syncInitInvoked.get()) {
                     Log.i(
                         TAG,
