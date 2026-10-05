@@ -261,12 +261,12 @@ public class ResponseConverterTest {
 
     return new OkHttpBridgeRequestCallback(0, RedirectStrategy.defaultStrategy()) {
       @Override
-      ListenableFuture<UrlResponseInfo> getUrlResponseInfo() {
+      public ListenableFuture<UrlResponseInfo> getUrlResponseInfo() {
         return responseInfoFuture;
       }
 
       @Override
-      ListenableFuture<Source> getBodySource() {
+      public ListenableFuture<Source> getBodySource() {
         return bodySourceFuture;
       }
     };
