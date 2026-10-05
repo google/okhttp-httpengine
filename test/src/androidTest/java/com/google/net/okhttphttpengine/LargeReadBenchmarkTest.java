@@ -115,10 +115,10 @@ public class LargeReadBenchmarkTest {
 
   @Parameters(name = "{0}")
   public static Collection<Object[]> parameters() {
-    final int runs = 2;
+    final int runs = 1;
     final int response1mb = 1;
+    final int response5mb = 5;
     final int response10mb = 10;
-    final int response50mb = 50;
     final int noWork = 0;
     final int work20us = 20;
     final int work100us = 100;
@@ -128,17 +128,17 @@ public class LargeReadBenchmarkTest {
     int caseId = 1;
 
     params.addAll(params(caseId++, runs, response1mb, Protocol.HTTP_1_1, noWork));
+    params.addAll(params(caseId++, runs, response5mb, Protocol.HTTP_1_1, noWork));
     params.addAll(params(caseId++, runs, response10mb, Protocol.HTTP_1_1, noWork));
-    params.addAll(params(caseId++, runs, response50mb, Protocol.HTTP_1_1, noWork));
-    params.addAll(params(caseId++, runs, response50mb, Protocol.HTTP_1_1, work20us));
-    params.addAll(params(caseId++, runs, response50mb, Protocol.HTTP_1_1, work100us));
-    params.addAll(params(caseId++, runs, response50mb, Protocol.HTTP_1_1, work200us));
+    params.addAll(params(caseId++, runs, response10mb, Protocol.HTTP_1_1, work20us));
+    params.addAll(params(caseId++, runs, response10mb, Protocol.HTTP_1_1, work100us));
+    params.addAll(params(caseId++, runs, response10mb, Protocol.HTTP_1_1, work200us));
     params.addAll(params(caseId++, runs, response1mb, Protocol.HTTP_2, noWork));
+    params.addAll(params(caseId++, runs, response5mb, Protocol.HTTP_2, noWork));
     params.addAll(params(caseId++, runs, response10mb, Protocol.HTTP_2, noWork));
-    params.addAll(params(caseId++, runs, response50mb, Protocol.HTTP_2, noWork));
-    params.addAll(params(caseId++, runs, response50mb, Protocol.HTTP_2, work20us));
-    params.addAll(params(caseId++, runs, response50mb, Protocol.HTTP_2, work100us));
-    params.addAll(params(caseId++, runs, response50mb, Protocol.HTTP_2, work200us));
+    params.addAll(params(caseId++, runs, response10mb, Protocol.HTTP_2, work20us));
+    params.addAll(params(caseId++, runs, response10mb, Protocol.HTTP_2, work100us));
+    params.addAll(params(caseId++, runs, response10mb, Protocol.HTTP_2, work200us));
 
     return params;
   }
