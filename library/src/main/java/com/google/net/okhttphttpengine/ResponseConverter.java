@@ -25,9 +25,6 @@ import com.google.common.base.Ascii;
 import com.google.common.base.Splitter;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Iterables;
-import com.google.common.util.concurrent.Futures;
-import com.google.common.util.concurrent.ListenableFuture;
-import com.google.common.util.concurrent.MoreExecutors;
 import com.google.common.util.concurrent.Uninterruptibles;
 import java.io.IOException;
 import java.net.ProtocolException;
@@ -96,12 +93,6 @@ final class ResponseConverter {
     }
 
     return responseBuilder.build();
-  }
-
-  ListenableFuture<Response> toResponseAsync(
-      Request request, OkHttpBridgeRequestCallback callback) {
-    return Futures.whenAllComplete(callback.getUrlResponseInfo(), callback.getBodySource())
-        .call(() -> toResponse(request, callback), MoreExecutors.directExecutor());
   }
 
   private static Response.Builder createResponse(

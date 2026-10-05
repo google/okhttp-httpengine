@@ -52,7 +52,6 @@ import okio.Buffer;
 import okio.Sink;
 import okio.Timeout;
 import org.junit.Before;
-import org.junit.Ignore;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -186,13 +185,6 @@ public class LargeReadBenchmarkTest {
     }
 
     server.useHttps(handshakeCertificates.sslSocketFactory(), false);
-  }
-
-  @Test
-  @Ignore("Ignoring since the results are the same as for both call factory and interceptor.")
-  public void testCronetCallFactory() throws Exception {
-    Call.Factory callFactory = CronetCallFactory.newBuilder(cronetEngineRule.getEngine()).build();
-    runAndMeasure("CronetCallFactory", callFactory);
   }
 
   @Test

@@ -16,26 +16,33 @@
 
 package com.google.net.okhttphttpengine;
 
+import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkNotNull;
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
 
 import android.net.http.HttpEngine;
+import android.net.http.UploadDataProvider;
 import android.net.http.UrlRequest;
 import android.util.Log;
+import androidx.annotation.Nullable;
 import com.google.net.okhttphttpengine.RequestResponseConverter.CronetRequestAndOkHttpResponse;
 import java.io.IOException;
 import java.util.Iterator;
 import java.util.Map;
 import java.util.Map.Entry;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executor;
+import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import okhttp3.Call;
 import okhttp3.Interceptor;
+import okhttp3.MediaType;
 import okhttp3.Request;
 import okhttp3.Response;
 import okhttp3.ResponseBody;
+import okio.BufferedSource;
 
 /**
  * An OkHttp interceptor that redirects HTTP traffic to use Cronet instead of using the OkHttp
@@ -126,16 +133,59 @@ public final class CronetInterceptor implements Interceptor, AutoCloseable {
   }
 
   /** A builder for {@link CronetInterceptor}. */
-  public static final class Builder
-      extends RequestResponseConverterBasedBuilder<Builder, CronetInterceptor> {
+  public static final class Builder {
+    private static final int DEFAULT_THREAD_POOL_SIZE = 4;
+
+    private final HttpEngine cronetEngine;
+    private int uploadDataProviderExecutorSize = DEFAULT_THREAD_POOL_SIZE;
+    // Not setting the default straight away to lazy initialize the object if it ends up not being
+    // used.
+    private RedirectStrategy redirectStrategy = null;
 
     Builder(HttpEngine cronetEngine) {
-      super(cronetEngine, Builder.class);
+      this.cronetEngine = checkNotNull(cronetEngine);
+    }
+
+    /**
+     * Sets the size of upload data provider executor. The same executor is used for all upload data
+     * providers within the interceptor.
+     *
+     * @see android.net.http.UrlRequest.Builder#setUploadDataProvider(UploadDataProvider, Executor)
+     */
+    public Builder setUploadDataProviderExecutorSize(int size) {
+      checkArgument(size > 0, "The number of threads must be positive!");
+      uploadDataProviderExecutorSize = size;
+      return this;
+    }
+
+    /**
+     * Sets the strategy for following redirects.
+     *
+     * <p>Note that the Cronet (i.e. Chromium) wide safeguards will still apply if one attempts to
+     * follow redirects too many times.
+     */
+    public Builder setRedirectStrategy(RedirectStrategy redirectStrategy) {
+      checkNotNull(redirectStrategy);
+      this.redirectStrategy = redirectStrategy;
+      return this;
     }
 
     /** Builds the interceptor. The same builder can be used to build multiple interceptors. */
-    @Override
-    CronetInterceptor build(RequestResponseConverter converter) {
+    public CronetInterceptor build() {
+      if (redirectStrategy == null) {
+        redirectStrategy = RedirectStrategy.defaultStrategy();
+      }
+
+      RequestResponseConverter converter =
+          new RequestResponseConverter(
+              cronetEngine,
+              Executors.newFixedThreadPool(uploadDataProviderExecutorSize),
+              // There must always be enough executors to blocking-read the OkHttp request bodies
+              // otherwise deadlocks can occur.
+              RequestBodyConverterImpl.create(Executors.newCachedThreadPool()),
+              new ResponseConverter(),
+              redirectStrategy);
+
       return new CronetInterceptor(converter);
     }
   }
@@ -153,16 +203,34 @@ public final class CronetInterceptor implements Interceptor, AutoCloseable {
         .build();
   }
 
-  private class CronetInterceptorResponseBody extends CronetTransportResponseBody {
+  private class CronetInterceptorResponseBody extends ResponseBody {
+    private final ResponseBody delegate;
     private final Call call;
 
     private CronetInterceptorResponseBody(ResponseBody delegate, Call call) {
-      super(delegate);
+      this.delegate = delegate;
       this.call = call;
     }
 
+    @Nullable
     @Override
-    void customCloseHook() {
+    public MediaType contentType() {
+      return delegate.contentType();
+    }
+
+    @Override
+    public long contentLength() {
+      return delegate.contentLength();
+    }
+
+    @Override
+    public BufferedSource source() {
+      return delegate.source();
+    }
+
+    @Override
+    public void close() {
+      delegate.close();
       activeCalls.remove(call);
     }
   }

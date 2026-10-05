@@ -23,7 +23,9 @@ import com.google.net.cronet.testing.CronetEngineTestAppRule;
 import okhttp3.Call;
 import okhttp3.CallTest;
 import okhttp3.OkHttpClient;
+import okhttp3.mockwebserver.MockResponse;
 import org.junit.Rule;
+import org.junit.Test;
 import org.junit.runner.RunWith;
 
 @RunWith(AndroidJUnit4.class)
@@ -52,5 +54,24 @@ public class CronetInterceptorCallTest extends CallTest {
         .callTimeout(timeoutMillis, MILLISECONDS)
         .addInterceptor(CronetInterceptor.newBuilder(engineRule.getEngine()).build())
         .build();
+  }
+
+  @Test
+  public void setFollowRedirectsFalse() throws Exception {
+    server.enqueue(new MockResponse().setResponseCode(302).addHeader("Location: /b").setBody("A"));
+    server.enqueue(new MockResponse().setBody("B"));
+
+    underTest =
+        new OkHttpClient.Builder()
+            .readTimeout(1000, MILLISECONDS)
+            .addInterceptor(
+                CronetInterceptor.newBuilder(engineRule.getEngine())
+                    .setRedirectStrategy(RedirectStrategy.withoutRedirects())
+                    .build())
+            .build();
+    executeSynchronously("/a")
+        // Cronet doesn't allow reading the body of a redirect response
+        .assertBody("")
+        .assertCode(302);
   }
 }

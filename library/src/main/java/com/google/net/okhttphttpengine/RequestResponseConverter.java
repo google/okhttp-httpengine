@@ -19,7 +19,6 @@ package com.google.net.okhttphttpengine;
 import android.net.http.HttpEngine;
 import android.net.http.UrlRequest;
 import android.util.Log;
-import com.google.common.util.concurrent.ListenableFuture;
 import com.google.common.util.concurrent.MoreExecutors;
 import java.io.IOException;
 import java.util.concurrent.Executor;
@@ -132,24 +131,12 @@ final class RequestResponseConverter {
 
   private ResponseSupplier createResponseSupplier(
       Request request, OkHttpBridgeRequestCallback callback) {
-    return new ResponseSupplier() {
-      @Override
-      public Response getResponse() throws IOException {
-        return responseConverter.toResponse(request, callback);
-      }
-
-      @Override
-      public ListenableFuture<Response> getResponseFuture() {
-        return responseConverter.toResponseAsync(request, callback);
-      }
-    };
+    return () -> responseConverter.toResponse(request, callback);
   }
 
-  /** A {@link Future} like holder for OkHttp's {@link Response}. */
+  /** A {@link java.util.concurrent.Future} like holder for OkHttp's {@link Response}. */
   private interface ResponseSupplier {
     Response getResponse() throws IOException;
-
-    ListenableFuture<Response> getResponseFuture();
   }
 
   /** A simple data class for bundling Cronet request and OkHttp response. */
@@ -168,10 +155,6 @@ final class RequestResponseConverter {
 
     public Response getResponse() throws IOException {
       return responseSupplier.getResponse();
-    }
-
-    public ListenableFuture<Response> getResponseAsync() {
-      return responseSupplier.getResponseFuture();
     }
   }
 }

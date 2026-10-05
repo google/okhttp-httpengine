@@ -26,12 +26,7 @@ have).
 
 ### Setting up the library
 
-There are two ways to use this library — either as an OkHttp application
-interceptor, or as a `Call` factory.
-
-If your application makes extensive use of application interceptors, using the
-library as an interceptor will be more practical as you can keep your current
-interceptor logic. Just add an extra interceptor to your client.
+To use this library, add the Cronet interceptor to your `OkHttpClient`.
 
 > **Note**: Add the Cronet interceptor last, otherwise the subsequent
 > interceptors will be skipped.
@@ -39,19 +34,9 @@ interceptor logic. Just add an extra interceptor to your client.
 ```java
 CronetEngine engine = new CronetEngine.Builder(context).build();
 
-Call.Factory callFactory = new OkHttpClient.Builder()
+OkHttpClient client = new OkHttpClient.Builder()
    .addInterceptor(CronetInterceptor.newBuilder(engine).build())
    .build();
-```
-
-If you don't make heavy use of OkHttp's interceptors or if you're working with
-another library which requires `Call.Factory` instances (e.g. Retrofit), you'll
-be better off using the custom call factory implementation.
-
-```java
-CronetEngine engine = new CronetEngine.Builder(context).build();
-
-Call.Factory callFactory = CronetCallFactory.newBuilder(engine).build();
 ```
 
 And that's it! You can now benefit from the Cronet goodies while using OkHttp
@@ -62,7 +47,7 @@ String run(String url) throws IOException {
   Request request = new Request.Builder()
       .url(url)
       .build();
-  try (Response response = callFactory.newCall(request).execute()) {
+  try (Response response = client.newCall(request).execute()) {
     return response.body().string();
   }
 }
@@ -73,17 +58,16 @@ It's almost as simple in Retrofit:
 ```java
 Retrofit retrofit = new Retrofit.Builder()
     .baseUrl("https://api.github.com/")
-    .callFactory(callFactory)
+    .callFactory(client)
     .build();
 ```
 
 ## Configuration
 
-The transport libraries are configured in two ways. The builders for both the
-interceptor and the call factory provide configuration options which directly
-affect how the interop layer behaves. Most of the network configuration
-(certificate pinning, proxies etc.) should be done directly in the Cronet
-engine.
+The transport library is configured in two ways. The builder for the interceptor
+provides configuration options which directly affect how the interop layer
+behaves. Most of the network configuration (certificate pinning, proxies etc.)
+should be done directly in the Cronet engine.
 
 We're open to providing convenience utilities which will simplify configuring
 the Cronet engine — please reach out and tell us more about your use case if
@@ -95,8 +79,6 @@ While our design principle is to implement the full set of OkHttp APIs on top of
 Cronet, it's not always possible due to limitations and/or fundamental
 incompatibilities of the two layers. We are aware of the following list of
 limitations and features that are not provided by the bridge:
-
-### Common incompatibilities
 
 -   The entirety of OkHttp core is bypassed. This includes caching, retries,
     authentication, and network interceptors. These features have to be enabled
@@ -127,9 +109,6 @@ limitations and features that are not provided by the bridge:
     Cronet requires a non-empty `Content-Type` on upload.
 -   The WebSocket protocol is not supported by Cronet, and therefore is not
     supported by this library either.
-
-### Interceptor incompatibilities
-
 -   `Call` cancellation signals are propagated with a delay.
 -   If the Cronet interceptor isn't the last application interceptor, the
     subsequent interceptors are bypassed.
@@ -137,13 +116,6 @@ limitations and features that are not provided by the bridge:
     the core network logic is bypassed and has to be reconfigured directly on
     your `CronetEngine` builder.
 -   Intermediate `EventListener` stages are not being reported.
-
-### Call factory incompatibilities
-
--   `OkHttpClient` configuration is unavailable and bypassed completely.
--   OkHttp tags on are not supported when using `CronetCallFactory`. `tag`
-    methods called on `Call` instances returned from `CronetCallFactory.newCall`
-    will always throw.
 
 ## For contributors
 
