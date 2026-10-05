@@ -14,14 +14,14 @@
  * limitations under the License.
  */
 
-package com.google.net.okhttphttpengine;
+package com.google.net.okhttphttpengine
 
-import android.net.http.UploadDataProvider;
-import java.io.IOException;
-import okhttp3.RequestBody;
+import android.net.http.UploadDataProvider
+import java.io.IOException
+import okhttp3.RequestBody
 
 /** An interface for classes converting from OkHttp to Cronet request bodies. */
 interface RequestBodyConverter {
-  UploadDataProvider convertRequestBody(RequestBody requestBody, int writeTimeoutMillis)
-      throws IOException;
+  @Throws(IOException::class)
+  fun convertRequestBody(requestBody: RequestBody, writeTimeoutMillis: Int): UploadDataProvider
 }

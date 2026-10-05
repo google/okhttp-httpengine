@@ -14,8 +14,8 @@
  * limitations under the License.
  */
 
-package com.google.net.okhttphttpengine;
+package com.google.net.okhttphttpengine
 
-import java.io.IOException;
+import java.io.IOException
 
-public class CronetTimeoutException extends IOException {}
+class CronetTimeoutException : IOException()
