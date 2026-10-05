@@ -1,0 +1,144 @@
+/*
+ * Copyright 2022 Google LLC
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *      http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package com.google.net.okhttphttpengine
+
+import android.net.http.HttpEngine
+import android.net.http.UrlRequest
+import android.util.Log
+import com.google.common.util.concurrent.MoreExecutors
+import java.io.IOException
+import java.util.concurrent.Executor
+import okhttp3.Request
+import okhttp3.Response
+
+/** Converts OkHttp requests to Cronet requests. */
+internal class RequestResponseConverter(
+  private val cronetEngine: HttpEngine,
+  private val uploadDataProviderExecutor: Executor,
+  private val requestBodyConverter: RequestBodyConverter,
+  private val responseConverter: ResponseConverter,
+  private val redirectStrategy: RedirectStrategy,
+) {
+  /**
+   * Converts OkHttp's [Request] to a corresponding Cronet's [UrlRequest].
+   *
+   * Since Cronet doesn't have a notion of a Response, which is handled entirely from the callbacks,
+   * this method also returns a [java.util.concurrent.Future] like object the caller should use to
+   * obtain the matching [Response] for the given request. For example:
+   * ```
+   * RequestResponseConverter converter = ...
+   * CronetRequestAndOkHttpResponse reqResp = converter.convert(okHttpRequest);
+   * reqResp.getRequest.start();
+   *
+   * // Will block until status code, headers... are available
+   * Response okHttpResponse = reqResp.getResponse();
+   *
+   * // use OkHttp Response as usual
+   * ```
+   */
+  @Throws(IOException::class)
+  fun convert(
+    okHttpRequest: Request,
+    readTimeoutMillis: Int,
+    writeTimeoutMillis: Int,
+  ): CronetRequestAndOkHttpResponse {
+    val callback = OkHttpBridgeRequestCallback(readTimeoutMillis.toLong(), redirectStrategy)
+
+    // The OkHttp request callback methods are lightweight, the heavy lifting is done by OkHttp /
+    // app owned threads. Use a direct executor to avoid extra thread hops.
+    val builder =
+      cronetEngine
+        .newUrlRequestBuilder(
+          okHttpRequest.url.toString(),
+          MoreExecutors.directExecutor(),
+          callback,
+        )
+        .setDirectExecutorAllowed(true)
+
+    builder.setHttpMethod(okHttpRequest.method)
+
+    for (i in 0 until okHttpRequest.headers.size) {
+      builder.addHeader(okHttpRequest.headers.name(i), okHttpRequest.headers.value(i))
+    }
+
+    val body = okHttpRequest.body
+    if (body != null) {
+      // If provided by the user, set the RequestBody.contentType(). This matches OkHttp behavior.
+      val contentType = body.contentType()
+      if (contentType != null) {
+        builder.addHeader(CONTENT_TYPE_HEADER_NAME, contentType.toString())
+      }
+
+      if (okHttpRequest.header(CONTENT_LENGTH_HEADER_NAME) == null && body.contentLength() != -1L) {
+        builder.addHeader(CONTENT_LENGTH_HEADER_NAME, body.contentLength().toString())
+      }
+
+      if (body.contentLength() != 0L) {
+        // If UploadDataProvider is set, Cronet requires a non-empty Content-Type header.
+        val contentTypeHeader = okHttpRequest.header(CONTENT_TYPE_HEADER_NAME)
+        if (
+          contentType == null && (contentTypeHeader == null || contentTypeHeader.trim().isEmpty())
+        ) {
+          Log.w(
+            TAG,
+            "Cronet OkHttp transport was passed a request body with a missing or empty" +
+              " Content-Type header. This is not supported by Cronet. Content-Type has been" +
+              " overridden to \"$CONTENT_TYPE_HEADER_DEFAULT_VALUE\"",
+            Exception(),
+          )
+          builder.addHeader(CONTENT_TYPE_HEADER_NAME, CONTENT_TYPE_HEADER_DEFAULT_VALUE)
+        }
+
+        builder.setUploadDataProvider(
+          requestBodyConverter.convertRequestBody(body, writeTimeoutMillis),
+          uploadDataProviderExecutor,
+        )
+      }
+    }
+
+    return CronetRequestAndOkHttpResponse(
+      builder.build(),
+      createResponseSupplier(okHttpRequest, callback),
+    )
+  }
+
+  private fun createResponseSupplier(
+    request: Request,
+    callback: OkHttpBridgeRequestCallback,
+  ): ResponseSupplier = ResponseSupplier { responseConverter.toResponse(request, callback) }
+
+  /** A [java.util.concurrent.Future] like holder for OkHttp's [Response]. */
+  fun interface ResponseSupplier {
+    @Throws(IOException::class) fun getResponse(): Response
+  }
+
+  /** A simple data class for bundling Cronet request and OkHttp response. */
+  class CronetRequestAndOkHttpResponse(
+    val request: UrlRequest,
+    private val responseSupplier: ResponseSupplier,
+  ) {
+    @Throws(IOException::class)
+    fun getResponse(): Response = responseSupplier.getResponse()
+  }
+
+  private companion object {
+    private const val CONTENT_LENGTH_HEADER_NAME = "Content-Length"
+    private const val CONTENT_TYPE_HEADER_NAME = "Content-Type"
+    private const val CONTENT_TYPE_HEADER_DEFAULT_VALUE = "application/octet-stream"
+    private const val TAG = "CronetTransportForOkHttp"
+  }
+}
