@@ -8,6 +8,10 @@ buildscript {
 
     dependencies {
         classpath "com.android.tools.build:gradle:9.1.1"
+        // Default Kotlin Gradle Plugin version is 2.2.0, which is too old to
+        // deal with the published library on Maven, which (at the time of
+        // writing) is built using Kotlin 2.4.20.
+        classpath "org.jetbrains.kotlin:kotlin-gradle-plugin:2.4.20"
     }
 }
 
