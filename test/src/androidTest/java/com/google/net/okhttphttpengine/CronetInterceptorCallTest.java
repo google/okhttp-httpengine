@@ -20,10 +20,10 @@ import static java.util.concurrent.TimeUnit.MILLISECONDS;
 
 import androidx.test.ext.junit.runners.AndroidJUnit4;
 import com.google.net.cronet.testing.CronetEngineTestAppRule;
+import mockwebserver3.MockResponse;
 import okhttp3.Call;
 import okhttp3.CallTest;
 import okhttp3.OkHttpClient;
-import okhttp3.mockwebserver.MockResponse;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -58,8 +58,9 @@ public class CronetInterceptorCallTest extends CallTest {
 
   @Test
   public void setFollowRedirectsFalse() throws Exception {
-    server.enqueue(new MockResponse().setResponseCode(302).addHeader("Location: /b").setBody("A"));
-    server.enqueue(new MockResponse().setBody("B"));
+    server.enqueue(
+        new MockResponse.Builder().code(302).addHeader("Location: /b").body("A").build());
+    server.enqueue(new MockResponse.Builder().body("B").build());
 
     underTest =
         new OkHttpClient.Builder()
