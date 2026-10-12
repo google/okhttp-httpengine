@@ -9,12 +9,6 @@ android {
     minSdk 34
     targetSdk 37
   }
-
-  buildTypes {
-    proguard {
-      proguardFiles 'main.pro'
-    }
-  }
 }
 
 dependencies {

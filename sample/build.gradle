@@ -8,6 +8,13 @@ android {
     minSdk 34
     targetSdk 37
   }
+
+  buildTypes {
+    release {
+      minifyEnabled true
+      proguardFiles getDefaultProguardFile('proguard-android-optimize.txt')
+    }
+  }
 }
 
 dependencies {
