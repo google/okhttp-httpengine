@@ -951,18 +951,38 @@ abstract class CallTest {
   @Test
   fun cancelBeforePostRequestBodyIsSent() {
     server.enqueue(MockResponse.Builder().throttleBody(1, 750, TimeUnit.MILLISECONDS).build())
+    val requestBody = "def".toRequestBody("text/plain".toMediaType())
+    val requestInFlight = CountDownLatch(1)
+    val callCanceled = CountDownLatch(1)
     val call =
       client.newCall(
         Request.Builder()
-          .post("def".toRequestBody("text/plain".toMediaType()))
+          .post(
+            object : RequestBody() {
+              override fun contentType() = requestBody.contentType()
+
+              override fun contentLength() = requestBody.contentLength()
+
+              override fun writeTo(sink: BufferedSink) {
+                requestInFlight.countDown()
+                assertThat(callCanceled.await(10, TimeUnit.SECONDS)).isTrue()
+                requestBody.writeTo(sink)
+              }
+            }
+          )
           .url(server.url("/a"))
           .build()
       )
     val executor = Executors.newSingleThreadExecutor()
     val result = executor.submit<Response> { call.execute() }
-    Thread.sleep(100) // wait for it to go in flight.
+    assertThat(requestInFlight.await(10, TimeUnit.SECONDS)).isTrue()
     call.cancel()
-    val exception = assertFailsWith<ExecutionException> { result.get() }
+    val exception =
+      try {
+        assertFailsWith<ExecutionException> { result.get() }
+      } finally {
+        callCanceled.countDown()
+      }
     assertThat(exception).hasCauseThat().hasMessageThat().contains("canceled")
 
     // The request is canceled before being fully read by the server. Such requests aren't counted.
