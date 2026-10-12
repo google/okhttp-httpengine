@@ -44,7 +44,7 @@ import okio.BufferedSource
  * 1. The entirety of OkHttp core is bypassed. This includes caching configuration and network
  *    interceptors.
  * 2. Some response fields are not being populated due to mismatches between Cronet's and OkHttp's
- *    architecture. TODO(danstahr): add a concrete list).
+ *    architecture.
  */
 class CronetInterceptor private constructor(private val converter: RequestResponseConverter) :
   Interceptor, AutoCloseable {
@@ -52,7 +52,7 @@ class CronetInterceptor private constructor(private val converter: RequestRespon
   private val scheduledExecutor: ScheduledExecutorService = ScheduledThreadPoolExecutor(1)
 
   init {
-    // TODO(danstahr): There's no other way to know if the call is canceled but polling
+    // TODO: There's no other way to know if the call is canceled but polling
     //  (https://github.com/square/okhttp/issues/7164).
     @Suppress("unused")
     val unusedFuture =

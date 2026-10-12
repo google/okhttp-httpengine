@@ -186,7 +186,7 @@ class ResponseConverter {
         if (request.method == "HEAD") {
           0
         } else {
-          // TODO(danstahr): add logging on NumberFormatException
+          // TODO: add logging on NumberFormatException
           contentLengthString?.toLongOrNull() ?: -1
         }
 
@@ -206,7 +206,7 @@ class ResponseConverter {
       // https://www.iana.org/assignments/tls-extensiontype-values/tls-extensiontype-values.xhtml#alpn-protocol-ids
       when {
         "quic" in negotiatedProtocol -> Protocol.QUIC
-        // TODO(danstahr): Should be h3 for newer OkHttp
+        // TODO: Should be h3 for newer OkHttp
         "h3" in negotiatedProtocol -> Protocol.QUIC
         "spdy" in negotiatedProtocol -> Protocol.HTTP_2
         "h2" in negotiatedProtocol -> Protocol.HTTP_2

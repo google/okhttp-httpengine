@@ -256,7 +256,7 @@ class RequestBodyConverterImpl(
       }
 
       override fun rewind(uploadDataSink: UploadDataSink) {
-        // TODO(danstahr): OkHttp 4 can use isOneShot flag here and rewind safely.
+        // TODO: OkHttp 4 can use isOneShot flag here and rewind safely.
         uploadDataSink.onRewindError(UnsupportedOperationException("Rewind is not supported!"))
       }
 
@@ -326,7 +326,7 @@ class RequestBodyConverterImpl(
         }
 
         override fun rewind(uploadDataSink: UploadDataSink) {
-          // TODO(danstahr): OkHttp 4 can use isOneShot flag here and rewind safely.
+          // TODO: OkHttp 4 can use isOneShot flag here and rewind safely.
           uploadDataSink.onRewindError(UnsupportedOperationException())
         }
       }

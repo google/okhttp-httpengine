@@ -318,7 +318,7 @@ open class OkHttpBridgeRequestCallback(
     }
 
     override fun timeout(): Timeout =
-      // TODO(danstahr): This should likely respect the OkHttp timeout somehow
+      // TODO: This should likely respect the OkHttp timeout somehow
       Timeout.NONE
 
     override fun close() {

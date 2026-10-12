@@ -39,7 +39,7 @@ import org.junit.runner.RunWith
 @RunWith(AndroidJUnit4::class)
 class ResponseConverterTest {
 
-  // TODO(danstahr): Separate the getters to an interface and make OkHttpBridgeRequestCallback final
+  // TODO: Separate the getters to an interface and make OkHttpBridgeRequestCallback final
   private lateinit var mockRequestCallback: OkHttpBridgeRequestCallback
 
   private val underTest = ResponseConverter()
