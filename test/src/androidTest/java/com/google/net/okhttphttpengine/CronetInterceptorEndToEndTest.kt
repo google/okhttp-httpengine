@@ -1,0 +1,291 @@
+/*
+ * Copyright 2022 Google LLC
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *      http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package com.google.net.okhttphttpengine
+
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import com.google.common.truth.Truth.assertThat
+import com.google.net.cronet.testing.CronetEngineTestAppRule
+import java.io.IOException
+import java.nio.charset.StandardCharsets.UTF_8
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeUnit.SECONDS
+import java.util.concurrent.atomic.AtomicReference
+import okhttp3.Call
+import okhttp3.Callback
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
+import okhttp3.mockwebserver.Dispatcher
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.RecordedRequest
+import org.junit.Assert.assertThrows
+import org.junit.Before
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+
+@RunWith(AndroidJUnit4::class)
+class CronetInterceptorEndToEndTest {
+
+  @get:Rule val server = MockWebServer()
+  @get:Rule val engineRule = CronetEngineTestAppRule()
+
+  private lateinit var underTest: CronetInterceptor
+
+  @Before
+  fun setUp() {
+    underTest = CronetInterceptor.newBuilder(engineRule.engine).build()
+  }
+
+  @Test
+  fun testEndToEnd_post() {
+    server.dispatcher = ECHO_RESPONSE_DISPATCHER
+
+    assertEchoRequest(
+      Request.Builder()
+        .post(BODY_CONTENT.toRequestBody(UTF_8_TEXT))
+        .url(server.url("/google"))
+        .build(),
+      BODY_CONTENT,
+      underTest,
+    )
+  }
+
+  @Test
+  fun testEndToEnd_get() {
+    server.dispatcher = ECHO_RESPONSE_DISPATCHER
+
+    assertEchoRequest(
+      Request.Builder().get().url(server.url("/google")).build(),
+      ByteArray(0),
+      underTest,
+    )
+  }
+
+  @Test
+  fun testCancel() {
+    // Delay the server response so we have enough time to cancel.
+    server.dispatcher = withBodyDelay(ECHO_RESPONSE_DISPATCHER, 10, SECONDS)
+
+    val client = OkHttpClient.Builder().addInterceptor(underTest).build()
+
+    val request =
+      Request.Builder()
+        .post(BODY_CONTENT.toRequestBody(UTF_8_TEXT))
+        .url(server.url("/google"))
+        .build()
+
+    val call = client.newCall(request)
+
+    val latch = CountDownLatch(1)
+    val callbackThrowable = AtomicReference<Throwable>()
+
+    call.enqueue(
+      object : Callback {
+        override fun onFailure(call: Call, e: IOException) {
+          callbackThrowable.set(e)
+          latch.countDown()
+        }
+
+        override fun onResponse(call: Call, response: Response) {
+          callbackThrowable.set(AssertionError("The call shouldn't have succeeded!"))
+          latch.countDown()
+        }
+      }
+    )
+
+    call.cancel()
+    latch.await()
+
+    assertThat(callbackThrowable.get()).isInstanceOf(IOException::class.java)
+    assertThat(callbackThrowable.get()).hasMessageThat().containsMatch("(?i)cancell?ed")
+  }
+
+  @Test
+  fun testRedirectStrategy_noRedirects() {
+    server.enqueue(
+      MockResponse()
+        .setResponseCode(303)
+        .addHeader("foo", "bar")
+        .addHeader("Location", "/greatplace")
+    )
+
+    underTest =
+      CronetInterceptor.newBuilder(engineRule.engine)
+        .setRedirectStrategy(RedirectStrategy.withoutRedirects())
+        .build()
+
+    val client = OkHttpClient.Builder().addInterceptor(underTest).build()
+
+    val request =
+      Request.Builder()
+        .post(BODY_CONTENT.toRequestBody(UTF_8_TEXT))
+        .url(server.url("/google"))
+        .build()
+
+    client.newCall(request).execute().use { response ->
+      assertThat(response.protocol).isEqualTo(Protocol.HTTP_1_0)
+      assertThat(response.code).isEqualTo(303)
+
+      assertThat(response.headers.toMultimap())
+        .containsExactly(
+          "foo",
+          listOf("bar"),
+          "content-length",
+          listOf("0"),
+          "location",
+          listOf("/greatplace"),
+        )
+
+      assertThat(response.body.string()).isEmpty()
+    }
+  }
+
+  @Test
+  fun testRedirectStrategy_withRedirects_success() {
+    server.enqueue(
+      MockResponse()
+        .setResponseCode(301)
+        .addHeader("Location: /b")
+        .addHeader("Test", "Redirect from /a to /b")
+        .setBody("/a has moved!")
+    )
+    server.enqueue(
+      MockResponse()
+        .setResponseCode(302)
+        .addHeader("Location: /c")
+        .addHeader("Test", "Redirect from /b to /c")
+        .setBody("/b has moved!")
+    )
+    server.enqueue(
+      MockResponse().setResponseCode(200).addHeader("foo", "bar").setBody("Finally reached /c!")
+    )
+
+    val client = OkHttpClient.Builder().addInterceptor(underTest).build()
+
+    val request =
+      Request.Builder()
+        .post(BODY_CONTENT.toRequestBody(UTF_8_TEXT))
+        .url(server.url("/google"))
+        .build()
+
+    client.newCall(request).execute().use { response ->
+      assertThat(response.protocol).isEqualTo(Protocol.HTTP_1_0)
+      assertThat(response.code).isEqualTo(200)
+
+      assertThat(response.headers.toMultimap())
+        .containsExactly("content-length", listOf("19"), "foo", listOf("bar"))
+
+      assertThat(response.body.string()).isEqualTo("Finally reached /c!")
+
+      assertThat(response.request.url.encodedPath).isEqualTo("/c")
+      val priorResponse = checkNotNull(response.priorResponse)
+      assertThat(priorResponse.request.url.encodedPath).isEqualTo("/b")
+      assertThat(checkNotNull(priorResponse.priorResponse).request.url.encodedPath)
+        .isEqualTo("/google")
+    }
+  }
+
+  @Test
+  fun testRedirectStrategy_withRedirects_cycle() {
+    for (i in 0 until 9) {
+      server.enqueue(
+        MockResponse()
+          .setResponseCode(301)
+          .addHeader("Location: /b")
+          .addHeader("Test", "Redirect from /a to /b")
+          .setBody("/a has moved!")
+      )
+      server.enqueue(
+        MockResponse()
+          .setResponseCode(302)
+          .addHeader("Location: /a")
+          .addHeader("Test", "Redirect from /b to /a")
+          .setBody("/b has moved!")
+      )
+    }
+
+    val client = OkHttpClient.Builder().addInterceptor(underTest).build()
+
+    val request =
+      Request.Builder().post(BODY_CONTENT.toRequestBody(UTF_8_TEXT)).url(server.url("/a")).build()
+
+    val e = assertThrows(IOException::class.java) { client.newCall(request).execute() }
+
+    assertThat(e).hasMessageThat().contains("Too many follow-up requests: 17")
+  }
+
+  companion object {
+    private val UTF_8_TEXT = "text/plain; charset=UTF-8".toMediaType()
+
+    // 2 MiB
+    private val BODY_CONTENT =
+      "*Long body part, 32 bytes each* ".repeat(2048 * 1024 / 32).toByteArray(UTF_8)
+
+    private val ECHO_RESPONSE_DISPATCHER: Dispatcher =
+      object : Dispatcher() {
+        override fun dispatch(request: RecordedRequest): MockResponse {
+          val mockResponse =
+            MockResponse()
+              .setResponseCode(200)
+              .addHeader("x-request-url", request.requestUrl.toString())
+              .addHeader("x-request-http-method", checkNotNull(request.method))
+              .setBody(request.body)
+
+          for (i in 0 until request.headers.size) {
+            mockResponse.addHeader("x-request-" + request.headers.name(i), request.headers.value(i))
+          }
+          return mockResponse
+        }
+      }
+
+    private fun assertEchoRequest(
+      request: Request,
+      expectedBody: ByteArray,
+      interceptorUnderTest: CronetInterceptor,
+    ) {
+      val client = OkHttpClient.Builder().addInterceptor(interceptorUnderTest).build()
+      client.newCall(request).execute().use { response ->
+        assertThat(response.protocol).isEqualTo(Protocol.HTTP_1_0)
+        assertThat(response.code).isEqualTo(200)
+
+        for (requestHeaderName in request.headers.names()) {
+          assertThat(response.headers("x-request-$requestHeaderName"))
+            .isEqualTo(request.headers(requestHeaderName))
+        }
+        assertThat(response.headers("x-request-http-method")).containsExactly(request.method)
+        assertThat(response.headers("x-request-url")).containsExactly(request.url.toString())
+
+        assertThat(response.body.bytes()).isEqualTo(expectedBody)
+      }
+    }
+
+    private fun withBodyDelay(delegate: Dispatcher, delay: Long, timeUnit: TimeUnit): Dispatcher {
+      return object : Dispatcher() {
+        @Throws(InterruptedException::class)
+        override fun dispatch(request: RecordedRequest): MockResponse {
+          return delegate.dispatch(request).setBodyDelay(delay, timeUnit)
+        }
+      }
+    }
+  }
+}
