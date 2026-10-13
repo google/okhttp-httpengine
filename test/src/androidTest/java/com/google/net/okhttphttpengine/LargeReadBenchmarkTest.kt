@@ -20,7 +20,6 @@ import android.os.Build
 import android.util.Log
 import androidx.test.filters.SdkSuppress
 import androidx.test.platform.app.InstrumentationRegistry
-import com.google.common.io.ByteStreams
 import com.google.common.truth.Truth.assertThat
 import com.google.net.cronet.testing.CronetEngineTestAppRule
 import java.security.KeyFactory
@@ -112,7 +111,7 @@ class LargeReadBenchmarkTest {
 
     val privateKey =
       context.resources.openRawResource(R.raw.localhost_key).use { keyIs ->
-        val keySpec = PKCS8EncodedKeySpec(ByteStreams.toByteArray(keyIs))
+        val keySpec = PKCS8EncodedKeySpec(keyIs.readBytes())
         KeyFactory.getInstance("RSA").generatePrivate(keySpec)
       }
 

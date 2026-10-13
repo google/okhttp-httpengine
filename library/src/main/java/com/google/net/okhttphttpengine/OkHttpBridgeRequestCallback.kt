@@ -24,7 +24,6 @@ import com.google.common.util.concurrent.SettableFuture
 import java.io.IOException
 import java.net.ProtocolException
 import java.nio.ByteBuffer
-import java.util.Collections
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.BlockingQueue
 import java.util.concurrent.TimeUnit.MILLISECONDS
@@ -112,8 +111,7 @@ internal class OkHttpBridgeRequestCallback(
    */
   fun getBodySource(): ListenableFuture<Source> = bodySourceFuture
 
-  fun getUrlResponseInfoChain(): List<UrlResponseInfo> =
-    Collections.unmodifiableList(urlResponseInfoChain)
+  fun getUrlResponseInfoChain(): List<UrlResponseInfo> = urlResponseInfoChain.toList()
 
   override fun onRedirectReceived(
     urlRequest: UrlRequest,

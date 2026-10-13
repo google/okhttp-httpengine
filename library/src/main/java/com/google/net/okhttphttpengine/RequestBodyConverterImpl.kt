@@ -18,7 +18,6 @@ package com.google.net.okhttphttpengine
 
 import android.net.http.UploadDataProvider
 import android.net.http.UploadDataSink
-import com.google.common.base.Verify
 import com.google.common.util.concurrent.FutureCallback
 import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
@@ -164,10 +163,9 @@ internal class RequestBodyConverterImpl(
           throw prepareBodyTooLongException(length, totalBytesReadFromOkHttp)
         }
 
-        Verify.verify(
-          filledByteBuffer.position() == 0,
-          "END_OF_BODY reads shouldn't write anything to the buffer",
-        )
+        check(filledByteBuffer.position() == 0) {
+          "END_OF_BODY reads shouldn't write anything to the buffer"
+        }
 
         // revert the position change
         filledByteBuffer.position(bufferPosition)

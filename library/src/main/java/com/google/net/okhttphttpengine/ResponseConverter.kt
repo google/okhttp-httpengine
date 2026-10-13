@@ -17,10 +17,6 @@
 package com.google.net.okhttphttpengine
 
 import android.net.http.UrlResponseInfo
-import com.google.common.base.Ascii
-import com.google.common.base.Splitter
-import com.google.common.collect.ImmutableSet
-import com.google.common.collect.Iterables
 import com.google.common.util.concurrent.Uninterruptibles
 import java.io.IOException
 import java.net.ProtocolException
@@ -84,10 +80,7 @@ internal class ResponseConverter {
     private const val CONTENT_ENCODING_HEADER_NAME = "Content-Encoding"
 
     // https://source.chromium.org/search?q=symbol:FilterSourceStream::ParseEncodingType%20f:cc
-    private val ENCODINGS_HANDLED_BY_CRONET: ImmutableSet<String> =
-      ImmutableSet.of("br", "deflate", "gzip", "x-gzip")
-
-    private val COMMA_SPLITTER: Splitter = Splitter.on(',').trimResults().omitEmptyStrings()
+    private val ENCODINGS_HANDLED_BY_CRONET = setOf("br", "deflate", "gzip", "x-gzip")
 
     @Throws(IOException::class)
     private fun createResponse(
@@ -108,12 +101,12 @@ internal class ResponseConverter {
 
       // Theoretically, the content encodings can be scattered across multiple comma separated
       // Content-Encoding headers. This list contains individual encodings.
-      val contentEncodingItems = mutableListOf<String>()
-
-      for (contentEncodingHeaderValue in
-        cronetResponseInfo.headers.asMap[CONTENT_ENCODING_HEADER_NAME].orEmpty()) {
-        Iterables.addAll(contentEncodingItems, COMMA_SPLITTER.split(contentEncodingHeaderValue))
-      }
+      val contentEncodingItems =
+        cronetResponseInfo.headers.asMap[CONTENT_ENCODING_HEADER_NAME]
+          .orEmpty()
+          .flatMap { it.split(',') }
+          .map { it.trim() }
+          .filter { it.isNotEmpty() }
 
       val keepEncodingAffectedHeaders =
         contentEncodingItems.isEmpty() ||
@@ -152,8 +145,8 @@ internal class ResponseConverter {
         var copyHeader = true
         if (!keepEncodingAffectedHeaders) {
           if (
-            Ascii.equalsIgnoreCase(key, CONTENT_LENGTH_HEADER_NAME) ||
-              Ascii.equalsIgnoreCase(key, CONTENT_ENCODING_HEADER_NAME)
+            key.equals(CONTENT_LENGTH_HEADER_NAME, ignoreCase = true) ||
+              key.equals(CONTENT_ENCODING_HEADER_NAME, ignoreCase = true)
           ) {
             copyHeader = false
           }

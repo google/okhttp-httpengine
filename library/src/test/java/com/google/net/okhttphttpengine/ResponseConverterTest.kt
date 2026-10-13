@@ -19,12 +19,9 @@ package com.google.net.okhttphttpengine
 import android.net.http.HeaderBlock
 import android.net.http.UrlResponseInfo
 import androidx.test.ext.junit.runners.AndroidJUnit4
-import com.google.common.base.Supplier
-import com.google.common.collect.ListMultimap
-import com.google.common.collect.Maps
-import com.google.common.collect.Multimaps
 import com.google.common.truth.Truth.assertThat
 import java.nio.charset.StandardCharsets.UTF_8
+import java.util.AbstractMap
 import okhttp3.MediaType
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Protocol
@@ -67,9 +64,9 @@ class ResponseConverterTest {
     val contentTypeHeader = "text/plain; charset=UTF-8"
     val responseInfo: UrlResponseInfo =
       object : GoogleComResponseInfo() {
-        override fun customizeHeadersMultimap(multimap: ListMultimap<String, String>) {
-          multimap.put("content-length", "-1")
-          multimap.put("content-type", contentTypeHeader)
+        override fun customizeHeaders(headers: MutableMap<String, MutableList<String>>) {
+          headers.getOrPut("content-length") { mutableListOf() }.add("-1")
+          headers.getOrPut("content-type") { mutableListOf() }.add(contentTypeHeader)
         }
       }
 
@@ -88,8 +85,8 @@ class ResponseConverterTest {
   fun testInvalidBodyLength_notPresent() {
     val responseInfo: UrlResponseInfo =
       object : GoogleComResponseInfo() {
-        override fun customizeHeadersMultimap(multimap: ListMultimap<String, String>) {
-          multimap.removeAll("content-length")
+        override fun customizeHeaders(headers: MutableMap<String, MutableList<String>>) {
+          headers.remove("content-length")
         }
       }
 
@@ -107,9 +104,8 @@ class ResponseConverterTest {
   fun testInvalidBodyLength_invalidValue() {
     val responseInfo: UrlResponseInfo =
       object : GoogleComResponseInfo() {
-        override fun customizeHeadersMultimap(multimap: ListMultimap<String, String>) {
-          multimap.removeAll("content-length")
-          multimap.put("content-length", "null")
+        override fun customizeHeaders(headers: MutableMap<String, MutableList<String>>) {
+          headers["content-length"] = mutableListOf("null")
         }
       }
 
@@ -127,8 +123,8 @@ class ResponseConverterTest {
   fun testContentType_missing() {
     val responseInfo: UrlResponseInfo =
       object : GoogleComResponseInfo() {
-        override fun customizeHeadersMultimap(multimap: ListMultimap<String, String>) {
-          multimap.removeAll("content-type")
+        override fun customizeHeaders(headers: MutableMap<String, MutableList<String>>) {
+          headers.remove("content-type")
         }
       }
 
@@ -168,30 +164,30 @@ class ResponseConverterTest {
     override fun getHeaders(): HeaderBlock =
       object : HeaderBlock() {
         override fun getAsList(): List<Map.Entry<String, String>> =
-          getHeadersMultimap().entries().toList()
+          getHeadersMap().flatMap { (key, values) ->
+            values.map { value -> AbstractMap.SimpleImmutableEntry(key, value) }
+          }
 
-        override fun getAsMap(): Map<String, List<String>> = Multimaps.asMap(getHeadersMultimap())
+        override fun getAsMap(): Map<String, List<String>> = getHeadersMap()
       }
 
-    private fun getHeadersMultimap(): ListMultimap<String, String> {
-      val multimap: ListMultimap<String, String> =
-        Multimaps.newListMultimap(
-          Maps.newTreeMap(String.CASE_INSENSITIVE_ORDER),
-          Supplier { ArrayList() },
+    private fun getHeadersMap(): Map<String, List<String>> {
+      val headers =
+        sortedMapOf(
+          String.CASE_INSENSITIVE_ORDER,
+          "cache-control" to mutableListOf("private, max-age=0"),
+          "content-type" to mutableListOf("text/html; charset=UTF-8"),
+          "content-encoding" to mutableListOf("encoding-not-handled-by-cronet"),
+          "content-length" to mutableListOf(GOOGLE_COM_BODY.length.toString()),
+          "x-random-header" to mutableListOf("FooBar"),
         )
 
-      multimap.put("cache-control", "private, max-age=0")
-      multimap.put("content-type", "text/html; charset=UTF-8")
-      multimap.put("content-encoding", "encoding-not-handled-by-cronet")
-      multimap.put("content-length", GOOGLE_COM_BODY.length.toString())
-      multimap.put("x-random-header", "FooBar")
+      customizeHeaders(headers)
 
-      customizeHeadersMultimap(multimap)
-
-      return Multimaps.unmodifiableListMultimap(multimap)
+      return headers
     }
 
-    open fun customizeHeadersMultimap(multimap: ListMultimap<String, String>) {}
+    open fun customizeHeaders(headers: MutableMap<String, MutableList<String>>) {}
 
     override fun wasCached(): Boolean = false
 
