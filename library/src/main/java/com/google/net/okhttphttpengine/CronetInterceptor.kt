@@ -195,6 +195,6 @@ class CronetInterceptor private constructor(private val converter: RequestRespon
     private const val CANCELLATION_CHECK_INTERVAL_MILLIS = 500L
 
     /** Creates a [CronetInterceptor] builder. */
-    @JvmStatic fun newBuilder(cronetEngine: HttpEngine): Builder = Builder(cronetEngine)
+    fun newBuilder(cronetEngine: HttpEngine): Builder = Builder(cronetEngine)
   }
 }

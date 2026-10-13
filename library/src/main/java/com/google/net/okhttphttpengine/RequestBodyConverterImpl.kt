@@ -331,7 +331,6 @@ internal class RequestBodyConverterImpl(
   companion object {
     private const val IN_MEMORY_BODY_LENGTH_THRESHOLD_BYTES = 1024L * 1024L
 
-    @JvmStatic
     fun create(bodyReaderExecutor: ExecutorService): RequestBodyConverterImpl =
       RequestBodyConverterImpl(
         InMemoryRequestBodyConverter(),

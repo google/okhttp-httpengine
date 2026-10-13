@@ -29,7 +29,6 @@ object TestUtils {
    * @param byteCount The number of bytes to generate.
    * @return A buffer with random bytes.
    */
-  @JvmStatic
   fun generateRandomBytes(byteCount: Int): Buffer {
     val buffer = Buffer()
     val bytes = ByteArray(8192)
@@ -53,7 +52,6 @@ object TestUtils {
    * @param byteCount The number of bytes to generate.
    * @return An array with random bytes.
    */
-  @JvmStatic
   fun generateRandomBytesArray(byteCount: Int): ByteArray {
     return generateRandomBytes(byteCount).readByteArray()
   }

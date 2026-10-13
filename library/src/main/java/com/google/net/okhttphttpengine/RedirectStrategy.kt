@@ -60,12 +60,12 @@ abstract class RedirectStrategy private constructor() {
      * impossible to retrieve the body of a redirect response. As a result, a dummy empty body will
      * always be provided.
      */
-    @JvmStatic fun withoutRedirects(): RedirectStrategy = WithoutRedirects
+    fun withoutRedirects(): RedirectStrategy = WithoutRedirects
 
     /**
      * Returns a strategy which will follow redirects up to [DEFAULT_REDIRECTS] times. If more
      * redirects are attempted an exception is thrown.
      */
-    @JvmStatic fun defaultStrategy(): RedirectStrategy = DefaultRedirects
+    fun defaultStrategy(): RedirectStrategy = DefaultRedirects
   }
 }
