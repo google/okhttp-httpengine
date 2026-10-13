@@ -950,7 +950,7 @@ abstract class CallTest {
 
   @Test
   fun cancelBeforePostRequestBodyIsSent() {
-    server.enqueue(MockResponse.Builder().throttleBody(1, 750, TimeUnit.MILLISECONDS).build())
+    server.enqueue(MockResponse())
     val requestBody = "def".toRequestBody("text/plain".toMediaType())
     val requestInFlight = CountDownLatch(1)
     val callCanceled = CountDownLatch(1)
@@ -985,8 +985,11 @@ abstract class CallTest {
       }
     assertThat(exception).hasCauseThat().hasMessageThat().contains("canceled")
 
-    // The request is canceled before being fully read by the server. Such requests aren't counted.
-    assertThat(server.requestCount).isEqualTo(0)
+    // The request headers were sent before the body was held back, so MockWebServer records a
+    // truncated request with an I/O failure and an empty body.
+    val recordedRequest = server.takeRequest()
+    assertThat(recordedRequest.failure).isNotNull()
+    assertThat(recordedRequest.bodySize).isEqualTo(0)
   }
 
   @Test
