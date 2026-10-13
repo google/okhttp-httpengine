@@ -18,7 +18,6 @@ package com.google.net.okhttphttpengine
 
 import android.net.http.UploadDataProvider
 import android.net.http.UploadDataSink
-import androidx.annotation.VisibleForTesting
 import com.google.common.base.Verify
 import com.google.common.util.concurrent.FutureCallback
 import com.google.common.util.concurrent.Futures
@@ -38,7 +37,7 @@ import okhttp3.RequestBody
 import okio.Buffer
 import okio.buffer
 
-class RequestBodyConverterImpl(
+internal class RequestBodyConverterImpl(
   private val inMemoryRequestBodyConverter: InMemoryRequestBodyConverter?,
   private val streamingRequestBodyConverter: StreamingRequestBodyConverter?,
 ) : RequestBodyConverter {
@@ -65,8 +64,7 @@ class RequestBodyConverterImpl(
    *
    * This is repeated until the entire body has been read.
    */
-  @VisibleForTesting
-  class StreamingRequestBodyConverter(private val readerExecutor: ExecutorService) :
+  internal class StreamingRequestBodyConverter(private val readerExecutor: ExecutorService) :
     RequestBodyConverter {
 
     override fun convertRequestBody(
@@ -277,8 +275,7 @@ class RequestBodyConverterImpl(
    * This strategy shouldn't be used for large requests (and for requests with uncapped length) to
    * avoid OOM issues.
    */
-  @VisibleForTesting
-  class InMemoryRequestBodyConverter : RequestBodyConverter {
+  internal class InMemoryRequestBodyConverter : RequestBodyConverter {
 
     @Throws(IOException::class)
     override fun convertRequestBody(

@@ -29,7 +29,7 @@ import okio.Buffer
 import okio.Sink
 import okio.Timeout
 
-class UploadBodyDataBroker : Sink {
+internal class UploadBodyDataBroker : Sink {
 
   /**
    * The read request calls to [android.net.http.UploadDataProvider.read] associated with this

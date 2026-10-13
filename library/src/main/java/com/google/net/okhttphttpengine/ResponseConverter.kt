@@ -39,7 +39,7 @@ import okio.buffer
  * Converts Cronet's responses (or, more precisely, its chunks as they come from Cronet's
  * [android.net.http.UrlRequest.Callback]), to OkHttp's [Response].
  */
-class ResponseConverter {
+internal class ResponseConverter {
   /**
    * Creates an OkHttp's Response from the OkHttp-Cronet bridging callback.
    *

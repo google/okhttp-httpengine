@@ -23,14 +23,14 @@ abstract class RedirectStrategy private constructor() {
    * Returns whether redirects should be followed at all. If set to false, the redirect response
    * will be returned.
    */
-  abstract fun followRedirects(): Boolean
+  internal abstract fun followRedirects(): Boolean
 
   /**
    * Returns the maximum number of redirects to follow. If more redirects are attempted an exception
    * should be thrown by the component handling the request. Shouldn't be called at all if
    * [followRedirects] returns false.
    */
-  abstract fun numberOfRedirectsToFollow(): Int
+  internal abstract fun numberOfRedirectsToFollow(): Int
 
   private object WithoutRedirects : RedirectStrategy() {
     override fun followRedirects(): Boolean = false

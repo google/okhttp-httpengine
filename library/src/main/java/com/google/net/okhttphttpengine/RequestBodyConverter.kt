@@ -21,7 +21,7 @@ import java.io.IOException
 import okhttp3.RequestBody
 
 /** An interface for classes converting from OkHttp to Cronet request bodies. */
-interface RequestBodyConverter {
+internal interface RequestBodyConverter {
   @Throws(IOException::class)
   fun convertRequestBody(requestBody: RequestBody, writeTimeoutMillis: Int): UploadDataProvider
 }

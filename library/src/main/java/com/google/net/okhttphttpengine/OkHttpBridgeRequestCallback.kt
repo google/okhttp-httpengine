@@ -46,7 +46,7 @@ import okio.Timeout
  * request in flight (which is safe to assume), and relies on reasonable fairness of thread
  * scheduling, especially when handling cancellations.
  */
-open class OkHttpBridgeRequestCallback(
+internal open class OkHttpBridgeRequestCallback(
   readTimeoutMillis: Long,
   private val redirectStrategy: RedirectStrategy,
 ) : UrlRequest.Callback {
