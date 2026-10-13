@@ -46,10 +46,18 @@ import okio.Timeout
  * request in flight (which is safe to assume), and relies on reasonable fairness of thread
  * scheduling, especially when handling cancellations.
  */
-internal open class OkHttpBridgeRequestCallback(
+internal class OkHttpBridgeRequestCallback(
   readTimeoutMillis: Long,
   private val redirectStrategy: RedirectStrategy,
 ) : UrlRequest.Callback {
+
+  internal constructor(
+    responseInfo: UrlResponseInfo,
+    bodySource: Source,
+  ) : this(readTimeoutMillis = 0, redirectStrategy = RedirectStrategy.defaultStrategy()) {
+    check(headersFuture.set(responseInfo))
+    check(bodySourceFuture.set(bodySource))
+  }
 
   /** A bridge between Cronet's asynchronous callbacks and OkHttp's blocking stream-like reads. */
   private val bodySourceFuture: SettableFuture<Source> = SettableFuture.create()
@@ -94,7 +102,7 @@ internal open class OkHttpBridgeRequestCallback(
   }
 
   /** Returns the [UrlResponseInfo] for the request associated with this callback. */
-  open fun getUrlResponseInfo(): ListenableFuture<UrlResponseInfo> = headersFuture
+  fun getUrlResponseInfo(): ListenableFuture<UrlResponseInfo> = headersFuture
 
   /**
    * Returns the OkHttp [Source] for the request associated with this callback.
@@ -102,7 +110,7 @@ internal open class OkHttpBridgeRequestCallback(
    * Note that retrieving data from the `Source` instance might block further as the response body
    * is streamed.
    */
-  open fun getBodySource(): ListenableFuture<Source> = bodySourceFuture
+  fun getBodySource(): ListenableFuture<Source> = bodySourceFuture
 
   fun getUrlResponseInfoChain(): List<UrlResponseInfo> =
     Collections.unmodifiableList(urlResponseInfoChain)

@@ -24,8 +24,6 @@ import com.google.common.collect.ListMultimap
 import com.google.common.collect.Maps
 import com.google.common.collect.Multimaps
 import com.google.common.truth.Truth.assertThat
-import com.google.common.util.concurrent.Futures
-import com.google.common.util.concurrent.ListenableFuture
 import java.nio.charset.StandardCharsets.UTF_8
 import okhttp3.MediaType
 import okhttp3.MediaType.Companion.toMediaType
@@ -39,16 +37,13 @@ import org.junit.runner.RunWith
 @RunWith(AndroidJUnit4::class)
 class ResponseConverterTest {
 
-  // TODO: Separate the getters to an interface and make OkHttpBridgeRequestCallback final
-  private lateinit var mockRequestCallback: OkHttpBridgeRequestCallback
-
   private val underTest = ResponseConverter()
 
   @Test
   fun testAllFields_success() {
-    mockRequestCallback = createMockCallback(GoogleComResponseInfo(), createGoogleComBodySource())
+    val callback = OkHttpBridgeRequestCallback(GoogleComResponseInfo(), createGoogleComBodySource())
 
-    val actualResponse = underTest.toResponse(GOOGLE_COM_REQUEST, mockRequestCallback)
+    val actualResponse = underTest.toResponse(GOOGLE_COM_REQUEST, callback)
 
     assertThat(actualResponse.code).isEqualTo(200)
     assertThat(actualResponse.message).isEmpty()
@@ -78,9 +73,9 @@ class ResponseConverterTest {
         }
       }
 
-    mockRequestCallback = createMockCallback(responseInfo, createGoogleComBodySource())
+    val callback = OkHttpBridgeRequestCallback(responseInfo, createGoogleComBodySource())
 
-    val actualResponse = underTest.toResponse(GOOGLE_COM_REQUEST, mockRequestCallback)
+    val actualResponse = underTest.toResponse(GOOGLE_COM_REQUEST, callback)
 
     val body = actualResponse.body
     assertThat(body.contentLength()).isEqualTo(-1)
@@ -98,9 +93,9 @@ class ResponseConverterTest {
         }
       }
 
-    mockRequestCallback = createMockCallback(responseInfo, createGoogleComBodySource())
+    val callback = OkHttpBridgeRequestCallback(responseInfo, createGoogleComBodySource())
 
-    val actualResponse = underTest.toResponse(GOOGLE_COM_REQUEST, mockRequestCallback)
+    val actualResponse = underTest.toResponse(GOOGLE_COM_REQUEST, callback)
 
     val body = actualResponse.body
     assertThat(body.contentLength()).isEqualTo(-1)
@@ -118,9 +113,9 @@ class ResponseConverterTest {
         }
       }
 
-    mockRequestCallback = createMockCallback(responseInfo, createGoogleComBodySource())
+    val callback = OkHttpBridgeRequestCallback(responseInfo, createGoogleComBodySource())
 
-    val actualResponse = underTest.toResponse(GOOGLE_COM_REQUEST, mockRequestCallback)
+    val actualResponse = underTest.toResponse(GOOGLE_COM_REQUEST, callback)
 
     val body = actualResponse.body
     assertThat(body.contentLength()).isEqualTo(-1)
@@ -137,9 +132,9 @@ class ResponseConverterTest {
         }
       }
 
-    mockRequestCallback = createMockCallback(responseInfo, createGoogleComBodySource())
+    val callback = OkHttpBridgeRequestCallback(responseInfo, createGoogleComBodySource())
 
-    val actualResponse = underTest.toResponse(GOOGLE_COM_REQUEST, mockRequestCallback)
+    val actualResponse = underTest.toResponse(GOOGLE_COM_REQUEST, callback)
     val body = actualResponse.body
     assertThat(body.contentType()).isNull()
     assertThat(body.string()).isEqualTo(GOOGLE_COM_BODY)
@@ -152,9 +147,9 @@ class ResponseConverterTest {
         override fun getNegotiatedProtocol(): String = "CoolCustomProtocol"
       }
 
-    mockRequestCallback = createMockCallback(responseInfo, createGoogleComBodySource())
+    val callback = OkHttpBridgeRequestCallback(responseInfo, createGoogleComBodySource())
 
-    val actualResponse = underTest.toResponse(GOOGLE_COM_REQUEST, mockRequestCallback)
+    val actualResponse = underTest.toResponse(GOOGLE_COM_REQUEST, callback)
     assertThat(actualResponse.protocol).isEqualTo(Protocol.HTTP_1_0)
     assertThat(actualResponse.body.string()).isEqualTo(GOOGLE_COM_BODY)
   }
@@ -217,21 +212,6 @@ class ResponseConverterTest {
       val sourceBuffer = Buffer()
       sourceBuffer.writeString(GOOGLE_COM_BODY, UTF_8)
       return sourceBuffer
-    }
-
-    private fun createMockCallback(
-      responseInfo: UrlResponseInfo,
-      bodySource: Source,
-    ): OkHttpBridgeRequestCallback {
-      val responseInfoFuture: ListenableFuture<UrlResponseInfo> =
-        Futures.immediateFuture(responseInfo)
-      val bodySourceFuture: ListenableFuture<Source> = Futures.immediateFuture(bodySource)
-
-      return object : OkHttpBridgeRequestCallback(0, RedirectStrategy.defaultStrategy()) {
-        override fun getUrlResponseInfo(): ListenableFuture<UrlResponseInfo> = responseInfoFuture
-
-        override fun getBodySource(): ListenableFuture<Source> = bodySourceFuture
-      }
     }
   }
 }

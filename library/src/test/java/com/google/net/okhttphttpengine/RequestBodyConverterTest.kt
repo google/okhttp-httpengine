@@ -134,7 +134,7 @@ class RequestBodyConverterTest {
   fun testDelegating_long_handledByStreaming() {
     val converter =
       RequestBodyConverterImpl(
-        null,
+        FAILING_CONVERTER,
         StreamingRequestBodyConverter(Executors.newSingleThreadExecutor()),
       )
 
@@ -147,7 +147,7 @@ class RequestBodyConverterTest {
 
   @Test
   fun testDelegating_short_handledByInMemory() {
-    val converter = RequestBodyConverterImpl(InMemoryRequestBodyConverter(), null)
+    val converter = RequestBodyConverterImpl(InMemoryRequestBodyConverter(), FAILING_CONVERTER)
 
     val content = TestUtils.generateRandomBytesArray(KB_56)
     val requestBody: RequestBody = TestRequestBody(content)
@@ -160,7 +160,7 @@ class RequestBodyConverterTest {
   fun testDelegating_unknownLength_handledByStreaming() {
     val converter =
       RequestBodyConverterImpl(
-        null,
+        FAILING_CONVERTER,
         StreamingRequestBodyConverter(Executors.newSingleThreadExecutor()),
       )
 
@@ -257,6 +257,10 @@ class RequestBodyConverterTest {
     private const val KB_56 = 56 * 1024
     private const val MB_2 = 2 * 1024 * 1024
     private const val NO_TIMEOUT = 0
+
+    private val FAILING_CONVERTER = RequestBodyConverter { _, _ ->
+      throw AssertionError("Unexpected converter call")
+    }
 
     /** Reads the entire body from the given [UploadDataProvider] and returns it as a byte array. */
     @Throws(Exception::class)

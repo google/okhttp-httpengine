@@ -38,8 +38,8 @@ import okio.Buffer
 import okio.buffer
 
 internal class RequestBodyConverterImpl(
-  private val inMemoryRequestBodyConverter: InMemoryRequestBodyConverter?,
-  private val streamingRequestBodyConverter: StreamingRequestBodyConverter?,
+  private val inMemoryRequestBodyConverter: RequestBodyConverter,
+  private val streamingRequestBodyConverter: RequestBodyConverter,
 ) : RequestBodyConverter {
 
   @Throws(IOException::class)
@@ -49,9 +49,9 @@ internal class RequestBodyConverterImpl(
   ): UploadDataProvider {
     val contentLength = requestBody.contentLength()
     return if (contentLength == -1L || contentLength > IN_MEMORY_BODY_LENGTH_THRESHOLD_BYTES) {
-      streamingRequestBodyConverter!!.convertRequestBody(requestBody, writeTimeoutMillis)
+      streamingRequestBodyConverter.convertRequestBody(requestBody, writeTimeoutMillis)
     } else {
-      inMemoryRequestBodyConverter!!.convertRequestBody(requestBody, writeTimeoutMillis)
+      inMemoryRequestBodyConverter.convertRequestBody(requestBody, writeTimeoutMillis)
     }
   }
 
