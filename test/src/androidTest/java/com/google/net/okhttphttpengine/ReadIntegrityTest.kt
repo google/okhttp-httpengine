@@ -18,7 +18,6 @@ package com.google.net.okhttphttpengine
 
 import com.google.common.truth.Truth.assertThat
 import com.google.net.cronet.testing.CronetEngineTestAppRule
-import okhttp3.Call
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.mockwebserver.MockResponse
@@ -47,7 +46,7 @@ class ReadIntegrityTest {
 
   @Test
   fun testReadIntegrity() {
-    val callFactory: Call.Factory =
+    val callFactory =
       OkHttpClient.Builder()
         .addInterceptor(CronetInterceptor.newBuilder(cronetEngineRule.engine).build())
         .build()
@@ -63,14 +62,14 @@ class ReadIntegrityTest {
 
     val request = Request.Builder().url(server.url("/")).build()
     val call = callFactory.newCall(request)
-    val response = call.execute()
+    call.execute().use { response ->
+      val actualResponseBody = Buffer()
+      val actualBytesRead = response.body.source().readAll(actualResponseBody)
 
-    val actualResponseBody = Buffer()
-    val actualBytesRead = response.body.source().readAll(actualResponseBody)
-
-    assertThat(response.code).isEqualTo(200)
-    assertThat(actualBytesRead).isEqualTo(responseSizeBytes.toLong())
-    assertThat(actualResponseBody).isEqualTo(expectedResponseBody)
+      assertThat(response.code).isEqualTo(200)
+      assertThat(actualBytesRead).isEqualTo(responseSizeBytes.toLong())
+      assertThat(actualResponseBody).isEqualTo(expectedResponseBody)
+    }
   }
 
   companion object {
@@ -85,8 +84,8 @@ class ReadIntegrityTest {
 
     @Parameters(name = "{0}")
     @JvmStatic
-    fun parameters(): Collection<Array<Any>> {
-      return listOf(
+    fun parameters(): Collection<Array<Any>> =
+      listOf(
         arrayOf(0),
         arrayOf(1),
         arrayOf(2),
@@ -127,6 +126,5 @@ class ReadIntegrityTest {
         arrayOf(CRONET_BYTE_BUFFER_CAPACITY * 2 + OKIO_SEGMENT_SIZE * 3),
         arrayOf(CRONET_BYTE_BUFFER_CAPACITY * 2 + OKIO_SEGMENT_SIZE * 3 + 1),
       )
-    }
   }
 }

@@ -22,7 +22,6 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.google.common.truth.Truth.assertThat
 import java.nio.charset.StandardCharsets.UTF_8
 import java.util.AbstractMap
-import okhttp3.MediaType
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Protocol
 import okhttp3.Request
@@ -62,7 +61,7 @@ class ResponseConverterTest {
   @Test
   fun testMultipleHeaders_lastWinsForBodyParams() {
     val contentTypeHeader = "text/plain; charset=UTF-8"
-    val responseInfo: UrlResponseInfo =
+    val responseInfo =
       object : GoogleComResponseInfo() {
         override fun customizeHeaders(headers: MutableMap<String, MutableList<String>>) {
           headers.getOrPut("content-length") { mutableListOf() }.add("-1")
@@ -83,7 +82,7 @@ class ResponseConverterTest {
 
   @Test
   fun testInvalidBodyLength_notPresent() {
-    val responseInfo: UrlResponseInfo =
+    val responseInfo =
       object : GoogleComResponseInfo() {
         override fun customizeHeaders(headers: MutableMap<String, MutableList<String>>) {
           headers.remove("content-length")
@@ -102,7 +101,7 @@ class ResponseConverterTest {
 
   @Test
   fun testInvalidBodyLength_invalidValue() {
-    val responseInfo: UrlResponseInfo =
+    val responseInfo =
       object : GoogleComResponseInfo() {
         override fun customizeHeaders(headers: MutableMap<String, MutableList<String>>) {
           headers["content-length"] = mutableListOf("null")
@@ -121,7 +120,7 @@ class ResponseConverterTest {
 
   @Test
   fun testContentType_missing() {
-    val responseInfo: UrlResponseInfo =
+    val responseInfo =
       object : GoogleComResponseInfo() {
         override fun customizeHeaders(headers: MutableMap<String, MutableList<String>>) {
           headers.remove("content-type")
@@ -138,7 +137,7 @@ class ResponseConverterTest {
 
   @Test
   fun testNegotiatedProtocol_unknownValue_fallsBackToHttp1() {
-    val responseInfo: UrlResponseInfo =
+    val responseInfo =
       object : GoogleComResponseInfo() {
         override fun getNegotiatedProtocol(): String = "CoolCustomProtocol"
       }
@@ -197,17 +196,12 @@ class ResponseConverterTest {
   }
 
   companion object {
-    private val GOOGLE_COM_REQUEST: Request =
-      Request.Builder().get().url("http://www.google.com").build()
+    private val GOOGLE_COM_REQUEST = Request.Builder().get().url("http://www.google.com").build()
 
     private const val GOOGLE_COM_BODY = "Hello from Google!"
 
-    private val GOOGLE_COM_MEDIA_TYPE: MediaType = "text/html; charset=UTF-8".toMediaType()
+    private val GOOGLE_COM_MEDIA_TYPE = "text/html; charset=UTF-8".toMediaType()
 
-    private fun createGoogleComBodySource(): Source {
-      val sourceBuffer = Buffer()
-      sourceBuffer.writeString(GOOGLE_COM_BODY, UTF_8)
-      return sourceBuffer
-    }
+    private fun createGoogleComBodySource(): Source = Buffer().writeString(GOOGLE_COM_BODY, UTF_8)
   }
 }

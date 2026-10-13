@@ -33,8 +33,8 @@ class CronetEngineTestAppRule : TestRule {
   val engine: HttpEngine
     get() = checkNotNull(_engine)
 
-  override fun apply(base: Statement, description: Description): Statement {
-    return object : Statement() {
+  override fun apply(base: Statement, description: Description): Statement =
+    object : Statement() {
       override fun evaluate() {
         ActivityScenario.launch(MainActivity::class.java).use { activityScenario ->
           activityScenario.onActivity(
@@ -50,7 +50,6 @@ class CronetEngineTestAppRule : TestRule {
         }
       }
     }
-  }
 
   internal fun interface CronetEngineAction {
     fun perform(engine: HttpEngine)
@@ -59,20 +58,18 @@ class CronetEngineTestAppRule : TestRule {
   companion object {
     private fun createCronetTestAppAction(
       cronetEngineAction: CronetEngineAction
-    ): ActivityAction<MainActivity> {
-      return ActivityAction { activity ->
-        StrictMode.setThreadPolicy(ThreadPolicy.LAX)
-        try {
-          cronetEngineAction.perform(activity.cronetEngine)
-        } catch (e: RuntimeException) {
-          throw e
-        } catch (e: Error) {
-          throw e
-        } catch (e: Exception) {
-          throw RuntimeException(e)
-        } catch (t: Throwable) {
-          throw AssertionError("Exception and errors are both handled above!", t)
-        }
+    ): ActivityAction<MainActivity> = ActivityAction { activity ->
+      StrictMode.setThreadPolicy(ThreadPolicy.LAX)
+      try {
+        cronetEngineAction.perform(activity.cronetEngine)
+      } catch (e: RuntimeException) {
+        throw e
+      } catch (e: Error) {
+        throw e
+      } catch (e: Exception) {
+        throw RuntimeException(e)
+      } catch (t: Throwable) {
+        throw AssertionError("Exception and errors are both handled above!", t)
       }
     }
   }

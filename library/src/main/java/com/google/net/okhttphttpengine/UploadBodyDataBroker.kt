@@ -21,7 +21,6 @@ import com.google.common.util.concurrent.SettableFuture
 import java.io.IOException
 import java.nio.ByteBuffer
 import java.util.concurrent.ArrayBlockingQueue
-import java.util.concurrent.BlockingQueue
 import java.util.concurrent.Future
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
@@ -37,8 +36,7 @@ internal class UploadBodyDataBroker : Sink {
    *
    * We don't expect more than one parallel read call for a single request body provider.
    */
-  private val pendingRead: BlockingQueue<Pair<ByteBuffer, SettableFuture<ReadResult>>> =
-    ArrayBlockingQueue(1)
+  private val pendingRead = ArrayBlockingQueue<Pair<ByteBuffer, SettableFuture<ReadResult>>>(1)
 
   /**
    * Whether the sink has been closed.
@@ -118,15 +116,13 @@ internal class UploadBodyDataBroker : Sink {
     }
   }
 
-  @Throws(IOException::class)
-  private fun getPendingCronetRead(): Pair<ByteBuffer, SettableFuture<ReadResult>> {
+  private fun getPendingCronetRead(): Pair<ByteBuffer, SettableFuture<ReadResult>> =
     try {
-      return pendingRead.take()
+      pendingRead.take()
     } catch (e: InterruptedException) {
       Thread.currentThread().interrupt()
       throw IOException("Interrupted while waiting for a read to finish!")
     }
-  }
 
   /**
    * Signals that we're done writing the request body and no future bytes will be sent.

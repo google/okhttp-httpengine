@@ -25,7 +25,6 @@ import java.io.IOException
 import java.net.ProtocolException
 import java.nio.ByteBuffer
 import java.util.concurrent.ArrayBlockingQueue
-import java.util.concurrent.BlockingQueue
 import java.util.concurrent.TimeUnit.MILLISECONDS
 import java.util.concurrent.atomic.AtomicBoolean
 import okio.Buffer
@@ -59,7 +58,7 @@ internal class OkHttpBridgeRequestCallback(
   }
 
   /** A bridge between Cronet's asynchronous callbacks and OkHttp's blocking stream-like reads. */
-  private val bodySourceFuture: SettableFuture<Source> = SettableFuture.create()
+  private val bodySourceFuture = SettableFuture.create<Source>()
 
   /** Signal whether the request is finished and the response has been fully read. */
   private val finished = AtomicBoolean(false)
@@ -74,44 +73,42 @@ internal class OkHttpBridgeRequestCallback(
    * Has a capacity of 2 - at most one slot for a read result and at most 1 slot for cancellation
    * signal, this guarantees that all inserts are non blocking.
    */
-  private val callbackResults: BlockingQueue<CallbackResult> = ArrayBlockingQueue(2)
+  private val callbackResults = ArrayBlockingQueue<CallbackResult>(2)
 
   /** The response headers. */
-  private val headersFuture: SettableFuture<UrlResponseInfo> = SettableFuture.create()
+  private val headersFuture = SettableFuture.create<UrlResponseInfo>()
 
   /** The read timeout as specified by OkHttp. */
-  private val readTimeoutMillis: Long
+  // So that we don't have to special case infinity. Int.MAX_VALUE is ~infinity for all practical
+  // use cases.
+  private val readTimeoutMillis: Long =
+    if (readTimeoutMillis == 0L) Int.MAX_VALUE.toLong() else readTimeoutMillis
 
   /** The previous responses as reported to [onRedirectReceived], from oldest to newest. */
-  private val urlResponseInfoChain = mutableListOf<UrlResponseInfo>()
+  private val _urlResponseInfoChain = mutableListOf<UrlResponseInfo>()
 
   /** The request being processed. Set when the request is first seen by the callback. */
   @Volatile private var request: UrlRequest? = null
 
   init {
     require(readTimeoutMillis >= 0)
-
-    // So that we don't have to special case infinity. Int.MAX_VALUE is ~infinity for all practical
-    // use cases.
-    if (readTimeoutMillis == 0L) {
-      this.readTimeoutMillis = Int.MAX_VALUE.toLong()
-    } else {
-      this.readTimeoutMillis = readTimeoutMillis
-    }
   }
 
-  /** Returns the [UrlResponseInfo] for the request associated with this callback. */
-  fun getUrlResponseInfo(): ListenableFuture<UrlResponseInfo> = headersFuture
+  /** The [UrlResponseInfo] for the request associated with this callback. */
+  val urlResponseInfo: ListenableFuture<UrlResponseInfo>
+    get() = headersFuture
 
   /**
-   * Returns the OkHttp [Source] for the request associated with this callback.
+   * The OkHttp [Source] for the request associated with this callback.
    *
    * Note that retrieving data from the `Source` instance might block further as the response body
    * is streamed.
    */
-  fun getBodySource(): ListenableFuture<Source> = bodySourceFuture
+  val bodySource: ListenableFuture<Source>
+    get() = bodySourceFuture
 
-  fun getUrlResponseInfoChain(): List<UrlResponseInfo> = urlResponseInfoChain.toList()
+  val urlResponseInfoChain: List<UrlResponseInfo>
+    get() = _urlResponseInfoChain.toList()
 
   override fun onRedirectReceived(
     urlRequest: UrlRequest,
@@ -129,7 +126,7 @@ internal class OkHttpBridgeRequestCallback(
     }
 
     // We should follow redirects and we haven't hit the cap yet
-    urlResponseInfoChain.add(urlResponseInfo)
+    _urlResponseInfoChain.add(urlResponseInfo)
     if (urlResponseInfo.urlChain.size <= redirectStrategy.numberOfRedirectsToFollow()) {
       urlRequest.followRedirect()
       return
@@ -277,7 +274,6 @@ internal class OkHttpBridgeRequestCallback(
      *   UrlRequest.Callback.onReadCompleted(). Returns false for any other outcome: onCanceled(),
      *   onFailed(), onSucceeded() callbacks, or timeout.
      */
-    @Throws(IOException::class)
     private fun fillBuffer(): Boolean {
       val localBuffer = buffer!!
       check(localBuffer.position() == 0) { "Buffer position is not 0" }
@@ -364,9 +360,8 @@ internal class OkHttpBridgeRequestCallback(
      * @param byteCount The maximum number of bytes to copy.
      * @return the number of bytes written to the buffer.
      */
-    @Throws(IOException::class)
-    private fun copyByteBufferToOkioBuffer(from: ByteBuffer, to: Buffer, byteCount: Long): Int {
-      return if (from.remaining() <= byteCount) {
+    private fun copyByteBufferToOkioBuffer(from: ByteBuffer, to: Buffer, byteCount: Long): Int =
+      if (from.remaining() <= byteCount) {
         to.write(from)
       } else {
         val originalLimit = from.limit()
@@ -380,6 +375,5 @@ internal class OkHttpBridgeRequestCallback(
           from.limit(originalLimit)
         }
       }
-    }
   }
 }

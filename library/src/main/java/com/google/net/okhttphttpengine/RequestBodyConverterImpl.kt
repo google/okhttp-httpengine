@@ -41,7 +41,6 @@ internal class RequestBodyConverterImpl(
   private val streamingRequestBodyConverter: RequestBodyConverter,
 ) : RequestBodyConverter {
 
-  @Throws(IOException::class)
   override fun convertRequestBody(
     requestBody: RequestBody,
     writeTimeoutMillis: Int,
@@ -114,7 +113,6 @@ internal class RequestBodyConverterImpl(
       // UploadBodyDataBroker#getPendingCronetRead (which blocks on pendingRead.take()) unblocks
       // and terminates instead of leaking the executor thread.
       @SuppressWarnings("Interruption")
-      @Throws(IOException::class)
       private fun readKnownBodyLength(uploadDataSink: UploadDataSink, byteBuffer: ByteBuffer) {
         try {
           val readResult = readFromOkHttp(byteBuffer)
@@ -148,7 +146,6 @@ internal class RequestBodyConverterImpl(
        * result, when we read the advertised number of bytes, we need to make sure that the stream
        * is indeed finished.
        */
-      @Throws(IOException::class, TimeoutException::class, ExecutionException::class)
       private fun handleLastBodyRead(uploadDataSink: UploadDataSink, filledByteBuffer: ByteBuffer) {
         // We reuse the same buffer for the END_OF_DATA read (it should be non-destructive and if
         // it overwrites what's in there we don't mind as that's an error anyway). We just need
@@ -237,7 +234,6 @@ internal class RequestBodyConverterImpl(
         }
       }
 
-      @Throws(TimeoutException::class, ExecutionException::class)
       private fun readFromOkHttp(byteBuffer: ByteBuffer): ReadResult {
         val positionBeforeRead = byteBuffer.position()
         val readResult =
@@ -275,7 +271,6 @@ internal class RequestBodyConverterImpl(
    */
   internal class InMemoryRequestBodyConverter : RequestBodyConverter {
 
-    @Throws(IOException::class)
     override fun convertRequestBody(
       requestBody: RequestBody,
       writeTimeoutMillis: Int,

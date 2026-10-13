@@ -26,7 +26,6 @@ import com.google.net.okhttphttpengine.RequestBodyConverterImpl.InMemoryRequestB
 import com.google.net.okhttphttpengine.RequestBodyConverterImpl.StreamingRequestBodyConverter
 import java.io.IOException
 import java.nio.ByteBuffer
-import java.util.concurrent.ExecutionException
 import java.util.concurrent.Executors
 import okhttp3.MediaType
 import okhttp3.RequestBody
@@ -41,14 +40,14 @@ import org.junit.runner.RunWith
 @RunWith(AndroidJUnit4::class)
 class RequestBodyConverterTest {
 
-  @get:Rule val globalTimeout: Timeout = Timeout.seconds(5)
+  @get:Rule val globalTimeout = Timeout.seconds(5)
 
   @Test
   fun testInMemory_knownLength() {
-    val converter: RequestBodyConverter = InMemoryRequestBodyConverter()
+    val converter = InMemoryRequestBodyConverter()
 
     val content = TestUtils.generateRandomBytesArray(KB_56)
-    val requestBody: RequestBody = TestRequestBody(content)
+    val requestBody = TestRequestBody(content)
     val provider = converter.convertRequestBody(requestBody, NO_TIMEOUT)
 
     assertThat(readAll(provider)).isEqualTo(content)
@@ -56,10 +55,10 @@ class RequestBodyConverterTest {
 
   @Test
   fun testInMemory_knownLength_actualBodyTooShort() {
-    val converter: RequestBodyConverter = InMemoryRequestBodyConverter()
+    val converter = InMemoryRequestBodyConverter()
 
     val content = TestUtils.generateRandomBytesArray(KB_56)
-    val requestBody: RequestBody = TestRequestBody(content, (KB_56 + 1).toLong())
+    val requestBody = TestRequestBody(content, (KB_56 + 1).toLong())
     val provider = converter.convertRequestBody(requestBody, NO_TIMEOUT)
 
     val exception = assertThrows(IOException::class.java) { readAll(provider) }
@@ -68,10 +67,10 @@ class RequestBodyConverterTest {
 
   @Test
   fun testInMemory_knownLength_actualBodyTooLong() {
-    val converter: RequestBodyConverter = InMemoryRequestBodyConverter()
+    val converter = InMemoryRequestBodyConverter()
 
     val content = TestUtils.generateRandomBytesArray(KB_56)
-    val requestBody: RequestBody = TestRequestBody(content, (KB_56 - 1).toLong())
+    val requestBody = TestRequestBody(content, (KB_56 - 1).toLong())
     val provider = converter.convertRequestBody(requestBody, NO_TIMEOUT)
 
     val exception = assertThrows(IOException::class.java) { readAll(provider) }
@@ -80,11 +79,10 @@ class RequestBodyConverterTest {
 
   @Test
   fun testStreaming_unknownLength() {
-    val converter: RequestBodyConverter =
-      StreamingRequestBodyConverter(Executors.newSingleThreadExecutor())
+    val converter = StreamingRequestBodyConverter(Executors.newSingleThreadExecutor())
 
     val content = TestUtils.generateRandomBytesArray(KB_56)
-    val requestBody: RequestBody = TestRequestBody(content, -1)
+    val requestBody = TestRequestBody(content, -1)
     val provider = converter.convertRequestBody(requestBody, NO_TIMEOUT)
 
     assertThat(readAll(provider)).isEqualTo(content)
@@ -92,11 +90,10 @@ class RequestBodyConverterTest {
 
   @Test
   fun testStreaming_knownLength() {
-    val converter: RequestBodyConverter =
-      StreamingRequestBodyConverter(Executors.newSingleThreadExecutor())
+    val converter = StreamingRequestBodyConverter(Executors.newSingleThreadExecutor())
 
     val content = TestUtils.generateRandomBytesArray(KB_56)
-    val requestBody: RequestBody = TestRequestBody(content)
+    val requestBody = TestRequestBody(content)
     val provider = converter.convertRequestBody(requestBody, NO_TIMEOUT)
 
     assertThat(readAll(provider)).isEqualTo(content)
@@ -104,11 +101,10 @@ class RequestBodyConverterTest {
 
   @Test
   fun testStreaming_knownLength_actualBodyTooShort() {
-    val converter: RequestBodyConverter =
-      StreamingRequestBodyConverter(Executors.newSingleThreadExecutor())
+    val converter = StreamingRequestBodyConverter(Executors.newSingleThreadExecutor())
 
     val content = TestUtils.generateRandomBytesArray(KB_56)
-    val requestBody: RequestBody = TestRequestBody(content, (KB_56 + 1).toLong())
+    val requestBody = TestRequestBody(content, (KB_56 + 1).toLong())
     val provider = converter.convertRequestBody(requestBody, NO_TIMEOUT)
 
     val exception = assertThrows(IOException::class.java) { readAll(provider) }
@@ -117,11 +113,10 @@ class RequestBodyConverterTest {
 
   @Test
   fun testStreaming_knownLength_actualBodyTooLong() {
-    val converter: RequestBodyConverter =
-      StreamingRequestBodyConverter(Executors.newSingleThreadExecutor())
+    val converter = StreamingRequestBodyConverter(Executors.newSingleThreadExecutor())
 
     val content = TestUtils.generateRandomBytesArray(KB_56)
-    val requestBody: RequestBody = TestRequestBody(content, (KB_56 - 1).toLong())
+    val requestBody = TestRequestBody(content, (KB_56 - 1).toLong())
     val provider = converter.convertRequestBody(requestBody, NO_TIMEOUT)
 
     val exception = assertThrows(IOException::class.java) { readAll(provider) }
@@ -139,7 +134,7 @@ class RequestBodyConverterTest {
       )
 
     val content = TestUtils.generateRandomBytesArray(MB_2)
-    val requestBody: RequestBody = TestRequestBody(content)
+    val requestBody = TestRequestBody(content)
     val provider = converter.convertRequestBody(requestBody, NO_TIMEOUT)
 
     assertThat(readAll(provider)).isEqualTo(content)
@@ -150,7 +145,7 @@ class RequestBodyConverterTest {
     val converter = RequestBodyConverterImpl(InMemoryRequestBodyConverter(), FAILING_CONVERTER)
 
     val content = TestUtils.generateRandomBytesArray(KB_56)
-    val requestBody: RequestBody = TestRequestBody(content)
+    val requestBody = TestRequestBody(content)
     val provider = converter.convertRequestBody(requestBody, NO_TIMEOUT)
 
     assertThat(readAll(provider)).isEqualTo(content)
@@ -165,7 +160,7 @@ class RequestBodyConverterTest {
       )
 
     val content = TestUtils.generateRandomBytesArray(KB_56)
-    val requestBody: RequestBody = TestRequestBody(content, -1)
+    val requestBody = TestRequestBody(content, -1)
     val provider = converter.convertRequestBody(requestBody, NO_TIMEOUT)
 
     assertThat(readAll(provider)).isEqualTo(content)
@@ -173,10 +168,10 @@ class RequestBodyConverterTest {
 
   @Test
   fun testInMemory_knownLength_closeSinkAfterWrite() {
-    val converter: RequestBodyConverter = InMemoryRequestBodyConverter()
+    val converter = InMemoryRequestBodyConverter()
 
     val content = TestUtils.generateRandomBytesArray(KB_56)
-    val requestBody: RequestBody = TestRequestBody(content, content.size.toLong(), true)
+    val requestBody = TestRequestBody(content, content.size.toLong(), true)
     val provider = converter.convertRequestBody(requestBody, NO_TIMEOUT)
 
     assertThat(readAll(provider)).isEqualTo(content)
@@ -184,11 +179,10 @@ class RequestBodyConverterTest {
 
   @Test
   fun testStreaming_unknownLength_closeSinkAfterWrite() {
-    val converter: RequestBodyConverter =
-      StreamingRequestBodyConverter(Executors.newSingleThreadExecutor())
+    val converter = StreamingRequestBodyConverter(Executors.newSingleThreadExecutor())
 
     val content = TestUtils.generateRandomBytesArray(KB_56)
-    val requestBody: RequestBody = TestRequestBody(content, -1, true)
+    val requestBody = TestRequestBody(content, -1, true)
     val provider = converter.convertRequestBody(requestBody, NO_TIMEOUT)
 
     assertThat(readAll(provider)).isEqualTo(content)
@@ -196,11 +190,10 @@ class RequestBodyConverterTest {
 
   @Test
   fun testStreaming_knownLength_closeSinkAfterWrite() {
-    val converter: RequestBodyConverter =
-      StreamingRequestBodyConverter(Executors.newSingleThreadExecutor())
+    val converter = StreamingRequestBodyConverter(Executors.newSingleThreadExecutor())
 
     val content = TestUtils.generateRandomBytesArray(KB_56)
-    val requestBody: RequestBody = TestRequestBody(content, content.size.toLong(), true)
+    val requestBody = TestRequestBody(content, content.size.toLong(), true)
     val provider = converter.convertRequestBody(requestBody, NO_TIMEOUT)
 
     assertThat(readAll(provider)).isEqualTo(content)
@@ -227,7 +220,7 @@ class RequestBodyConverterTest {
 
   private class TestUploadDataSink : UploadDataSink() {
 
-    private val result: SettableFuture<Boolean> = SettableFuture.create()
+    private val result = SettableFuture.create<Boolean>()
 
     override fun onReadSucceeded(finalChunk: Boolean) {
       result.set(finalChunk)
@@ -241,7 +234,6 @@ class RequestBodyConverterTest {
      * Waits for [onReadSucceeded] or [onReadError] to be called and returns the value of
      * `finalChunk` from `onReadSucceeded`.
      */
-    @Throws(ExecutionException::class)
     fun waitForCallback(): Boolean = Uninterruptibles.getUninterruptibly(result)
 
     override fun onRewindSucceeded() {
@@ -263,7 +255,6 @@ class RequestBodyConverterTest {
     }
 
     /** Reads the entire body from the given [UploadDataProvider] and returns it as a byte array. */
-    @Throws(Exception::class)
     private fun readAll(uploadDataProvider: UploadDataProvider): ByteArray {
       val buffer = Buffer()
       val byteBuffer = ByteBuffer.allocateDirect(8 * 1024)

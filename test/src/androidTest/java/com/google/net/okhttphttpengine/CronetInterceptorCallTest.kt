@@ -32,25 +32,22 @@ class CronetInterceptorCallTest : CallTest() {
 
   @get:Rule val engineRule = CronetEngineTestAppRule()
 
-  override fun createUnderTest(): Call.Factory {
-    return OkHttpClient.Builder()
+  override fun createUnderTest(): Call.Factory =
+    OkHttpClient.Builder()
       .addInterceptor(CronetInterceptor.newBuilder(engineRule.engine).build())
       .build()
-  }
 
-  override fun createUnderTestWithReadTimeout(timeoutMillis: Int): Call.Factory {
-    return OkHttpClient.Builder()
+  override fun createUnderTestWithReadTimeout(timeoutMillis: Int): Call.Factory =
+    OkHttpClient.Builder()
       .readTimeout(timeoutMillis.toLong(), MILLISECONDS)
       .addInterceptor(CronetInterceptor.newBuilder(engineRule.engine).build())
       .build()
-  }
 
-  override fun createUnderTestWithCallTimeout(timeoutMillis: Int): Call.Factory {
-    return OkHttpClient.Builder()
+  override fun createUnderTestWithCallTimeout(timeoutMillis: Int): Call.Factory =
+    OkHttpClient.Builder()
       .callTimeout(timeoutMillis.toLong(), MILLISECONDS)
       .addInterceptor(CronetInterceptor.newBuilder(engineRule.engine).build())
       .build()
-  }
 
   @Test
   fun setFollowRedirectsFalse() {

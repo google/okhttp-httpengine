@@ -17,8 +17,8 @@
 package com.google.net.okhttphttpengine
 
 import com.google.common.truth.Truth.assertThat
-import java.util.Random
 import kotlin.math.min
+import kotlin.random.Random
 import okio.Buffer
 
 object TestUtils {
@@ -32,10 +32,9 @@ object TestUtils {
   fun generateRandomBytes(byteCount: Int): Buffer {
     val buffer = Buffer()
     val bytes = ByteArray(8192)
-    val random = Random()
 
     while (buffer.size < byteCount) {
-      random.nextBytes(bytes)
+      Random.nextBytes(bytes)
       val remaining = byteCount - buffer.size.toInt()
       val toWrite = min(bytes.size, remaining)
       buffer.write(bytes, 0, toWrite)
@@ -52,7 +51,6 @@ object TestUtils {
    * @param byteCount The number of bytes to generate.
    * @return An array with random bytes.
    */
-  fun generateRandomBytesArray(byteCount: Int): ByteArray {
-    return generateRandomBytes(byteCount).readByteArray()
-  }
+  fun generateRandomBytesArray(byteCount: Int): ByteArray =
+    generateRandomBytes(byteCount).readByteArray()
 }

@@ -120,19 +120,20 @@ class LargeReadBenchmarkTest {
     val handshakeCertificates =
       HandshakeCertificates.Builder().heldCertificate(heldCertificate).build()
 
-    if (protocol == Protocol.HTTP_1_1) {
-      server.protocols = listOf(Protocol.HTTP_1_1)
-    } else {
-      // MockWebServer requires the list to contain Protocol.HTTP_1_1.
-      server.protocols = listOf(protocol, Protocol.HTTP_1_1)
-    }
+    server.protocols =
+      if (protocol == Protocol.HTTP_1_1) {
+        listOf(Protocol.HTTP_1_1)
+      } else {
+        // MockWebServer requires the list to contain Protocol.HTTP_1_1.
+        listOf(protocol, Protocol.HTTP_1_1)
+      }
 
     server.useHttps(handshakeCertificates.sslSocketFactory(), false)
   }
 
   @Test
   fun testCronetInterceptor() {
-    val callFactory: Call.Factory =
+    val callFactory =
       OkHttpClient.Builder()
         .addInterceptor(CronetInterceptor.newBuilder(cronetEngineRule.engine).build())
         .build()
@@ -141,7 +142,7 @@ class LargeReadBenchmarkTest {
 
   @Test
   fun testOkHttpClient() {
-    val callFactory: Call.Factory = OkHttpClient.Builder().build()
+    val callFactory = OkHttpClient.Builder().build()
     runAndMeasure("OkHttpClient", callFactory)
   }
 
@@ -158,19 +159,20 @@ class LargeReadBenchmarkTest {
 
     val request = Request.Builder().url(server.url("/")).build()
     val call = callFactory.newCall(request)
-    val response = call.execute()
-    val sink = BlackholeSinkWithWork()
+    call.execute().use { response ->
+      val sink = BlackholeSinkWithWork()
 
-    val readStartNs = System.nanoTime()
-    val bytesRead = response.body.source().readAll(sink)
-    val readEndNs = System.nanoTime()
+      val readStartNs = System.nanoTime()
+      val bytesRead = response.body.source().readAll(sink)
+      val readEndNs = System.nanoTime()
 
-    logResults(testName, sink.readsCount, response.protocol, readStartNs, readEndNs)
+      logResults(testName, sink.readsCount, response.protocol, readStartNs, readEndNs)
 
-    assertThat(response.code).isEqualTo(200)
-    assertThat(bytesRead).isEqualTo(responseSizeBytes.toLong())
-    assertThat(response.protocol).isEqualTo(protocol)
-    assertThat(server.takeRequest().handshake).isNotNull()
+      assertThat(response.code).isEqualTo(200)
+      assertThat(bytesRead).isEqualTo(responseSizeBytes.toLong())
+      assertThat(response.protocol).isEqualTo(protocol)
+      assertThat(server.takeRequest().handshake).isNotNull()
+    }
   }
 
   private fun logResults(
@@ -228,9 +230,7 @@ class LargeReadBenchmarkTest {
       // Do nothing
     }
 
-    override fun timeout(): Timeout {
-      return Timeout.NONE
-    }
+    override fun timeout(): Timeout = Timeout.NONE
 
     override fun close() {
       // Do nothing
@@ -250,23 +250,21 @@ class LargeReadBenchmarkTest {
       val work100us = 100
       val work200us = 200
 
-      val params = mutableListOf<Array<Any>>()
-      var caseId = 1
-
-      params.addAll(params(caseId++, runs, response1mb, Protocol.HTTP_1_1, noWork))
-      params.addAll(params(caseId++, runs, response5mb, Protocol.HTTP_1_1, noWork))
-      params.addAll(params(caseId++, runs, response10mb, Protocol.HTTP_1_1, noWork))
-      params.addAll(params(caseId++, runs, response10mb, Protocol.HTTP_1_1, work20us))
-      params.addAll(params(caseId++, runs, response10mb, Protocol.HTTP_1_1, work100us))
-      params.addAll(params(caseId++, runs, response10mb, Protocol.HTTP_1_1, work200us))
-      params.addAll(params(caseId++, runs, response1mb, Protocol.HTTP_2, noWork))
-      params.addAll(params(caseId++, runs, response5mb, Protocol.HTTP_2, noWork))
-      params.addAll(params(caseId++, runs, response10mb, Protocol.HTTP_2, noWork))
-      params.addAll(params(caseId++, runs, response10mb, Protocol.HTTP_2, work20us))
-      params.addAll(params(caseId++, runs, response10mb, Protocol.HTTP_2, work100us))
-      params.addAll(params(caseId++, runs, response10mb, Protocol.HTTP_2, work200us))
-
-      return params
+      return buildList {
+        var caseId = 1
+        addAll(params(caseId++, runs, response1mb, Protocol.HTTP_1_1, noWork))
+        addAll(params(caseId++, runs, response5mb, Protocol.HTTP_1_1, noWork))
+        addAll(params(caseId++, runs, response10mb, Protocol.HTTP_1_1, noWork))
+        addAll(params(caseId++, runs, response10mb, Protocol.HTTP_1_1, work20us))
+        addAll(params(caseId++, runs, response10mb, Protocol.HTTP_1_1, work100us))
+        addAll(params(caseId++, runs, response10mb, Protocol.HTTP_1_1, work200us))
+        addAll(params(caseId++, runs, response1mb, Protocol.HTTP_2, noWork))
+        addAll(params(caseId++, runs, response5mb, Protocol.HTTP_2, noWork))
+        addAll(params(caseId++, runs, response10mb, Protocol.HTTP_2, noWork))
+        addAll(params(caseId++, runs, response10mb, Protocol.HTTP_2, work20us))
+        addAll(params(caseId++, runs, response10mb, Protocol.HTTP_2, work100us))
+        addAll(params(caseId++, runs, response10mb, Protocol.HTTP_2, work200us))
+      }
     }
 
     private fun params(
@@ -275,13 +273,10 @@ class LargeReadBenchmarkTest {
       responseSizeMb: Int,
       protocol: Protocol,
       workDurationUs: Int,
-    ): Collection<Array<Any>> {
-      val parameters = mutableListOf<Array<Any>>()
-      for (i in 1..runs) {
+    ): Collection<Array<Any>> =
+      (1..runs).map { i ->
         val testName = String.format(Locale.US, "TestCase#%02d - Run#%02d", caseId, i)
-        parameters.add(arrayOf(testName, responseSizeMb, protocol, workDurationUs))
+        arrayOf(testName, responseSizeMb, protocol, workDurationUs)
       }
-      return parameters
-    }
   }
 }

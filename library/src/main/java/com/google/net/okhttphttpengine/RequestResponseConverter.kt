@@ -20,7 +20,6 @@ import android.net.http.HttpEngine
 import android.net.http.UrlRequest
 import android.util.Log
 import com.google.common.util.concurrent.MoreExecutors
-import java.io.IOException
 import java.util.concurrent.Executor
 import okhttp3.Request
 import okhttp3.Response
@@ -50,7 +49,6 @@ internal class RequestResponseConverter(
    * // use OkHttp Response as usual
    * ```
    */
-  @Throws(IOException::class)
   fun convert(
     okHttpRequest: Request,
     readTimeoutMillis: Int,
@@ -90,9 +88,7 @@ internal class RequestResponseConverter(
       if (body.contentLength() != 0L) {
         // If UploadDataProvider is set, Cronet requires a non-empty Content-Type header.
         val contentTypeHeader = okHttpRequest.header(CONTENT_TYPE_HEADER_NAME)
-        if (
-          contentType == null && (contentTypeHeader == null || contentTypeHeader.trim().isEmpty())
-        ) {
+        if (contentType == null && contentTypeHeader.isNullOrBlank()) {
           Log.w(
             TAG,
             "Cronet OkHttp transport was passed a request body with a missing or empty" +
@@ -123,7 +119,7 @@ internal class RequestResponseConverter(
 
   /** A [java.util.concurrent.Future] like holder for OkHttp's [Response]. */
   fun interface ResponseSupplier {
-    @Throws(IOException::class) fun getResponse(): Response
+    fun getResponse(): Response
   }
 
   /** A simple data class for bundling Cronet request and OkHttp response. */
@@ -131,7 +127,6 @@ internal class RequestResponseConverter(
     val request: UrlRequest,
     private val responseSupplier: ResponseSupplier,
   ) {
-    @Throws(IOException::class)
     fun getResponse(): Response = responseSupplier.getResponse()
   }
 

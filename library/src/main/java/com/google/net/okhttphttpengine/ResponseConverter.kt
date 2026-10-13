@@ -43,13 +43,12 @@ internal class ResponseConverter {
    * this method doesn't fetch the entire body response. As a result, subsequent calls to the
    * result's [Response.body] methods might block further.
    */
-  @Throws(IOException::class)
   fun toResponse(request: Request, callback: OkHttpBridgeRequestCallback): Response {
-    val cronetResponseInfo = getFutureValue(callback.getUrlResponseInfo())
+    val cronetResponseInfo = getFutureValue(callback.urlResponseInfo)
     val responseBuilder =
-      createResponse(request, cronetResponseInfo, getFutureValue(callback.getBodySource()))
+      createResponse(request, cronetResponseInfo, getFutureValue(callback.bodySource))
 
-    val redirectResponseInfos = callback.getUrlResponseInfoChain()
+    val redirectResponseInfos = callback.urlResponseInfoChain
     val urlChain = cronetResponseInfo.urlChain
 
     if (redirectResponseInfos.isNotEmpty()) {
@@ -82,7 +81,6 @@ internal class ResponseConverter {
     // https://source.chromium.org/search?q=symbol:FilterSourceStream::ParseEncodingType%20f:cc
     private val ENCODINGS_HANDLED_BY_CRONET = setOf("br", "deflate", "gzip", "x-gzip")
 
-    @Throws(IOException::class)
     private fun createResponse(
       request: Request,
       cronetResponseInfo: UrlResponseInfo,
@@ -97,8 +95,6 @@ internal class ResponseConverter {
       // only leave the Content-Encoding headers if Cronet didn't decode the request. Similarly, for
       // consistency, we strip the Content-Length header of decoded responses.
 
-      var contentLengthString: String? = null
-
       // Theoretically, the content encodings can be scattered across multiple comma separated
       // Content-Encoding headers. This list contains individual encodings.
       val contentEncodingItems =
@@ -112,9 +108,12 @@ internal class ResponseConverter {
         contentEncodingItems.isEmpty() ||
           !ENCODINGS_HANDLED_BY_CRONET.containsAll(contentEncodingItems)
 
-      if (keepEncodingAffectedHeaders) {
-        contentLengthString = getLastHeaderValue(CONTENT_LENGTH_HEADER_NAME, cronetResponseInfo)
-      }
+      val contentLengthString =
+        if (keepEncodingAffectedHeaders) {
+          getLastHeaderValue(CONTENT_LENGTH_HEADER_NAME, cronetResponseInfo)
+        } else {
+          null
+        }
 
       responseBuilder
         .request(request)
@@ -142,15 +141,10 @@ internal class ResponseConverter {
       }
 
       for ((key, value) in cronetResponseInfo.headers.asList) {
-        var copyHeader = true
-        if (!keepEncodingAffectedHeaders) {
-          if (
-            key.equals(CONTENT_LENGTH_HEADER_NAME, ignoreCase = true) ||
-              key.equals(CONTENT_ENCODING_HEADER_NAME, ignoreCase = true)
-          ) {
-            copyHeader = false
-          }
-        }
+        val copyHeader =
+          keepEncodingAffectedHeaders ||
+            (!key.equals(CONTENT_LENGTH_HEADER_NAME, ignoreCase = true) &&
+              !key.equals(CONTENT_ENCODING_HEADER_NAME, ignoreCase = true))
         if (copyHeader) {
           responseBuilder.addHeader(key, value)
         }
@@ -166,7 +160,6 @@ internal class ResponseConverter {
      * However, this method doesn't fetch the entire body response. As a result, subsequent calls to
      * [ResponseBody] methods might block further to fetch parts of the body.
      */
-    @Throws(IOException::class)
     private fun createResponseBody(
       request: Request,
       httpStatusCode: Int,
@@ -198,11 +191,9 @@ internal class ResponseConverter {
       // See
       // https://www.iana.org/assignments/tls-extensiontype-values/tls-extensiontype-values.xhtml#alpn-protocol-ids
       when {
-        "quic" in negotiatedProtocol -> Protocol.QUIC
         // TODO: Should be h3 for newer OkHttp
-        "h3" in negotiatedProtocol -> Protocol.QUIC
-        "spdy" in negotiatedProtocol -> Protocol.HTTP_2
-        "h2" in negotiatedProtocol -> Protocol.HTTP_2
+        "quic" in negotiatedProtocol || "h3" in negotiatedProtocol -> Protocol.QUIC
+        "spdy" in negotiatedProtocol || "h2" in negotiatedProtocol -> Protocol.HTTP_2
         "http/1.1" in negotiatedProtocol -> Protocol.HTTP_1_1
         else -> Protocol.HTTP_1_0
       }
@@ -211,13 +202,11 @@ internal class ResponseConverter {
     private fun getLastHeaderValue(name: String, responseInfo: UrlResponseInfo): String? =
       responseInfo.headers.asMap[name]?.lastOrNull()
 
-    @Throws(IOException::class)
-    private fun <T> getFutureValue(future: Future<T>): T {
+    private fun <T> getFutureValue(future: Future<T>): T =
       try {
-        return Uninterruptibles.getUninterruptibly(future)
+        Uninterruptibles.getUninterruptibly(future)
       } catch (e: ExecutionException) {
         throw IOException(e)
       }
-    }
   }
 }

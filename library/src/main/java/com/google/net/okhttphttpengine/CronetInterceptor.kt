@@ -22,7 +22,6 @@ import android.util.Log
 import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
-import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.TimeUnit.MILLISECONDS
 import okhttp3.Call
@@ -48,8 +47,8 @@ import okio.BufferedSource
  */
 class CronetInterceptor private constructor(private val converter: RequestResponseConverter) :
   Interceptor, AutoCloseable {
-  private val activeCalls: MutableMap<Call, UrlRequest> = ConcurrentHashMap()
-  private val scheduledExecutor: ScheduledExecutorService = ScheduledThreadPoolExecutor(1)
+  private val activeCalls = ConcurrentHashMap<Call, UrlRequest>()
+  private val scheduledExecutor = ScheduledThreadPoolExecutor(1)
 
   init {
     // TODO: There's no other way to know if the call is canceled but polling
