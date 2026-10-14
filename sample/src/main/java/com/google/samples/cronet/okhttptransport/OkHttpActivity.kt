@@ -18,6 +18,8 @@ package com.google.samples.cronet.okhttptransport
 
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.content.Context
+import android.net.http.HttpEngine
 import android.os.Bundle
 import android.os.SystemClock
 import android.view.View
@@ -25,19 +27,20 @@ import android.widget.TextView
 import android.widget.Toast
 import com.google.common.base.Stopwatch
 import com.google.common.base.Ticker
+import com.google.net.okhttphttpengine.CronetInterceptor
 import java.io.IOException
 import java.util.concurrent.TimeUnit.MILLISECONDS
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import okhttp3.Call
 import okhttp3.Callback
+import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
 
 class OkHttpActivity : Activity() {
 
-  private val castedApplication: CronetTransportApplication
-    get() = application as CronetTransportApplication
+  private val okHttpClient: OkHttpClient by lazy { getOkHttpClient(applicationContext) }
 
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
@@ -46,8 +49,6 @@ class OkHttpActivity : Activity() {
 
   @SuppressLint("SetTextI18n")
   fun onRequestButtonClicked(view: View) {
-    val client = castedApplication.httpClient
-
     val totalSize = AtomicInteger()
     val finishedRequests = AtomicInteger()
     val failed = AtomicBoolean()
@@ -82,7 +83,7 @@ class OkHttpActivity : Activity() {
             stopwatch.stop()
             runOnUiThread {
               findViewById<TextView>(R.id.displayMessage).text =
-                "$client fetched $total bytes in ${stopwatch.elapsed(MILLISECONDS)} millis"
+                "$okHttpClient fetched $total bytes in ${stopwatch.elapsed(MILLISECONDS)} millis"
             }
           }
         }
@@ -91,22 +92,40 @@ class OkHttpActivity : Activity() {
     stopwatch.start()
     for (i in 0 until ImageRepository.numberOfImages()) {
       val request = Request.Builder().url(ImageRepository.getImage(i)).build()
-      client.newCall(request).enqueue(callback)
+      okHttpClient.newCall(request).enqueue(callback)
     }
   }
 
   fun onInitButtonClicked(v: View) {
-    val task = castedApplication.invokeAsyncHttpClientInit()
-    @Suppress("unused")
-    val unused = task.whenComplete { _, exception ->
-      val message =
-        if (exception == null) {
-          "Successfully initialized Cronet transport"
-        } else {
-          "An error has occurred: ${exception.message}"
-        }
+    val message =
+      try {
+        // Trigger lazy initialization of the OkHttp client.
+        val unused = okHttpClient.toString()
+        "Successfully initialized Cronet transport"
+      } catch (exception: Exception) {
+        "An error has occurred: ${exception.message}"
+      }
 
-      runOnUiThread { Toast.makeText(applicationContext, message, Toast.LENGTH_LONG).show() }
+    Toast.makeText(applicationContext, message, Toast.LENGTH_LONG).show()
+  }
+
+  private companion object {
+
+    /**
+     * Returns a configured OkHttpClient.
+     *
+     * @param context The application context.
+     * @return An OkHttpClient with the HttpEngine transport installed.
+     */
+    fun getOkHttpClient(context: Context): OkHttpClient {
+      // Initialize the HttpEngine
+      val httpEngine = HttpEngine.Builder(context).build()
+
+      // Initialize the HttpEngine transport for OkHttp
+      val cronetInterceptor = CronetInterceptor.newBuilder(httpEngine).build()
+
+      // Initialize the OkHttp client with the HttpEngine transport
+      return OkHttpClient.Builder().addInterceptor(cronetInterceptor).build()
     }
   }
 }
