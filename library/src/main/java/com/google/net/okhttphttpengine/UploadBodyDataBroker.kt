@@ -16,11 +16,10 @@
 
 package com.google.net.okhttphttpengine
 
-import com.google.common.util.concurrent.Futures
-import com.google.common.util.concurrent.SettableFuture
 import java.io.IOException
 import java.nio.ByteBuffer
 import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.Future
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
@@ -36,7 +35,7 @@ internal class UploadBodyDataBroker : Sink {
    *
    * We don't expect more than one parallel read call for a single request body provider.
    */
-  private val pendingRead = ArrayBlockingQueue<Pair<ByteBuffer, SettableFuture<ReadResult>>>(1)
+  private val pendingRead = ArrayBlockingQueue<Pair<ByteBuffer, CompletableFuture<ReadResult>>>(1)
 
   /**
    * Whether the sink has been closed.
@@ -60,15 +59,15 @@ internal class UploadBodyDataBroker : Sink {
   fun enqueueBodyRead(readBuffer: ByteBuffer): Future<ReadResult> {
     var backgroundThrowable = backgroundReadThrowable.get()
     if (backgroundThrowable != null) {
-      return Futures.immediateFailedFuture(backgroundThrowable)
+      return CompletableFuture.failedFuture(backgroundThrowable)
     }
-    val future = SettableFuture.create<ReadResult>()
+    val future = CompletableFuture<ReadResult>()
     pendingRead.add(Pair(readBuffer, future))
 
     // Properly handle interleaving handleBackgroundReadError / enqueueBodyRead calls.
     backgroundThrowable = backgroundReadThrowable.get()
     if (backgroundThrowable != null) {
-      future.setException(backgroundThrowable)
+      future.completeExceptionally(backgroundThrowable)
     }
     return future
   }
@@ -80,7 +79,7 @@ internal class UploadBodyDataBroker : Sink {
    */
   fun setBackgroundReadError(t: Throwable) {
     backgroundReadThrowable.set(t)
-    pendingRead.poll()?.second?.setException(t)
+    pendingRead.poll()?.second?.completeExceptionally(t)
   }
 
   /** This method is executed by the background OkHttp body reading thread. */
@@ -103,20 +102,20 @@ internal class UploadBodyDataBroker : Sink {
         val bytesRead = source.read(readBuffer).toLong()
         if (bytesRead == -1L) {
           val e = IOException("The source has been exhausted but we expected more!")
-          future.setException(e)
+          future.completeExceptionally(e)
           throw e
         }
         bytesRemaining -= bytesRead
         readBuffer.limit(originalBufferLimit)
-        future.set(ReadResult.SUCCESS)
+        future.complete(ReadResult.SUCCESS)
       } catch (e: IOException) {
-        future.setException(e)
+        future.completeExceptionally(e)
         throw e
       }
     }
   }
 
-  private fun getPendingCronetRead(): Pair<ByteBuffer, SettableFuture<ReadResult>> =
+  private fun getPendingCronetRead(): Pair<ByteBuffer, CompletableFuture<ReadResult>> =
     try {
       pendingRead.take()
     } catch (e: InterruptedException) {
@@ -135,7 +134,7 @@ internal class UploadBodyDataBroker : Sink {
   @Throws(IOException::class)
   override fun close() {
     if (!isClosed.getAndSet(true)) {
-      getPendingCronetRead().second.set(ReadResult.END_OF_BODY)
+      getPendingCronetRead().second.complete(ReadResult.END_OF_BODY)
     }
   }
 

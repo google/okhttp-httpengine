@@ -19,12 +19,12 @@ package com.google.net.okhttphttpengine
 import android.net.http.HttpException
 import android.net.http.UrlRequest
 import android.net.http.UrlResponseInfo
-import com.google.common.util.concurrent.ListenableFuture
-import com.google.common.util.concurrent.SettableFuture
 import java.io.IOException
 import java.net.ProtocolException
 import java.nio.ByteBuffer
 import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.Future
 import java.util.concurrent.TimeUnit.MILLISECONDS
 import java.util.concurrent.atomic.AtomicBoolean
 import okio.Buffer
@@ -53,12 +53,12 @@ internal class OkHttpBridgeRequestCallback(
     responseInfo: UrlResponseInfo,
     bodySource: Source,
   ) : this(readTimeoutMillis = 0, redirectStrategy = RedirectStrategy.defaultStrategy()) {
-    check(headersFuture.set(responseInfo))
-    check(bodySourceFuture.set(bodySource))
+    check(headersFuture.complete(responseInfo))
+    check(bodySourceFuture.complete(bodySource))
   }
 
   /** A bridge between Cronet's asynchronous callbacks and OkHttp's blocking stream-like reads. */
-  private val bodySourceFuture = SettableFuture.create<Source>()
+  private val bodySourceFuture = CompletableFuture<Source>()
 
   /** Signal whether the request is finished and the response has been fully read. */
   private val finished = AtomicBoolean(false)
@@ -76,7 +76,7 @@ internal class OkHttpBridgeRequestCallback(
   private val callbackResults = ArrayBlockingQueue<CallbackResult>(2)
 
   /** The response headers. */
-  private val headersFuture = SettableFuture.create<UrlResponseInfo>()
+  private val headersFuture = CompletableFuture<UrlResponseInfo>()
 
   /** The read timeout as specified by OkHttp. */
   // So that we don't have to special case infinity. Int.MAX_VALUE is ~infinity for all practical
@@ -95,7 +95,7 @@ internal class OkHttpBridgeRequestCallback(
   }
 
   /** The [UrlResponseInfo] for the request associated with this callback. */
-  val urlResponseInfo: ListenableFuture<UrlResponseInfo>
+  val urlResponseInfo: Future<UrlResponseInfo>
     get() = headersFuture
 
   /**
@@ -104,7 +104,7 @@ internal class OkHttpBridgeRequestCallback(
    * Note that retrieving data from the `Source` instance might block further as the response body
    * is streamed.
    */
-  val bodySource: ListenableFuture<Source>
+  val bodySource: Future<Source>
     get() = bodySourceFuture
 
   val urlResponseInfoChain: List<UrlResponseInfo>
@@ -117,10 +117,10 @@ internal class OkHttpBridgeRequestCallback(
   ) {
     // We shouldn't follow redirects - pass the given UrlResponseInfo as the ultimate result
     if (!redirectStrategy.followRedirects()) {
-      check(headersFuture.set(urlResponseInfo))
+      check(headersFuture.complete(urlResponseInfo))
       // Note: This might not match the content length headers but we have no way of accessing
       // the actual body with current Cronet's APIs (see RedirectStrategy).
-      check(bodySourceFuture.set(Buffer()))
+      check(bodySourceFuture.complete(Buffer()))
       urlRequest.cancel()
       return
     }
@@ -139,15 +139,15 @@ internal class OkHttpBridgeRequestCallback(
       ProtocolException(
         "Too many follow-up requests: ${redirectStrategy.numberOfRedirectsToFollow() + 1}"
       )
-    headersFuture.setException(e)
-    bodySourceFuture.setException(e)
+    headersFuture.completeExceptionally(e)
+    bodySourceFuture.completeExceptionally(e)
   }
 
   override fun onResponseStarted(urlRequest: UrlRequest, urlResponseInfo: UrlResponseInfo) {
     request = urlRequest
 
-    check(headersFuture.set(urlResponseInfo))
-    check(bodySourceFuture.set(CronetBodySource()))
+    check(headersFuture.complete(urlResponseInfo))
+    check(bodySourceFuture.complete(CronetBodySource()))
   }
 
   override fun onReadCompleted(
@@ -169,7 +169,7 @@ internal class OkHttpBridgeRequestCallback(
   ) {
     // If this was called before we start reading the body, the exception will
     // propagate in the future providing headers and the body wrapper.
-    if (headersFuture.setException(e) && bodySourceFuture.setException(e)) {
+    if (headersFuture.completeExceptionally(e) && bodySourceFuture.completeExceptionally(e)) {
       return
     }
 
@@ -187,8 +187,8 @@ internal class OkHttpBridgeRequestCallback(
     // response about the cancellation as well. This becomes a no-op if the futures
     // were already set.
     val e = IOException("The request was canceled!")
-    headersFuture.setException(e)
-    bodySourceFuture.setException(e)
+    headersFuture.completeExceptionally(e)
+    bodySourceFuture.completeExceptionally(e)
   }
 
   private inner class CronetBodySource : Source {

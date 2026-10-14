@@ -19,7 +19,6 @@ package com.google.net.okhttphttpengine
 import android.net.http.HttpEngine
 import android.net.http.UrlRequest
 import android.util.Log
-import com.google.common.util.concurrent.MoreExecutors
 import java.util.concurrent.Executor
 import okhttp3.Request
 import okhttp3.Response
@@ -60,11 +59,7 @@ internal class RequestResponseConverter(
     // app owned threads. Use a direct executor to avoid extra thread hops.
     val builder =
       cronetEngine
-        .newUrlRequestBuilder(
-          okHttpRequest.url.toString(),
-          MoreExecutors.directExecutor(),
-          callback,
-        )
+        .newUrlRequestBuilder(okHttpRequest.url.toString(), Executor(Runnable::run), callback)
         .setDirectExecutorAllowed(true)
 
     builder.setHttpMethod(okHttpRequest.method)

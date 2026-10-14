@@ -20,12 +20,11 @@ import android.net.http.UploadDataProvider
 import android.net.http.UploadDataSink
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.google.common.truth.Truth.assertThat
-import com.google.common.util.concurrent.SettableFuture
-import com.google.common.util.concurrent.Uninterruptibles
 import com.google.net.okhttphttpengine.RequestBodyConverterImpl.InMemoryRequestBodyConverter
 import com.google.net.okhttphttpengine.RequestBodyConverterImpl.StreamingRequestBodyConverter
 import java.io.IOException
 import java.nio.ByteBuffer
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.Executors
 import okhttp3.MediaType
 import okhttp3.RequestBody
@@ -220,21 +219,21 @@ class RequestBodyConverterTest {
 
   private class TestUploadDataSink : UploadDataSink() {
 
-    private val result = SettableFuture.create<Boolean>()
+    private val result = CompletableFuture<Boolean>()
 
     override fun onReadSucceeded(finalChunk: Boolean) {
-      result.set(finalChunk)
+      result.complete(finalChunk)
     }
 
     override fun onReadError(exception: Exception) {
-      result.setException(exception)
+      result.completeExceptionally(exception)
     }
 
     /**
      * Waits for [onReadSucceeded] or [onReadError] to be called and returns the value of
      * `finalChunk` from `onReadSucceeded`.
      */
-    fun waitForCallback(): Boolean = Uninterruptibles.getUninterruptibly(result)
+    fun waitForCallback(): Boolean = result.get()
 
     override fun onRewindSucceeded() {
       throw UnsupportedOperationException()

@@ -18,19 +18,14 @@ package com.google.net.okhttphttpengine
 
 import android.net.http.UploadDataProvider
 import android.net.http.UploadDataSink
-import com.google.common.util.concurrent.FutureCallback
-import com.google.common.util.concurrent.Futures
-import com.google.common.util.concurrent.ListenableFuture
-import com.google.common.util.concurrent.ListeningExecutorService
-import com.google.common.util.concurrent.MoreExecutors
-import com.google.common.util.concurrent.Uninterruptibles
 import com.google.net.okhttphttpengine.UploadBodyDataBroker.ReadResult
 import java.io.IOException
 import java.nio.ByteBuffer
-import java.util.concurrent.Callable
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.ExecutorService
+import java.util.concurrent.Future
 import java.util.concurrent.TimeUnit.MILLISECONDS
+import java.util.concurrent.TimeUnit.NANOSECONDS
 import java.util.concurrent.TimeoutException
 import okhttp3.RequestBody
 import okio.Buffer
@@ -79,19 +74,16 @@ internal class RequestBodyConverterImpl(
     private class StreamingUploadDataProvider(
       private val okHttpRequestBody: RequestBody,
       private val broker: UploadBodyDataBroker,
-      readTaskExecutor: ExecutorService,
+      private val readTaskExecutor: ExecutorService,
       writeTimeoutMillis: Long,
     ) : UploadDataProvider() {
-      private val readTaskExecutor: ListeningExecutorService =
-        MoreExecutors.listeningDecorator(readTaskExecutor)
-
       // So that we don't have to special case infinity. Int.MAX_VALUE is ~infinity for all
       // practical use cases.
       private val writeTimeoutMillis: Long =
         if (writeTimeoutMillis == 0L) Int.MAX_VALUE.toLong() else writeTimeoutMillis
 
       /** The future for the task that reads the OkHttp request body in the background. */
-      private var readTaskFuture: ListenableFuture<*>? = null
+      private var readTaskFuture: Future<*>? = null
 
       /** The number of bytes we read from the OkHttp body thus far. */
       private var totalBytesReadFromOkHttp: Long = 0
@@ -199,49 +191,30 @@ internal class RequestBodyConverterImpl(
       private fun ensureReadTaskStarted() {
         // We don't expect concurrent calls so a simple flag is sufficient
         if (readTaskFuture == null) {
-          val future =
-            readTaskExecutor.submit(
-              Callable<Void?> {
-                val bufferedSink = broker.buffer()
-                okHttpRequestBody.writeTo(bufferedSink)
-                // The user (RequestBody#writeTo) is done writing the request body.
-                // At this point, the user might or might not have closed the sink.
-                // Assume the sink might be already closed, so flush() cannot be called.
+          readTaskFuture = readTaskExecutor.submit {
+            try {
+              val bufferedSink = broker.buffer()
+              okHttpRequestBody.writeTo(bufferedSink)
+              // The user (RequestBody#writeTo) is done writing the request body.
+              // At this point, the user might or might not have closed the sink.
+              // Assume the sink might be already closed, so flush() cannot be called.
 
-                // Close the sink. Upon the first call, close() will flush any
-                // bytes remaining in the buffer, and will signal Cronet that we're done
-                // writing the request body. Subsequent calls are no-ops. It is crucial to
-                // call close() at least once. Otherwise, Cronet will be stuck waiting for
-                // more data to come, which will never come. This will result in a timeout.
-                bufferedSink.close()
-
-                null
-              }
-            )
-          readTaskFuture = future
-
-          Futures.addCallback(
-            future,
-            object : FutureCallback<Any?> {
-              override fun onSuccess(result: Any?) {}
-
-              override fun onFailure(t: Throwable) {
-                broker.setBackgroundReadError(t)
-              }
-            },
-            MoreExecutors.directExecutor(),
-          )
+              // Close the sink. Upon the first call, close() will flush any
+              // bytes remaining in the buffer, and will signal Cronet that we're done
+              // writing the request body. Subsequent calls are no-ops. It is crucial to
+              // call close() at least once. Otherwise, Cronet will be stuck waiting for
+              // more data to come, which will never come. This will result in a timeout.
+              bufferedSink.close()
+            } catch (t: Throwable) {
+              broker.setBackgroundReadError(t)
+            }
+          }
         }
       }
 
       private fun readFromOkHttp(byteBuffer: ByteBuffer): ReadResult {
         val positionBeforeRead = byteBuffer.position()
-        val readResult =
-          Uninterruptibles.getUninterruptibly(
-            broker.enqueueBodyRead(byteBuffer),
-            writeTimeoutMillis,
-            MILLISECONDS,
-          )
+        val readResult = getUninterruptibly(broker.enqueueBodyRead(byteBuffer), writeTimeoutMillis)
         val bytesRead = byteBuffer.position() - positionBeforeRead
         totalBytesReadFromOkHttp += bytesRead
         return readResult
@@ -253,6 +226,26 @@ internal class RequestBodyConverterImpl(
       }
 
       companion object {
+        private fun <T> getUninterruptibly(future: Future<T>, timeoutMillis: Long): T {
+          var interrupted = false
+          try {
+            var remainingNanos = MILLISECONDS.toNanos(timeoutMillis)
+            val end = System.nanoTime() + remainingNanos
+            while (true) {
+              try {
+                return future.get(remainingNanos, NANOSECONDS)
+              } catch (_: InterruptedException) {
+                interrupted = true
+                remainingNanos = end - System.nanoTime()
+              }
+            }
+          } finally {
+            if (interrupted) {
+              Thread.currentThread().interrupt()
+            }
+          }
+        }
+
         private fun prepareBodyTooLongException(
           expectedLength: Long,
           minActualLength: Long,

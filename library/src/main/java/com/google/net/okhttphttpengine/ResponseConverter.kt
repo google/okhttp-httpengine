@@ -17,7 +17,6 @@
 package com.google.net.okhttphttpengine
 
 import android.net.http.UrlResponseInfo
-import com.google.common.util.concurrent.Uninterruptibles
 import java.io.IOException
 import java.net.ProtocolException
 import java.util.concurrent.ExecutionException
@@ -202,11 +201,23 @@ internal class ResponseConverter {
     private fun getLastHeaderValue(name: String, responseInfo: UrlResponseInfo): String? =
       responseInfo.headers.asMap[name]?.lastOrNull()
 
-    private fun <T> getFutureValue(future: Future<T>): T =
+    private fun <T> getFutureValue(future: Future<T>): T {
+      var interrupted = false
       try {
-        Uninterruptibles.getUninterruptibly(future)
-      } catch (e: ExecutionException) {
-        throw IOException(e)
+        while (true) {
+          try {
+            return future.get()
+          } catch (_: InterruptedException) {
+            interrupted = true
+          } catch (e: ExecutionException) {
+            throw IOException(e)
+          }
+        }
+      } finally {
+        if (interrupted) {
+          Thread.currentThread().interrupt()
+        }
       }
+    }
   }
 }
