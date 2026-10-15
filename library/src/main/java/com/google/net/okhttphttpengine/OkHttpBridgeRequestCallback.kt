@@ -20,7 +20,6 @@ import android.net.http.HttpException
 import android.net.http.UrlRequest
 import android.net.http.UrlResponseInfo
 import java.io.IOException
-import java.net.ProtocolException
 import java.nio.ByteBuffer
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.CompletableFuture
@@ -44,15 +43,12 @@ import okio.Timeout
  * request in flight (which is safe to assume), and relies on reasonable fairness of thread
  * scheduling, especially when handling cancellations.
  */
-internal class OkHttpBridgeRequestCallback(
-  readTimeoutMillis: Long,
-  private val redirectStrategy: RedirectStrategy,
-) : UrlRequest.Callback {
+internal class OkHttpBridgeRequestCallback(readTimeoutMillis: Long) : UrlRequest.Callback {
 
   internal constructor(
     responseInfo: UrlResponseInfo,
     bodySource: Source,
-  ) : this(readTimeoutMillis = 0, redirectStrategy = RedirectStrategy.defaultStrategy()) {
+  ) : this(readTimeoutMillis = 0) {
     check(headersFuture.complete(responseInfo))
     check(bodySourceFuture.complete(bodySource))
   }
@@ -84,9 +80,6 @@ internal class OkHttpBridgeRequestCallback(
   private val readTimeoutMillis: Long =
     if (readTimeoutMillis == 0L) Int.MAX_VALUE.toLong() else readTimeoutMillis
 
-  /** The previous responses as reported to [onRedirectReceived], from oldest to newest. */
-  private val _urlResponseInfoChain = mutableListOf<UrlResponseInfo>()
-
   /** The request being processed. Set when the request is first seen by the callback. */
   @Volatile private var request: UrlRequest? = null
 
@@ -107,40 +100,16 @@ internal class OkHttpBridgeRequestCallback(
   val bodySource: Future<Source>
     get() = bodySourceFuture
 
-  val urlResponseInfoChain: List<UrlResponseInfo>
-    get() = _urlResponseInfoChain.toList()
-
   override fun onRedirectReceived(
     urlRequest: UrlRequest,
     urlResponseInfo: UrlResponseInfo,
     nextUrl: String,
   ) {
-    // We shouldn't follow redirects - pass the given UrlResponseInfo as the ultimate result
-    if (!redirectStrategy.followRedirects()) {
-      check(headersFuture.complete(urlResponseInfo))
-      // Note: This might not match the content length headers but we have no way of accessing
-      // the actual body with current Cronet's APIs (see RedirectStrategy).
-      check(bodySourceFuture.complete(Buffer()))
-      urlRequest.cancel()
-      return
-    }
-
-    // We should follow redirects and we haven't hit the cap yet
-    _urlResponseInfoChain.add(urlResponseInfo)
-    if (urlResponseInfo.urlChain.size <= redirectStrategy.numberOfRedirectsToFollow()) {
-      urlRequest.followRedirect()
-      return
-    }
-
-    // Cap reached - cancel the request and fail. Exception crafted to match OkHttp.
+    // We want to bypass the HttpEngine redirect logic and handle redirects ourselves in
+    // RedirectHandler. Surface the redirect result and cancel the HttpEngine request.
+    check(headersFuture.complete(urlResponseInfo))
+    check(bodySourceFuture.complete(RedirectBodySource))
     urlRequest.cancel()
-
-    val e =
-      ProtocolException(
-        "Too many follow-up requests: ${redirectStrategy.numberOfRedirectsToFollow() + 1}"
-      )
-    headersFuture.completeExceptionally(e)
-    bodySourceFuture.completeExceptionally(e)
   }
 
   override fun onResponseStarted(urlRequest: UrlRequest, urlResponseInfo: UrlResponseInfo) {
@@ -332,6 +301,15 @@ internal class OkHttpBridgeRequestCallback(
         request!!.cancel()
       }
     }
+  }
+
+  private object RedirectBodySource : Source {
+    override fun read(sink: Buffer, byteCount: Long): Long =
+      throw IllegalStateException("HttpEngine does not provide bodies of redirect responses")
+
+    override fun timeout(): Timeout = Timeout.NONE
+
+    override fun close() {}
   }
 
   private class CallbackResult(val callbackStep: CallbackStep, val exception: HttpException? = null)

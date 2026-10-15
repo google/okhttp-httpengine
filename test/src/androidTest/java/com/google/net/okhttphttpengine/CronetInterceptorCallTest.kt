@@ -19,12 +19,9 @@ package com.google.net.okhttphttpengine
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.google.net.cronet.testing.CronetEngineTestAppRule
 import java.util.concurrent.TimeUnit.MILLISECONDS
-import mockwebserver3.MockResponse
-import okhttp3.Call
 import okhttp3.CallTest
 import okhttp3.OkHttpClient
 import org.junit.Rule
-import org.junit.Test
 import org.junit.runner.RunWith
 
 @RunWith(AndroidJUnit4::class)
@@ -32,40 +29,20 @@ class CronetInterceptorCallTest : CallTest() {
 
   @get:Rule val engineRule = CronetEngineTestAppRule()
 
-  override fun createUnderTest(): Call.Factory =
+  override fun createUnderTest(): OkHttpClient =
     OkHttpClient.Builder()
       .addInterceptor(CronetInterceptor.newBuilder(engineRule.engine).build())
       .build()
 
-  override fun createUnderTestWithReadTimeout(timeoutMillis: Int): Call.Factory =
+  override fun createUnderTestWithReadTimeout(timeoutMillis: Int): OkHttpClient =
     OkHttpClient.Builder()
       .readTimeout(timeoutMillis.toLong(), MILLISECONDS)
       .addInterceptor(CronetInterceptor.newBuilder(engineRule.engine).build())
       .build()
 
-  override fun createUnderTestWithCallTimeout(timeoutMillis: Int): Call.Factory =
+  override fun createUnderTestWithCallTimeout(timeoutMillis: Int): OkHttpClient =
     OkHttpClient.Builder()
       .callTimeout(timeoutMillis.toLong(), MILLISECONDS)
       .addInterceptor(CronetInterceptor.newBuilder(engineRule.engine).build())
       .build()
-
-  @Test
-  fun setFollowRedirectsFalse() {
-    server.enqueue(MockResponse.Builder().code(302).addHeader("Location: /b").body("A").build())
-    server.enqueue(MockResponse.Builder().body("B").build())
-
-    underTest =
-      OkHttpClient.Builder()
-        .readTimeout(1000, MILLISECONDS)
-        .addInterceptor(
-          CronetInterceptor.newBuilder(engineRule.engine)
-            .setRedirectStrategy(RedirectStrategy.withoutRedirects())
-            .build()
-        )
-        .build()
-    executeSynchronously("/a")
-      // Cronet doesn't allow reading the body of a redirect response
-      .assertBody("")
-      .assertCode(302)
-  }
 }

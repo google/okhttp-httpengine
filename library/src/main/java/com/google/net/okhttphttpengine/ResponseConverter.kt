@@ -46,29 +46,6 @@ internal class ResponseConverter {
     val cronetResponseInfo = getFutureValue(callback.urlResponseInfo)
     val responseBuilder =
       createResponse(request, cronetResponseInfo, getFutureValue(callback.bodySource))
-
-    val redirectResponseInfos = callback.urlResponseInfoChain
-    val urlChain = cronetResponseInfo.urlChain
-
-    if (redirectResponseInfos.isNotEmpty()) {
-      require(urlChain.size == redirectResponseInfos.size + 1) {
-        "The number of redirects should be consistent across URLs and headers!"
-      }
-
-      var priorResponse: Response? = null
-      for (i in redirectResponseInfos.indices) {
-        val redirectedRequest = request.newBuilder().url(urlChain[i]).build()
-        priorResponse =
-          createResponse(redirectedRequest, redirectResponseInfos[i], null)
-            .priorResponse(priorResponse)
-            .build()
-      }
-
-      responseBuilder
-        .request(request.newBuilder().url(urlChain.last()).build())
-        .priorResponse(priorResponse)
-    }
-
     return responseBuilder.build()
   }
 
@@ -83,7 +60,7 @@ internal class ResponseConverter {
     private fun createResponse(
       request: Request,
       cronetResponseInfo: UrlResponseInfo,
-      bodySource: Source?,
+      bodySource: Source,
     ): Response.Builder {
       val responseBuilder = Response.Builder()
 
@@ -119,15 +96,7 @@ internal class ResponseConverter {
         .code(cronetResponseInfo.httpStatusCode)
         .message(cronetResponseInfo.httpStatusText)
         .protocol(convertProtocol(cronetResponseInfo.negotiatedProtocol))
-
-      // See https://github.com/google/cronet-transport-for-okhttp/issues/52
-      // For compatibility with older and newer versions of OkHttp, if there's no response body,
-      // don't set anything at all into the response builder. This will allow it to keep the correct
-      // default value for the OkHttp version in use. This will be null for OkHttp 4, and
-      // ResponseBody.EMPTY for OkHttp 5.
-      // TODO: This comment can be removed after we start depending on OkHttp 5.
-      if (bodySource != null) {
-        val responseBody =
+        .body(
           createResponseBody(
             request,
             cronetResponseInfo.httpStatusCode,
@@ -135,9 +104,7 @@ internal class ResponseConverter {
             contentLengthString,
             bodySource,
           )
-
-        responseBuilder.body(responseBody)
-      }
+        )
 
       for ((key, value) in cronetResponseInfo.headers.asList) {
         val copyHeader =

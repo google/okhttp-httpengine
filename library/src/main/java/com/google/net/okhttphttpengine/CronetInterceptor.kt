@@ -78,31 +78,30 @@ class CronetInterceptor private constructor(private val converter: RequestRespon
   }
 
   @Throws(IOException::class)
-  override fun intercept(chain: Interceptor.Chain): Response {
-    if (chain.call().isCanceled()) {
-      throw IOException("Canceled")
+  override fun intercept(chain: Interceptor.Chain): Response =
+    RedirectHandler.execute(chain) { request ->
+      if (chain.call().isCanceled()) {
+        throw IOException("Canceled")
+      }
+
+      val requestAndOkHttpResponse =
+        converter.convert(request, chain.readTimeoutMillis(), chain.writeTimeoutMillis())
+
+      activeCalls[chain.call()] = requestAndOkHttpResponse.request
+
+      try {
+        requestAndOkHttpResponse.request.start()
+        toInterceptorResponse(requestAndOkHttpResponse.getResponse(), chain.call())
+      } catch (e: RuntimeException) {
+        // If the response is retrieved successfully the caller is responsible for closing
+        // the response, which will remove it from the active calls map.
+        activeCalls.remove(chain.call())
+        throw e
+      } catch (e: IOException) {
+        activeCalls.remove(chain.call())
+        throw e
+      }
     }
-
-    val request = chain.request()
-
-    val requestAndOkHttpResponse =
-      converter.convert(request, chain.readTimeoutMillis(), chain.writeTimeoutMillis())
-
-    activeCalls[chain.call()] = requestAndOkHttpResponse.request
-
-    try {
-      requestAndOkHttpResponse.request.start()
-      return toInterceptorResponse(requestAndOkHttpResponse.getResponse(), chain.call())
-    } catch (e: RuntimeException) {
-      // If the response is retrieved successfully the caller is responsible for closing
-      // the response, which will remove it from the active calls map.
-      activeCalls.remove(chain.call())
-      throw e
-    } catch (e: IOException) {
-      activeCalls.remove(chain.call())
-      throw e
-    }
-  }
 
   override fun close() {
     scheduledExecutor.shutdown()
@@ -111,9 +110,6 @@ class CronetInterceptor private constructor(private val converter: RequestRespon
   /** A builder for [CronetInterceptor]. */
   class Builder internal constructor(private val cronetEngine: HttpEngine) {
     private var uploadDataProviderExecutorSize = DEFAULT_THREAD_POOL_SIZE
-    // Not setting the default straight away to lazy initialize the object if it ends up not being
-    // used.
-    private var redirectStrategy: RedirectStrategy? = null
 
     /**
      * Sets the size of upload data provider executor. The same executor is used for all upload data
@@ -127,22 +123,8 @@ class CronetInterceptor private constructor(private val converter: RequestRespon
       return this
     }
 
-    /**
-     * Sets the strategy for following redirects.
-     *
-     * Note that the Cronet (i.e. Chromium) wide safeguards will still apply if one attempts to
-     * follow redirects too many times.
-     */
-    fun setRedirectStrategy(redirectStrategy: RedirectStrategy): Builder {
-      this.redirectStrategy = redirectStrategy
-      return this
-    }
-
     /** Builds the interceptor. The same builder can be used to build multiple interceptors. */
     fun build(): CronetInterceptor {
-      val finalRedirectStrategy = redirectStrategy ?: RedirectStrategy.defaultStrategy()
-      redirectStrategy = finalRedirectStrategy
-
       val converter =
         RequestResponseConverter(
           cronetEngine,
@@ -151,7 +133,6 @@ class CronetInterceptor private constructor(private val converter: RequestRespon
           // otherwise deadlocks can occur.
           RequestBodyConverterImpl.create(Executors.newCachedThreadPool()),
           ResponseConverter(),
-          finalRedirectStrategy,
         )
 
       return CronetInterceptor(converter)

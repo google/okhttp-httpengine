@@ -29,7 +29,6 @@ internal class RequestResponseConverter(
   private val uploadDataProviderExecutor: Executor,
   private val requestBodyConverter: RequestBodyConverter,
   private val responseConverter: ResponseConverter,
-  private val redirectStrategy: RedirectStrategy,
 ) {
   /**
    * Converts OkHttp's [Request] to a corresponding Cronet's [UrlRequest].
@@ -53,7 +52,7 @@ internal class RequestResponseConverter(
     readTimeoutMillis: Int,
     writeTimeoutMillis: Int,
   ): CronetRequestAndOkHttpResponse {
-    val callback = OkHttpBridgeRequestCallback(readTimeoutMillis.toLong(), redirectStrategy)
+    val callback = OkHttpBridgeRequestCallback(readTimeoutMillis.toLong())
 
     // The OkHttp request callback methods are lightweight, the heavy lifting is done by OkHttp /
     // app owned threads. Use a direct executor to avoid extra thread hops.

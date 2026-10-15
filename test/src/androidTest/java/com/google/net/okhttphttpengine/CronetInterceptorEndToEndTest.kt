@@ -121,7 +121,7 @@ class CronetInterceptorEndToEndTest {
   }
 
   @Test
-  fun testRedirectStrategy_noRedirects() {
+  fun testRedirect_noRedirects() {
     server.enqueue(
       MockResponse()
         .setResponseCode(303)
@@ -129,12 +129,7 @@ class CronetInterceptorEndToEndTest {
         .addHeader("Location", "/greatplace")
     )
 
-    underTest =
-      CronetInterceptor.newBuilder(engineRule.engine)
-        .setRedirectStrategy(RedirectStrategy.withoutRedirects())
-        .build()
-
-    val client = OkHttpClient.Builder().addInterceptor(underTest).build()
+    val client = OkHttpClient.Builder().followRedirects(false).addInterceptor(underTest).build()
 
     val request =
       Request.Builder()
@@ -156,12 +151,15 @@ class CronetInterceptorEndToEndTest {
           listOf("/greatplace"),
         )
 
-      assertThat(response.body.string()).isEmpty()
+      val e = assertThrows(IllegalStateException::class.java) { response.body.string() }
+      assertThat(e)
+        .hasMessageThat()
+        .contains("HttpEngine does not provide bodies of redirect responses")
     }
   }
 
   @Test
-  fun testRedirectStrategy_withRedirects_success() {
+  fun testRedirect_withRedirects_success() {
     server.enqueue(
       MockResponse()
         .setResponseCode(301)
@@ -206,8 +204,8 @@ class CronetInterceptorEndToEndTest {
   }
 
   @Test
-  fun testRedirectStrategy_withRedirects_cycle() {
-    for (i in 0 until 9) {
+  fun testRedirect_withRedirects_cycle() {
+    for (i in 0 until 11) {
       server.enqueue(
         MockResponse()
           .setResponseCode(301)
@@ -231,7 +229,69 @@ class CronetInterceptorEndToEndTest {
 
     val e = assertThrows(IOException::class.java) { client.newCall(request).execute() }
 
-    assertThat(e).hasMessageThat().contains("Too many follow-up requests: 17")
+    assertThat(e).hasMessageThat().contains("Too many follow-up requests: 21")
+  }
+
+  @Test
+  fun testRedirect_307_maintainsPostAndBody() {
+    server.enqueue(MockResponse().setResponseCode(307).addHeader("Location: /b"))
+    server.enqueue(MockResponse().setResponseCode(200).setBody("Reached /b!"))
+
+    val client = OkHttpClient.Builder().addInterceptor(underTest).build()
+
+    val request =
+      Request.Builder().post("Request Body".toRequestBody(UTF_8_TEXT)).url(server.url("/a")).build()
+
+    client.newCall(request).execute().use { response ->
+      assertThat(response.code).isEqualTo(200)
+      assertThat(response.body.string()).isEqualTo("Reached /b!")
+    }
+
+    val request1 = server.takeRequest()
+    assertThat(request1.method).isEqualTo("POST")
+    assertThat(request1.path).isEqualTo("/a")
+    assertThat(request1.body.readUtf8()).isEqualTo("Request Body")
+
+    val request2 = server.takeRequest()
+    assertThat(request2.method).isEqualTo("POST")
+    assertThat(request2.path).isEqualTo("/b")
+    assertThat(request2.body.readUtf8()).isEqualTo("Request Body")
+  }
+
+  @Test
+  fun testRedirect_crossOrigin_stripsAuthorizationHeader() {
+    MockWebServer().use { server2 ->
+      server2.start()
+      server.enqueue(MockResponse().setResponseCode(302).addHeader("Location: /same-origin"))
+      server.enqueue(
+        MockResponse()
+          .setResponseCode(302)
+          .addHeader("Location", server2.url("/cross-origin").toString())
+      )
+      server2.enqueue(MockResponse().setResponseCode(200).setBody("Reached server2!"))
+
+      val client = OkHttpClient.Builder().addInterceptor(underTest).build()
+
+      val request =
+        Request.Builder().url(server.url("/start")).header("Authorization", "Bearer secret").build()
+
+      client.newCall(request).execute().use { response ->
+        assertThat(response.code).isEqualTo(200)
+        assertThat(response.body.string()).isEqualTo("Reached server2!")
+      }
+
+      val startRequest = server.takeRequest()
+      assertThat(startRequest.path).isEqualTo("/start")
+      assertThat(startRequest.getHeader("Authorization")).isEqualTo("Bearer secret")
+
+      val sameOriginRequest = server.takeRequest()
+      assertThat(sameOriginRequest.path).isEqualTo("/same-origin")
+      assertThat(sameOriginRequest.getHeader("Authorization")).isEqualTo("Bearer secret")
+
+      val crossOriginRequest = server2.takeRequest()
+      assertThat(crossOriginRequest.path).isEqualTo("/cross-origin")
+      assertThat(crossOriginRequest.getHeader("Authorization")).isNull()
+    }
   }
 
   companion object {

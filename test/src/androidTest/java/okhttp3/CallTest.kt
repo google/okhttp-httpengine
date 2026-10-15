@@ -74,10 +74,13 @@ abstract class CallTest {
 
   private val callback = RecordingCallback()
 
-  @JvmField protected var underTest: Call.Factory? = null
+  @JvmField protected var underTest: OkHttpClient? = null
 
-  private val client: Call.Factory
+  private var client: OkHttpClient
     get() = underTest!!
+    set(value) {
+      underTest = value
+    }
 
   @Before
   fun setUp() {
@@ -90,11 +93,11 @@ abstract class CallTest {
     server.close()
   }
 
-  protected abstract fun createUnderTest(): Call.Factory
+  protected abstract fun createUnderTest(): OkHttpClient
 
-  protected abstract fun createUnderTestWithReadTimeout(timeoutMillis: Int): Call.Factory
+  protected abstract fun createUnderTestWithReadTimeout(timeoutMillis: Int): OkHttpClient
 
-  protected abstract fun createUnderTestWithCallTimeout(timeoutMillis: Int): Call.Factory
+  protected abstract fun createUnderTestWithCallTimeout(timeoutMillis: Int): OkHttpClient
 
   @Test
   fun get() {
@@ -651,6 +654,17 @@ abstract class CallTest {
   }
 
   @Test
+  fun setFollowSslRedirectsFalse() {
+    enableTls()
+    server.enqueue(MockResponse(code = 301, headers = headersOf("Location", "http://square.com")))
+    client = client.newBuilder().followSslRedirects(false).build()
+    val request = Request.Builder().url(server.url("/")).build()
+    val response = client.newCall(request).execute()
+    assertThat(response.code).isEqualTo(301)
+    response.body.close()
+  }
+
+  @Test
   fun post_Async() {
     server.enqueue(MockResponse(body = "abc"))
     val request =
@@ -749,6 +763,99 @@ abstract class CallTest {
   }
 
   @Test
+  fun propfindRedirectsToPropfindAndMaintainsRequestBody() {
+    // given
+    server.enqueue(
+      MockResponse(
+        code = HttpURLConnection.HTTP_MOVED_TEMP,
+        headers = headersOf("Location", "/page2"),
+        body = "This page has moved!",
+      )
+    )
+    server.enqueue(MockResponse(body = "Page 2"))
+
+    // when
+    val response =
+      client
+        .newCall(
+          Request.Builder()
+            .url(server.url("/page1"))
+            .method("PROPFIND", "Request Body".toRequestBody("text/plain".toMediaType()))
+            .build()
+        )
+        .execute()
+
+    // then
+    assertThat(response.body.string()).isEqualTo("Page 2")
+    val page1 = server.takeRequest()
+    assertThat(page1.requestLine).isEqualTo("PROPFIND /page1 HTTP/1.1")
+    assertThat(page1.body?.utf8()).isEqualTo("Request Body")
+    val page2 = server.takeRequest()
+    assertThat(page2.requestLine).isEqualTo("PROPFIND /page2 HTTP/1.1")
+    assertThat(page2.body?.utf8()).isEqualTo("Request Body")
+  }
+
+  @Test
+  fun queryRedirectsToQueryAndMaintainsRequestBodyOnMovedTemp() {
+    server.enqueue(
+      MockResponse(
+        code = HttpURLConnection.HTTP_MOVED_TEMP,
+        headers = headersOf("Location", "/page2"),
+        body = "This page has moved!",
+      )
+    )
+    server.enqueue(MockResponse(body = "Page 2"))
+
+    val response =
+      client
+        .newCall(
+          Request.Builder()
+            .url(server.url("/page1"))
+            .query("Query Body".toRequestBody("text/plain".toMediaType()))
+            .build()
+        )
+        .execute()
+
+    assertThat(response.body.string()).isEqualTo("Page 2")
+    val page1 = server.takeRequest()
+    assertThat(page1.requestLine).isEqualTo("QUERY /page1 HTTP/1.1")
+    assertThat(page1.body?.utf8()).isEqualTo("Query Body")
+    val page2 = server.takeRequest()
+    assertThat(page2.requestLine).isEqualTo("QUERY /page2 HTTP/1.1")
+    assertThat(page2.body?.utf8()).isEqualTo("Query Body")
+  }
+
+  @Test
+  fun queryRedirectsToQueryAndMaintainsRequestBodyOnMovedPerm() {
+    server.enqueue(
+      MockResponse(
+        code = HttpURLConnection.HTTP_MOVED_PERM,
+        headers = headersOf("Location", "/page2"),
+        body = "This page has moved!",
+      )
+    )
+    server.enqueue(MockResponse(body = "Page 2"))
+
+    val response =
+      client
+        .newCall(
+          Request.Builder()
+            .url(server.url("/page1"))
+            .query("Query Body".toRequestBody("text/plain".toMediaType()))
+            .build()
+        )
+        .execute()
+
+    assertThat(response.body.string()).isEqualTo("Page 2")
+    val page1 = server.takeRequest()
+    assertThat(page1.requestLine).isEqualTo("QUERY /page1 HTTP/1.1")
+    assertThat(page1.body?.utf8()).isEqualTo("Query Body")
+    val page2 = server.takeRequest()
+    assertThat(page2.requestLine).isEqualTo("QUERY /page2 HTTP/1.1")
+    assertThat(page2.body?.utf8()).isEqualTo("Query Body")
+  }
+
+  @Test
   fun queryRedirectsToGetAndDropsRequestBodyOnSeeOther() {
     server.enqueue(
       MockResponse(
@@ -813,8 +920,8 @@ abstract class CallTest {
   }
 
   @Test
-  fun follow16Redirects() {
-    for (i in 0..15) {
+  fun follow20Redirects() {
+    for (i in 0..19) {
       server.enqueue(
         MockResponse(
           code = 301,
@@ -828,8 +935,8 @@ abstract class CallTest {
   }
 
   @Test
-  fun follow16Redirects_Async() {
-    for (i in 0..15) {
+  fun follow20Redirects_Async() {
+    for (i in 0..19) {
       server.enqueue(
         MockResponse(
           code = 301,
@@ -845,8 +952,8 @@ abstract class CallTest {
   }
 
   @Test
-  fun doesNotFollow17Redirects() {
-    for (i in 0..16) {
+  fun doesNotFollow21Redirects() {
+    for (i in 0..20) {
       server.enqueue(
         MockResponse(
           code = 301,
@@ -858,12 +965,14 @@ abstract class CallTest {
     assertFailsWith<IOException> {
         client.newCall(Request.Builder().url(server.url("/0")).build()).execute()
       }
-      .also { expected -> assertThat(expected.message).contains("Too many follow-up requests: 17") }
+      .also { expected ->
+        assertThat(expected.message).isEqualTo("Too many follow-up requests: 21")
+      }
   }
 
   @Test
-  fun doesNotFollow17Redirects_Async() {
-    for (i in 0..16) {
+  fun doesNotFollow21Redirects_Async() {
+    for (i in 0..20) {
       server.enqueue(
         MockResponse(
           code = 301,
@@ -874,7 +983,7 @@ abstract class CallTest {
     }
     val request = Request.Builder().url(server.url("/0")).build()
     client.newCall(request).enqueue(callback)
-    callback.await(server.url("/0")).assertFailureMatches(".*Too many follow-up requests: 17.*")
+    callback.await(server.url("/0")).assertFailure("Too many follow-up requests: 21")
   }
 
   @Test
@@ -1293,6 +1402,21 @@ abstract class CallTest {
   }
 
   @Test
+  fun setFollowRedirectsFalse() {
+    server.enqueue(MockResponse(code = 302, headers = headersOf("Location", "/b"), body = "A"))
+    server.enqueue(MockResponse(body = "B"))
+    client = client.newBuilder().followRedirects(false).build()
+    val response = client.newCall(Request(server.url("/a"))).execute()
+    assertThat(response.code).isEqualTo(302)
+    // Cronet doesn't allow reading the body of a redirect response
+    assertFailsWith<IllegalStateException> { response.body.string() }
+      .also { expected ->
+        assertThat(expected.message!!)
+          .contains("HttpEngine does not provide bodies of redirect responses")
+      }
+  }
+
+  @Test
   fun expect100ContinueNonEmptyRequestBody() {
     server.enqueue(MockResponse.Builder().add100Continue().build())
     val request =
@@ -1610,6 +1734,37 @@ abstract class CallTest {
     assertThat(recordedResponse.failure).isNotNull()
     assertThat(Throwables.getRootCause(recordedResponse.failure!!))
       .isInstanceOf(OutOfMemoryError::class.java)
+  }
+
+  @Test
+  fun priorResponseBodyNotReadable() {
+    server.enqueue(
+      MockResponse(
+        code = 301,
+        headers =
+          headersOf(
+            "Location",
+            "/b",
+            "Content-Type",
+            "text/plain; charset=UTF-8",
+            "Test",
+            "Redirect from /a to /b",
+          ),
+        body = "/a has moved!",
+      )
+    )
+    server.enqueue(MockResponse(body = "this is the redirect target"))
+
+    val call = client.newCall(Request(server.url("/")))
+    val response = call.execute()
+    assertThat(response.body.string()).isEqualTo("this is the redirect target")
+    assertThat(response.priorResponse?.body?.contentType())
+      .isEqualTo("text/plain; charset=UTF-8".toMediaType())
+    assertFailsWith<IllegalStateException> { response.priorResponse?.body?.string() }
+      .also { expected ->
+        assertThat(expected.message!!)
+          .contains("HttpEngine does not provide bodies of redirect responses")
+      }
   }
 
   protected fun executeSynchronously(path: String, vararg headers: String): RecordedResponse {
