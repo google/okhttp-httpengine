@@ -80,26 +80,32 @@ class CronetInterceptor private constructor(private val converter: RequestRespon
   @Throws(IOException::class)
   override fun intercept(chain: Interceptor.Chain): Response =
     RedirectHandler.execute(chain) { request ->
-      if (chain.call().isCanceled()) {
-        throw IOException("Canceled")
-      }
+      CookieHandler.execute(request, chain.cookieJar) { requestWithCookies ->
+        if (chain.call().isCanceled()) {
+          throw IOException("Canceled")
+        }
 
-      val requestAndOkHttpResponse =
-        converter.convert(request, chain.readTimeoutMillis(), chain.writeTimeoutMillis())
+        val requestAndOkHttpResponse =
+          converter.convert(
+            requestWithCookies,
+            chain.readTimeoutMillis(),
+            chain.writeTimeoutMillis(),
+          )
 
-      activeCalls[chain.call()] = requestAndOkHttpResponse.request
+        activeCalls[chain.call()] = requestAndOkHttpResponse.request
 
-      try {
-        requestAndOkHttpResponse.request.start()
-        toInterceptorResponse(requestAndOkHttpResponse.getResponse(), chain.call())
-      } catch (e: RuntimeException) {
-        // If the response is retrieved successfully the caller is responsible for closing
-        // the response, which will remove it from the active calls map.
-        activeCalls.remove(chain.call())
-        throw e
-      } catch (e: IOException) {
-        activeCalls.remove(chain.call())
-        throw e
+        try {
+          requestAndOkHttpResponse.request.start()
+          toInterceptorResponse(requestAndOkHttpResponse.getResponse(), chain.call())
+        } catch (e: RuntimeException) {
+          // If the response is retrieved successfully the caller is responsible for closing
+          // the response, which will remove it from the active calls map.
+          activeCalls.remove(chain.call())
+          throw e
+        } catch (e: IOException) {
+          activeCalls.remove(chain.call())
+          throw e
+        }
       }
     }
 

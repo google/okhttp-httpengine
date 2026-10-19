@@ -27,6 +27,9 @@ import java.util.concurrent.TimeUnit.SECONDS
 import java.util.concurrent.atomic.AtomicReference
 import okhttp3.Call
 import okhttp3.Callback
+import okhttp3.Cookie
+import okhttp3.CookieJar
+import okhttp3.HttpUrl
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
@@ -292,6 +295,128 @@ class CronetInterceptorEndToEndTest {
       assertThat(crossOriginRequest.path).isEqualTo("/cross-origin")
       assertThat(crossOriginRequest.getHeader("Authorization")).isNull()
     }
+  }
+
+  @Test
+  fun testCookies_requestAndResponse() {
+    server.enqueue(
+      MockResponse()
+        .setResponseCode(200)
+        .addHeader("Set-Cookie", "c=3; Path=/")
+        .addHeader("Set-Cookie", "d=4; Path=/google")
+        .setBody("OK")
+    )
+
+    val savedCookies = mutableListOf<Pair<HttpUrl, List<Cookie>>>()
+    val cookieJar =
+      object : CookieJar {
+        override fun saveFromResponse(url: HttpUrl, cookies: List<Cookie>) {
+          savedCookies.add(url to cookies)
+        }
+
+        override fun loadForRequest(url: HttpUrl): List<Cookie> =
+          listOf(
+            Cookie.Builder().name("a").value("1").domain(url.host).build(),
+            Cookie.Builder().name("b").value("2").domain(url.host).build(),
+          )
+      }
+
+    val client = OkHttpClient.Builder().cookieJar(cookieJar).addInterceptor(underTest).build()
+    val request = Request.Builder().url(server.url("/google")).build()
+
+    client.newCall(request).execute().use { response ->
+      assertThat(response.code).isEqualTo(200)
+      assertThat(response.body.string()).isEqualTo("OK")
+      assertThat(response.request.header("Cookie")).isNull()
+    }
+
+    val recordedRequest = server.takeRequest()
+    assertThat(recordedRequest.getHeader("Cookie")).isEqualTo("a=1; b=2")
+
+    assertThat(savedCookies).hasSize(1)
+    assertThat(savedCookies[0].first).isEqualTo(server.url("/google"))
+    assertThat(savedCookies[0].second.map(Cookie::toString))
+      .containsExactly("c=3; path=/", "d=4; path=/google")
+      .inOrder()
+  }
+
+  @Test
+  fun testCookies_acrossRedirects() {
+    server.enqueue(
+      MockResponse()
+        .setResponseCode(302)
+        .addHeader("Location", "/b")
+        .addHeader("Set-Cookie", "session=xyz; Path=/")
+    )
+    server.enqueue(
+      MockResponse().setResponseCode(200).addHeader("Set-Cookie", "step=2; Path=/").setBody("OK")
+    )
+
+    val storedCookies = mutableMapOf<String, Cookie>()
+    val cookieJar =
+      object : CookieJar {
+        override fun saveFromResponse(url: HttpUrl, cookies: List<Cookie>) {
+          for (cookie in cookies) {
+            storedCookies[cookie.name] = cookie
+          }
+        }
+
+        override fun loadForRequest(url: HttpUrl): List<Cookie> =
+          storedCookies.values.filter { it.matches(url) }
+      }
+
+    val client = OkHttpClient.Builder().cookieJar(cookieJar).addInterceptor(underTest).build()
+    val request = Request.Builder().url(server.url("/a")).build()
+
+    client.newCall(request).execute().use { response ->
+      assertThat(response.code).isEqualTo(200)
+      assertThat(response.body.string()).isEqualTo("OK")
+      assertThat(response.request.header("Cookie")).isNull()
+      assertThat(checkNotNull(response.priorResponse).request.header("Cookie")).isNull()
+    }
+
+    val request1 = server.takeRequest()
+    assertThat(request1.path).isEqualTo("/a")
+    assertThat(request1.getHeader("Cookie")).isNull()
+
+    val request2 = server.takeRequest()
+    assertThat(request2.path).isEqualTo("/b")
+    assertThat(request2.getHeader("Cookie")).isEqualTo("session=xyz")
+
+    assertThat(storedCookies.keys).containsExactly("session", "step")
+  }
+
+  @Test
+  fun testCookies_existingCookieHeaderInRequest() {
+    server.enqueue(MockResponse().setResponseCode(200).setBody("1"))
+    server.enqueue(MockResponse().setResponseCode(200).setBody("2"))
+
+    var jarCookies = emptyList<Cookie>()
+    val cookieJar =
+      object : CookieJar {
+        override fun saveFromResponse(url: HttpUrl, cookies: List<Cookie>) {}
+
+        override fun loadForRequest(url: HttpUrl): List<Cookie> = jarCookies
+      }
+
+    val client = OkHttpClient.Builder().cookieJar(cookieJar).addInterceptor(underTest).build()
+    val request = Request.Builder().url(server.url("/google")).header("Cookie", "manual=1").build()
+
+    // When CookieJar returns no cookies, the manual Cookie header is preserved.
+    client.newCall(request).execute().use { response ->
+      assertThat(response.code).isEqualTo(200)
+      assertThat(response.request.header("Cookie")).isEqualTo("manual=1")
+    }
+    assertThat(server.takeRequest().getHeader("Cookie")).isEqualTo("manual=1")
+
+    // When CookieJar returns cookies, the CookieJar header replaces the manual Cookie header on
+    // the wire, while response.request retains the original request's header.
+    jarCookies = listOf(Cookie.Builder().name("jar").value("2").domain(server.hostName).build())
+    client.newCall(request).execute().use { response ->
+      assertThat(response.code).isEqualTo(200)
+      assertThat(response.request.header("Cookie")).isEqualTo("manual=1")
+    }
+    assertThat(server.takeRequest().getHeader("Cookie")).isEqualTo("jar=2")
   }
 
   companion object {

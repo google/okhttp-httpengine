@@ -24,6 +24,9 @@ import com.google.common.truth.Truth.assertThat
 import com.google.net.okhttphttpengine.R
 import java.io.FileNotFoundException
 import java.io.IOException
+import java.net.CookieManager
+import java.net.CookiePolicy
+import java.net.HttpCookie
 import java.net.HttpURLConnection
 import java.security.KeyFactory
 import java.security.KeyPair
@@ -49,6 +52,7 @@ import mockwebserver3.SocketEffect.Stall
 import okhttp3.Headers.Companion.headersOf
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.java.net.cookiejar.JavaNetCookieJar
 import okhttp3.tls.HandshakeCertificates
 import okhttp3.tls.HeldCertificate
 import okio.Buffer
@@ -71,6 +75,7 @@ abstract class CallTest {
   @get:Rule val timeout: TestRule = Timeout.seconds(30)
 
   @JvmField val server = MockWebServer()
+  @JvmField val server2 = MockWebServer()
 
   private val callback = RecordingCallback()
 
@@ -85,12 +90,14 @@ abstract class CallTest {
   @Before
   fun setUp() {
     server.start()
+    server2.start()
     underTest = createUnderTest()
   }
 
   @After
   fun tearDown() {
     server.close()
+    server2.close()
   }
 
   protected abstract fun createUnderTest(): OkHttpClient
@@ -883,6 +890,69 @@ abstract class CallTest {
     val page2 = server.takeRequest()
     assertThat(page2.requestLine).isEqualTo("GET /page2 HTTP/1.1")
     assertThat(page2.body).isNull()
+  }
+
+  @Test
+  fun responseCookies() {
+    server.enqueue(
+      MockResponse(
+        headers =
+          headersOf(
+            "Set-Cookie",
+            "a=b; Expires=Thu, 01 Jan 1970 00:00:00 GMT",
+            "Set-Cookie",
+            "c=d; Expires=Fri, 02 Jan 1970 23:59:59 GMT; path=/bar; secure",
+          )
+      )
+    )
+    val cookieJar = RecordingCookieJar()
+    client = client.newBuilder().cookieJar(cookieJar).build()
+    executeSynchronously("/").assertCode(200)
+    val responseCookies = cookieJar.takeResponseCookies()
+    assertThat(responseCookies.size).isEqualTo(2)
+    assertThat(responseCookies[0].toString())
+      .isEqualTo("a=b; expires=Thu, 01 Jan 1970 00:00:00 GMT; path=/")
+    assertThat(responseCookies[1].toString())
+      .isEqualTo("c=d; expires=Fri, 02 Jan 1970 23:59:59 GMT; path=/bar; secure")
+  }
+
+  @Test
+  fun requestCookies() {
+    server.enqueue(MockResponse())
+    val cookieJar = RecordingCookieJar()
+    cookieJar.enqueueRequestCookies(
+      Cookie.Builder().name("a").value("b").domain(server.hostName).build(),
+      Cookie.Builder().name("c").value("d").domain(server.hostName).build(),
+    )
+    client = client.newBuilder().cookieJar(cookieJar).build()
+    executeSynchronously("/").assertCode(200)
+    val recordedRequest = server.takeRequest()
+    assertThat(recordedRequest.headers["Cookie"]).isEqualTo("a=b; c=d")
+  }
+
+  @Test
+  fun redirectsDoNotIncludeTooManyCookies() {
+    server2.enqueue(MockResponse(body = "Page 2"))
+    server.enqueue(
+      MockResponse(
+        code = HttpURLConnection.HTTP_MOVED_TEMP,
+        headers = headersOf("Location", server2.url("/").toString()),
+      )
+    )
+    val cookieManager = CookieManager(null, CookiePolicy.ACCEPT_ORIGINAL_SERVER)
+    val cookie = HttpCookie("c", "cookie")
+    cookie.domain = server.hostName
+    cookie.path = "/"
+    val portList = server.port.toString()
+    cookie.portlist = portList
+    cookieManager.cookieStore.add(server.url("/").toUri(), cookie)
+    client = client.newBuilder().cookieJar(JavaNetCookieJar(cookieManager)).build()
+    val response = client.newCall(Request(server.url("/page1"))).execute()
+    assertThat(response.body.string()).isEqualTo("Page 2")
+    val request1 = server.takeRequest()
+    assertThat(request1.headers["Cookie"]).isEqualTo("c=cookie")
+    val request2 = server2.takeRequest()
+    assertThat(request2.headers["Cookie"]).isNull()
   }
 
   @Test
