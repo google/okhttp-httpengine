@@ -25,6 +25,7 @@ import com.google.net.okhttphttpengine.RequestBodyConverterImpl.StreamingRequest
 import java.io.IOException
 import java.nio.ByteBuffer
 import java.util.concurrent.CompletableFuture
+import java.util.concurrent.ExecutionException
 import java.util.concurrent.Executors
 import okhttp3.MediaType
 import okhttp3.RequestBody
@@ -198,15 +199,89 @@ class RequestBodyConverterTest {
     assertThat(readAll(provider)).isEqualTo(content)
   }
 
+  @Test
+  fun testStreaming_knownLength_rewindAfterFullRead() {
+    val converter = StreamingRequestBodyConverter(Executors.newSingleThreadExecutor())
+
+    val content = TestUtils.generateRandomBytesArray(KB_56)
+    val requestBody = TestRequestBody(content)
+    val provider = converter.convertRequestBody(requestBody, NO_TIMEOUT)
+
+    assertThat(readAll(provider)).isEqualTo(content)
+    rewind(provider)
+    assertThat(readAll(provider)).isEqualTo(content)
+  }
+
+  @Test
+  fun testStreaming_unknownLength_rewindAfterFullRead() {
+    val converter = StreamingRequestBodyConverter(Executors.newSingleThreadExecutor())
+
+    val content = TestUtils.generateRandomBytesArray(KB_56)
+    val requestBody = TestRequestBody(content, -1)
+    val provider = converter.convertRequestBody(requestBody, NO_TIMEOUT)
+
+    assertThat(readAll(provider)).isEqualTo(content)
+    rewind(provider)
+    assertThat(readAll(provider)).isEqualTo(content)
+  }
+
+  @Test
+  fun testStreaming_knownLength_rewindAfterPartialRead() {
+    val converter = StreamingRequestBodyConverter(Executors.newSingleThreadExecutor())
+
+    val content = TestUtils.generateRandomBytesArray(KB_56)
+    val requestBody = TestRequestBody(content)
+    val provider = converter.convertRequestBody(requestBody, NO_TIMEOUT)
+
+    val sink = TestUploadDataSink()
+    provider.read(sink, ByteBuffer.allocateDirect(8 * 1024))
+    assertThat(sink.waitForCallback()).isFalse()
+
+    rewind(provider)
+    assertThat(readAll(provider)).isEqualTo(content)
+  }
+
+  @Test
+  fun testStreaming_unknownLength_rewindAfterPartialRead() {
+    val converter = StreamingRequestBodyConverter(Executors.newSingleThreadExecutor())
+
+    val content = TestUtils.generateRandomBytesArray(KB_56)
+    val requestBody = TestRequestBody(content, -1)
+    val provider = converter.convertRequestBody(requestBody, NO_TIMEOUT)
+
+    val sink = TestUploadDataSink()
+    provider.read(sink, ByteBuffer.allocateDirect(8 * 1024))
+    assertThat(sink.waitForCallback()).isFalse()
+
+    rewind(provider)
+    assertThat(readAll(provider)).isEqualTo(content)
+  }
+
+  @Test
+  fun testStreaming_oneShot_rewindFails() {
+    val converter = StreamingRequestBodyConverter(Executors.newSingleThreadExecutor())
+
+    val content = TestUtils.generateRandomBytesArray(KB_56)
+    val requestBody = TestRequestBody(content, isOneShot = true)
+    val provider = converter.convertRequestBody(requestBody, NO_TIMEOUT)
+
+    assertThat(readAll(provider)).isEqualTo(content)
+    val exception = assertThrows(ExecutionException::class.java) { rewind(provider) }
+    assertThat(exception).hasCauseThat().isInstanceOf(UnsupportedOperationException::class.java)
+  }
+
   private class TestRequestBody(
     private val content: ByteArray,
     private val contentLength: Long = content.size.toLong(),
     private val closeSinkAfterWrite: Boolean = false,
+    private val isOneShot: Boolean = false,
   ) : RequestBody() {
 
     override fun contentType(): MediaType? = null
 
     @Throws(IOException::class) override fun contentLength(): Long = contentLength
+
+    override fun isOneShot(): Boolean = isOneShot
 
     @Throws(IOException::class)
     override fun writeTo(sink: BufferedSink) {
@@ -220,13 +295,16 @@ class RequestBodyConverterTest {
   private class TestUploadDataSink : UploadDataSink() {
 
     private val result = CompletableFuture<Boolean>()
+    private val rewindResult = CompletableFuture<Void?>()
 
     override fun onReadSucceeded(finalChunk: Boolean) {
       result.complete(finalChunk)
+      rewindResult.completeExceptionally(AssertionError("Unexpected onReadSucceeded"))
     }
 
     override fun onReadError(exception: Exception) {
       result.completeExceptionally(exception)
+      rewindResult.completeExceptionally(AssertionError("Unexpected onReadError", exception))
     }
 
     /**
@@ -236,11 +314,17 @@ class RequestBodyConverterTest {
     fun waitForCallback(): Boolean = result.get()
 
     override fun onRewindSucceeded() {
-      throw UnsupportedOperationException()
+      rewindResult.complete(null)
+      result.completeExceptionally(AssertionError("Unexpected onRewindSucceeded"))
     }
 
     override fun onRewindError(exception: Exception) {
-      throw UnsupportedOperationException()
+      rewindResult.completeExceptionally(exception)
+      result.completeExceptionally(AssertionError("Unexpected onRewindError", exception))
+    }
+
+    fun waitForRewindCallback() {
+      rewindResult.get()
     }
   }
 
@@ -251,6 +335,12 @@ class RequestBodyConverterTest {
 
     private val FAILING_CONVERTER = RequestBodyConverter { _, _ ->
       throw AssertionError("Unexpected converter call")
+    }
+
+    private fun rewind(uploadDataProvider: UploadDataProvider) {
+      val sink = TestUploadDataSink()
+      uploadDataProvider.rewind(sink)
+      sink.waitForRewindCallback()
     }
 
     /** Reads the entire body from the given [UploadDataProvider] and returns it as a byte array. */

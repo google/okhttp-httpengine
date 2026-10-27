@@ -73,7 +73,7 @@ internal class RequestBodyConverterImpl(
 
     private class StreamingUploadDataProvider(
       private val okHttpRequestBody: RequestBody,
-      private val broker: UploadBodyDataBroker,
+      private var broker: UploadBodyDataBroker,
       private val readTaskExecutor: ExecutorService,
       writeTimeoutMillis: Long,
     ) : UploadDataProvider() {
@@ -191,9 +191,10 @@ internal class RequestBodyConverterImpl(
       private fun ensureReadTaskStarted() {
         // We don't expect concurrent calls so a simple flag is sufficient
         if (readTaskFuture == null) {
+          val currentBroker = broker
           readTaskFuture = readTaskExecutor.submit {
             try {
-              val bufferedSink = broker.buffer()
+              val bufferedSink = currentBroker.buffer()
               okHttpRequestBody.writeTo(bufferedSink)
               // The user (RequestBody#writeTo) is done writing the request body.
               // At this point, the user might or might not have closed the sink.
@@ -206,7 +207,7 @@ internal class RequestBodyConverterImpl(
               // more data to come, which will never come. This will result in a timeout.
               bufferedSink.close()
             } catch (t: Throwable) {
-              broker.setBackgroundReadError(t)
+              currentBroker.setBackgroundReadError(t)
             }
           }
         }
@@ -220,9 +221,33 @@ internal class RequestBodyConverterImpl(
         return readResult
       }
 
+      @SuppressWarnings("Interruption") // See comment on readKnownBodyLength.
       override fun rewind(uploadDataSink: UploadDataSink) {
-        // TODO: OkHttp 4 can use isOneShot flag here and rewind safely.
-        uploadDataSink.onRewindError(UnsupportedOperationException("Rewind is not supported!"))
+        if (okHttpRequestBody.isOneShot()) {
+          uploadDataSink.onRewindError(UnsupportedOperationException("Body is one-shot"))
+          return
+        }
+
+        // Interrupt the okHttpRequestBody.writeTo() call, if any. This hopefully compels the user's
+        // RequestBody.writeTo() implementation to stop producing data that's going nowhere.
+        //
+        // Note: there may be subtle differences in behaviour with OkHttp here. If the thread gets
+        // interrupted in UploadDataBodyBroker.write() while waiting for the next read() call from
+        // HttpEngine (getPendingCronetRead())) then write() will throw, which is similar to what
+        // OkHttp would do (although the exception type may differ). On the other hand, if the
+        // thread is interrupted while UploadDataBodyBroker is waiting for the next write() call,
+        // then it's the user code (okHttpRequestBody.writeTo()) that gets interrupted, which is
+        // something that would not happen in standard OkHttp. This approach is a bit more efficient
+        // because it stops user code from producing a pointless chunk that's going nowhere, at the
+        // cost of a small deviation from standard OkHttp behavior.
+        readTaskFuture?.cancel(true)
+        readTaskFuture = null
+        totalBytesReadFromOkHttp = 0
+        // Swap out the broker so that any ongoing writes or errors (especially interruption errors)
+        // are thrown away and do not affect the post-rewind state.
+        broker = UploadBodyDataBroker()
+
+        uploadDataSink.onRewindSucceeded()
       }
 
       companion object {

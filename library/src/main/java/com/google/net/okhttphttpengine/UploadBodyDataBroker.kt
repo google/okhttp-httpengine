@@ -120,7 +120,9 @@ internal class UploadBodyDataBroker : Sink {
       pendingRead.take()
     } catch (e: InterruptedException) {
       Thread.currentThread().interrupt()
-      throw IOException("Interrupted while waiting for a read to finish!")
+      throw IOException(
+        "Interrupted while uploading request body - this may be due to the request body being rewinded"
+      )
     }
 
   /**
