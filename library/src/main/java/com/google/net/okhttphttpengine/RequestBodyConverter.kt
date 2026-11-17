@@ -39,6 +39,7 @@ import okio.buffer
  */
 internal class RequestBodyConverter(
   private val okHttpRequestBody: RequestBody,
+  private val contentLength: Long,
   private val readTaskExecutor: ExecutorService,
   private val writeTimeoutMillis: Int,
 ) : UploadDataProvider() {
@@ -54,17 +55,16 @@ internal class RequestBodyConverter(
     require(writeTimeoutMillis >= 0)
   }
 
-  @Throws(IOException::class) override fun getLength(): Long = okHttpRequestBody.contentLength()
+  override fun getLength(): Long = contentLength
 
   @Throws(IOException::class)
   override fun read(uploadDataSink: UploadDataSink, byteBuffer: ByteBuffer) {
     ensureReadTaskStarted()
 
-    val expectedLength = length
-    if (expectedLength == -1L) {
+    if (contentLength == -1L) {
       readUnknownBodyLength(uploadDataSink, byteBuffer)
     } else {
-      readKnownBodyLength(uploadDataSink, byteBuffer, expectedLength)
+      readKnownBodyLength(uploadDataSink, byteBuffer, contentLength)
     }
   }
 

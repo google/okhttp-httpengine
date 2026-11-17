@@ -69,17 +69,18 @@ internal class RequestResponseConverter(
 
     val body = okHttpRequest.body
     if (body != null) {
+      val contentLength = body.contentLength()
       // If provided by the user, set the RequestBody.contentType(). This matches OkHttp behavior.
       val contentType = body.contentType()
       if (contentType != null) {
         builder.addHeader(CONTENT_TYPE_HEADER_NAME, contentType.toString())
       }
 
-      if (okHttpRequest.header(CONTENT_LENGTH_HEADER_NAME) == null && body.contentLength() != -1L) {
-        builder.addHeader(CONTENT_LENGTH_HEADER_NAME, body.contentLength().toString())
+      if (okHttpRequest.header(CONTENT_LENGTH_HEADER_NAME) == null && contentLength != -1L) {
+        builder.addHeader(CONTENT_LENGTH_HEADER_NAME, contentLength.toString())
       }
 
-      if (body.contentLength() != 0L) {
+      if (contentLength != 0L) {
         // If UploadDataProvider is set, Cronet requires a non-empty Content-Type header.
         val contentTypeHeader = okHttpRequest.header(CONTENT_TYPE_HEADER_NAME)
         if (contentType == null && contentTypeHeader.isNullOrBlank()) {
@@ -96,7 +97,7 @@ internal class RequestResponseConverter(
         // RequestBodyConverter methods are non-blocking (reads complete asynchronously from
         // requestBodyReaderExecutor), so use a direct executor to avoid extra thread hops.
         builder.setUploadDataProvider(
-          RequestBodyConverter(body, requestBodyReaderExecutor, writeTimeoutMillis),
+          RequestBodyConverter(body, contentLength, requestBodyReaderExecutor, writeTimeoutMillis),
           DIRECT_EXECUTOR,
         )
       }

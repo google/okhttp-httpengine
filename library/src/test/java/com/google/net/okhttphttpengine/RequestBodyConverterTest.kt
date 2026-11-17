@@ -56,7 +56,7 @@ class RequestBodyConverterTest {
   fun testUnknownLength() {
     val content = TestUtils.generateRandomBytesArray(KB_56)
     val requestBody = TestRequestBody(content, -1)
-    val provider = RequestBodyConverter(requestBody, executor, NO_TIMEOUT)
+    val provider = createProvider(requestBody)
 
     assertThat(readAll(provider)).isEqualTo(content)
   }
@@ -65,7 +65,7 @@ class RequestBodyConverterTest {
   fun testKnownLength() {
     val content = TestUtils.generateRandomBytesArray(KB_56)
     val requestBody = TestRequestBody(content)
-    val provider = RequestBodyConverter(requestBody, executor, NO_TIMEOUT)
+    val provider = createProvider(requestBody)
 
     assertThat(readAll(provider)).isEqualTo(content)
   }
@@ -74,7 +74,7 @@ class RequestBodyConverterTest {
   fun testKnownLength_actualBodyTooShort() {
     val content = TestUtils.generateRandomBytesArray(KB_56)
     val requestBody = TestRequestBody(content, (KB_56 + 1).toLong())
-    val provider = RequestBodyConverter(requestBody, executor, NO_TIMEOUT)
+    val provider = createProvider(requestBody)
 
     val exception = assertThrows(ExecutionException::class.java) { readAll(provider) }
     assertThat(exception).hasCauseThat().isInstanceOf(IOException::class.java)
@@ -85,7 +85,7 @@ class RequestBodyConverterTest {
   fun testKnownLength_actualBodyTooLong() {
     val content = TestUtils.generateRandomBytesArray(KB_56)
     val requestBody = TestRequestBody(content, (KB_56 - 1).toLong())
-    val provider = RequestBodyConverter(requestBody, executor, NO_TIMEOUT)
+    val provider = createProvider(requestBody)
 
     val exception = assertThrows(ExecutionException::class.java) { readAll(provider) }
     assertThat(exception).hasCauseThat().isInstanceOf(IOException::class.java)
@@ -99,7 +99,7 @@ class RequestBodyConverterTest {
   fun testKnownLength_actualBodyTooLongOnChunkBoundary() {
     val content = TestUtils.generateRandomBytesArray(KB_56 + 1)
     val requestBody = TestRequestBody(content, KB_56.toLong())
-    val provider = RequestBodyConverter(requestBody, executor, NO_TIMEOUT)
+    val provider = createProvider(requestBody)
 
     val exception = assertThrows(ExecutionException::class.java) { readAll(provider) }
     assertThat(exception).hasCauseThat().isInstanceOf(IOException::class.java)
@@ -113,7 +113,7 @@ class RequestBodyConverterTest {
   fun testUnknownLength_closeSinkAfterWrite() {
     val content = TestUtils.generateRandomBytesArray(KB_56)
     val requestBody = TestRequestBody(content, -1, true)
-    val provider = RequestBodyConverter(requestBody, executor, NO_TIMEOUT)
+    val provider = createProvider(requestBody)
 
     assertThat(readAll(provider)).isEqualTo(content)
   }
@@ -122,7 +122,7 @@ class RequestBodyConverterTest {
   fun testKnownLength_closeSinkAfterWrite() {
     val content = TestUtils.generateRandomBytesArray(KB_56)
     val requestBody = TestRequestBody(content, content.size.toLong(), true)
-    val provider = RequestBodyConverter(requestBody, executor, NO_TIMEOUT)
+    val provider = createProvider(requestBody)
 
     assertThat(readAll(provider)).isEqualTo(content)
   }
@@ -131,7 +131,7 @@ class RequestBodyConverterTest {
   fun testKnownLength_rewindAfterFullRead() {
     val content = TestUtils.generateRandomBytesArray(KB_56)
     val requestBody = TestRequestBody(content)
-    val provider = RequestBodyConverter(requestBody, executor, NO_TIMEOUT)
+    val provider = createProvider(requestBody)
 
     assertThat(readAll(provider)).isEqualTo(content)
     rewind(provider)
@@ -142,7 +142,7 @@ class RequestBodyConverterTest {
   fun testUnknownLength_rewindAfterFullRead() {
     val content = TestUtils.generateRandomBytesArray(KB_56)
     val requestBody = TestRequestBody(content, -1)
-    val provider = RequestBodyConverter(requestBody, executor, NO_TIMEOUT)
+    val provider = createProvider(requestBody)
 
     assertThat(readAll(provider)).isEqualTo(content)
     rewind(provider)
@@ -153,7 +153,7 @@ class RequestBodyConverterTest {
   fun testKnownLength_rewindAfterPartialRead() {
     val content = TestUtils.generateRandomBytesArray(KB_56)
     val requestBody = TestRequestBody(content)
-    val provider = RequestBodyConverter(requestBody, executor, NO_TIMEOUT)
+    val provider = createProvider(requestBody)
 
     val sink = TestUploadDataSink()
     provider.read(sink, ByteBuffer.allocateDirect(8 * 1024))
@@ -167,7 +167,7 @@ class RequestBodyConverterTest {
   fun testUnknownLength_rewindAfterPartialRead() {
     val content = TestUtils.generateRandomBytesArray(KB_56)
     val requestBody = TestRequestBody(content, -1)
-    val provider = RequestBodyConverter(requestBody, executor, NO_TIMEOUT)
+    val provider = createProvider(requestBody)
 
     val sink = TestUploadDataSink()
     provider.read(sink, ByteBuffer.allocateDirect(8 * 1024))
@@ -181,7 +181,7 @@ class RequestBodyConverterTest {
   fun testOneShot_rewindFails() {
     val content = TestUtils.generateRandomBytesArray(KB_56)
     val requestBody = TestRequestBody(content, isOneShot = true)
-    val provider = RequestBodyConverter(requestBody, executor, NO_TIMEOUT)
+    val provider = createProvider(requestBody)
 
     assertThat(readAll(provider)).isEqualTo(content)
     val exception = assertThrows(ExecutionException::class.java) { rewind(provider) }
@@ -207,7 +207,7 @@ class RequestBodyConverterTest {
           sink.write(content)
         }
       }
-    val provider = RequestBodyConverter(requestBody, executor, NO_TIMEOUT)
+    val provider = createProvider(requestBody)
 
     val sink = TestUploadDataSink()
     val byteBuffer = ByteBuffer.allocateDirect(8 * 1024)
@@ -245,7 +245,7 @@ class RequestBodyConverterTest {
           }
         }
       }
-    val provider = RequestBodyConverter(requestBody, executor, writeTimeoutMillis = 100)
+    val provider = createProvider(requestBody, writeTimeoutMillis = 100)
 
     val sink = TestUploadDataSink()
     provider.read(sink, ByteBuffer.allocateDirect(8 * 1024))
@@ -268,12 +268,37 @@ class RequestBodyConverterTest {
           throw IOException("Write failed!")
         }
       }
-    val provider = RequestBodyConverter(requestBody, executor, NO_TIMEOUT)
+    val provider = createProvider(requestBody)
 
     val exception = assertThrows(ExecutionException::class.java) { readAll(provider) }
     assertThat(exception).hasCauseThat().isInstanceOf(IOException::class.java)
     assertThat(exception).hasCauseThat().hasMessageThat().isEqualTo("Write failed!")
   }
+
+  @Test
+  fun testContentLength_notCalledByProvider() {
+    val content = TestUtils.generateRandomBytesArray(1024)
+    val requestBody =
+      object : RequestBody() {
+        override fun contentType(): MediaType? = null
+
+        override fun contentLength(): Long =
+          throw AssertionError("contentLength() should not be called by RequestBodyConverter")
+
+        override fun writeTo(sink: BufferedSink) {
+          sink.write(content)
+        }
+      }
+    val provider = RequestBodyConverter(requestBody, content.size.toLong(), executor, NO_TIMEOUT)
+
+    assertThat(readAll(provider)).isEqualTo(content)
+  }
+
+  private fun createProvider(
+    requestBody: RequestBody,
+    writeTimeoutMillis: Int = NO_TIMEOUT,
+  ): RequestBodyConverter =
+    RequestBodyConverter(requestBody, requestBody.contentLength(), executor, writeTimeoutMillis)
 
   private class TestRequestBody(
     private val content: ByteArray,
