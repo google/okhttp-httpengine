@@ -137,7 +137,7 @@ class CronetInterceptor private constructor(private val converter: RequestRespon
           Executors.newFixedThreadPool(uploadDataProviderExecutorSize),
           // There must always be enough executors to blocking-read the OkHttp request bodies
           // otherwise deadlocks can occur.
-          RequestBodyConverterImpl.create(Executors.newCachedThreadPool()),
+          Executors.newCachedThreadPool(),
           ResponseConverter(),
         )
 

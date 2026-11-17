@@ -20,6 +20,7 @@ import android.net.http.HttpEngine
 import android.net.http.UrlRequest
 import android.util.Log
 import java.util.concurrent.Executor
+import java.util.concurrent.ExecutorService
 import okhttp3.Request
 import okhttp3.Response
 
@@ -27,7 +28,7 @@ import okhttp3.Response
 internal class RequestResponseConverter(
   private val cronetEngine: HttpEngine,
   private val uploadDataProviderExecutor: Executor,
-  private val requestBodyConverter: RequestBodyConverter,
+  private val requestBodyReaderExecutor: ExecutorService,
   private val responseConverter: ResponseConverter,
 ) {
   /**
@@ -94,7 +95,7 @@ internal class RequestResponseConverter(
         }
 
         builder.setUploadDataProvider(
-          requestBodyConverter.convertRequestBody(body, writeTimeoutMillis),
+          RequestBodyConverter(body, requestBodyReaderExecutor, writeTimeoutMillis),
           uploadDataProviderExecutor,
         )
       }
