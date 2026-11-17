@@ -27,7 +27,6 @@ import okhttp3.Response
 /** Converts OkHttp requests to Cronet requests. */
 internal class RequestResponseConverter(
   private val cronetEngine: HttpEngine,
-  private val uploadDataProviderExecutor: Executor,
   private val requestBodyReaderExecutor: ExecutorService,
   private val responseConverter: ResponseConverter,
 ) {
@@ -59,7 +58,7 @@ internal class RequestResponseConverter(
     // app owned threads. Use a direct executor to avoid extra thread hops.
     val builder =
       cronetEngine
-        .newUrlRequestBuilder(okHttpRequest.url.toString(), Executor(Runnable::run), callback)
+        .newUrlRequestBuilder(okHttpRequest.url.toString(), DIRECT_EXECUTOR, callback)
         .setDirectExecutorAllowed(true)
 
     builder.setHttpMethod(okHttpRequest.method)
@@ -94,9 +93,11 @@ internal class RequestResponseConverter(
           builder.addHeader(CONTENT_TYPE_HEADER_NAME, CONTENT_TYPE_HEADER_DEFAULT_VALUE)
         }
 
+        // RequestBodyConverter methods are non-blocking (reads complete asynchronously from
+        // requestBodyReaderExecutor), so use a direct executor to avoid extra thread hops.
         builder.setUploadDataProvider(
           RequestBodyConverter(body, requestBodyReaderExecutor, writeTimeoutMillis),
-          uploadDataProviderExecutor,
+          DIRECT_EXECUTOR,
         )
       }
     }
@@ -126,6 +127,7 @@ internal class RequestResponseConverter(
   }
 
   private companion object {
+    private val DIRECT_EXECUTOR = Executor(Runnable::run)
     private const val CONTENT_LENGTH_HEADER_NAME = "Content-Length"
     private const val CONTENT_TYPE_HEADER_NAME = "Content-Type"
     private const val CONTENT_TYPE_HEADER_DEFAULT_VALUE = "application/octet-stream"

@@ -115,26 +115,11 @@ class CronetInterceptor private constructor(private val converter: RequestRespon
 
   /** A builder for [CronetInterceptor]. */
   class Builder internal constructor(private val cronetEngine: HttpEngine) {
-    private var uploadDataProviderExecutorSize = DEFAULT_THREAD_POOL_SIZE
-
-    /**
-     * Sets the size of upload data provider executor. The same executor is used for all upload data
-     * providers within the interceptor.
-     *
-     * @see android.net.http.UrlRequest.Builder.setUploadDataProvider
-     */
-    fun setUploadDataProviderExecutorSize(size: Int): Builder {
-      require(size > 0) { "The number of threads must be positive!" }
-      uploadDataProviderExecutorSize = size
-      return this
-    }
-
     /** Builds the interceptor. The same builder can be used to build multiple interceptors. */
     fun build(): CronetInterceptor {
       val converter =
         RequestResponseConverter(
           cronetEngine,
-          Executors.newFixedThreadPool(uploadDataProviderExecutorSize),
           // There must always be enough executors to blocking-read the OkHttp request bodies
           // otherwise deadlocks can occur.
           Executors.newCachedThreadPool(),
@@ -142,10 +127,6 @@ class CronetInterceptor private constructor(private val converter: RequestRespon
         )
 
       return CronetInterceptor(converter)
-    }
-
-    private companion object {
-      private const val DEFAULT_THREAD_POOL_SIZE = 4
     }
   }
 

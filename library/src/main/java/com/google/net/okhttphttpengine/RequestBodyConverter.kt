@@ -21,41 +21,38 @@ import android.net.http.UploadDataSink
 import com.google.net.okhttphttpengine.UploadBodyDataBroker.ReadResult
 import java.io.IOException
 import java.nio.ByteBuffer
-import java.util.concurrent.ExecutionException
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Future
-import java.util.concurrent.TimeUnit.MILLISECONDS
-import java.util.concurrent.TimeUnit.NANOSECONDS
-import java.util.concurrent.TimeoutException
 import okhttp3.RequestBody
 import okio.buffer
 
 /**
  * An [UploadDataProvider] that bridges OkHttp's [RequestBody] to Cronet without holding the entire
  * request body in memory.
- * 1. [RequestBody.writeTo] is invoked on the body, but the sink doesn't accept any data
- * 2. A call to [UploadDataProvider.read] unblocks the sink, which accepts a part of the body (size
- *    depends on the buffer's capacity), then blocks again. Buffer is sent to Cronet.
+ * 1. [RequestBody.writeTo] is invoked on the body in a background task, where the sink blocks until
+ *    Cronet requests data.
+ * 2. A non-blocking call to [UploadDataProvider.read] enqueues Cronet's buffer, unblocking the
+ *    background sink to copy a chunk of the body into the buffer and invoke
+ *    [UploadDataSink.onReadSucceeded], before blocking again until the next read.
  *
  * This is repeated until the entire body has been read.
  */
 internal class RequestBodyConverter(
   private val okHttpRequestBody: RequestBody,
   private val readTaskExecutor: ExecutorService,
-  writeTimeoutMillis: Int,
+  private val writeTimeoutMillis: Int,
 ) : UploadDataProvider() {
-  // So that we don't have to special case infinity. Int.MAX_VALUE is ~infinity for all
-  // practical use cases.
-  private val writeTimeoutMillis: Long =
-    if (writeTimeoutMillis == 0) Int.MAX_VALUE.toLong() else writeTimeoutMillis.toLong()
-
-  private var broker = UploadBodyDataBroker()
+  @Volatile private var broker = UploadBodyDataBroker()
 
   /** The future for the task that reads the OkHttp request body in the background. */
-  private var readTaskFuture: Future<*>? = null
+  @Volatile private var readTaskFuture: Future<*>? = null
 
   /** The number of bytes we read from the OkHttp body thus far. */
-  private var totalBytesReadFromOkHttp: Long = 0
+  @Volatile private var totalBytesReadFromOkHttp: Long = 0
+
+  init {
+    require(writeTimeoutMillis >= 0)
+  }
 
   @Throws(IOException::class) override fun getLength(): Long = okHttpRequestBody.contentLength()
 
@@ -63,41 +60,44 @@ internal class RequestBodyConverter(
   override fun read(uploadDataSink: UploadDataSink, byteBuffer: ByteBuffer) {
     ensureReadTaskStarted()
 
-    if (length == -1L) {
+    val expectedLength = length
+    if (expectedLength == -1L) {
       readUnknownBodyLength(uploadDataSink, byteBuffer)
     } else {
-      readKnownBodyLength(uploadDataSink, byteBuffer)
+      readKnownBodyLength(uploadDataSink, byteBuffer, expectedLength)
     }
   }
 
-  // We deliberately interrupt the background body-reading task on timeout so
-  // UploadBodyDataBroker#getPendingCronetRead (which blocks on pendingRead.take()) unblocks
-  // and terminates instead of leaking the executor thread.
-  @SuppressWarnings("Interruption")
-  private fun readKnownBodyLength(uploadDataSink: UploadDataSink, byteBuffer: ByteBuffer) {
-    try {
-      val readResult = readFromOkHttp(byteBuffer)
-
-      if (totalBytesReadFromOkHttp > length) {
-        throw prepareBodyTooLongException(length, totalBytesReadFromOkHttp)
+  private fun readKnownBodyLength(
+    uploadDataSink: UploadDataSink,
+    byteBuffer: ByteBuffer,
+    expectedLength: Long,
+  ) {
+    val currentReadTask = readTaskFuture
+    readFromOkHttp(uploadDataSink, byteBuffer) { readResult ->
+      if (totalBytesReadFromOkHttp > expectedLength) {
+        failRead(
+          uploadDataSink,
+          currentReadTask,
+          prepareBodyTooLongException(expectedLength, totalBytesReadFromOkHttp),
+        )
+        return@readFromOkHttp
       }
 
-      if (totalBytesReadFromOkHttp < length) {
+      if (totalBytesReadFromOkHttp < expectedLength) {
         when (readResult) {
           ReadResult.SUCCESS -> uploadDataSink.onReadSucceeded(false)
           ReadResult.END_OF_BODY ->
-            throw IOException("The source has been exhausted but we expected more data!")
+            failRead(
+              uploadDataSink,
+              currentReadTask,
+              IOException("The source has been exhausted but we expected more data!"),
+            )
         }
-        return
+        return@readFromOkHttp
       }
       // Else we're handling what's supposed to be the last chunk
-      handleLastBodyRead(uploadDataSink, byteBuffer)
-    } catch (e: TimeoutException) {
-      readTaskFuture!!.cancel(true)
-      uploadDataSink.onReadError(IOException(e))
-    } catch (e: ExecutionException) {
-      readTaskFuture!!.cancel(true)
-      uploadDataSink.onReadError(IOException(e))
+      handleLastBodyRead(uploadDataSink, byteBuffer, expectedLength)
     }
   }
 
@@ -107,41 +107,43 @@ internal class RequestBodyConverter(
    * when we read the advertised number of bytes, we need to make sure that the stream is indeed
    * finished.
    */
-  private fun handleLastBodyRead(uploadDataSink: UploadDataSink, filledByteBuffer: ByteBuffer) {
+  private fun handleLastBodyRead(
+    uploadDataSink: UploadDataSink,
+    filledByteBuffer: ByteBuffer,
+    expectedLength: Long,
+  ) {
     // We reuse the same buffer for the END_OF_DATA read (it should be non-destructive and if
     // it overwrites what's in there we don't mind as that's an error anyway). We just need
     // to make sure we restore the original position afterwards. We don't use mark() / reset()
     // as the mark position can be invalidated by limit manipulation.
+    val currentReadTask = readTaskFuture
     val bufferPosition = filledByteBuffer.position()
     filledByteBuffer.position(0)
 
-    val readResult = readFromOkHttp(filledByteBuffer)
+    readFromOkHttp(uploadDataSink, filledByteBuffer) { readResult ->
+      if (readResult != ReadResult.END_OF_BODY) {
+        failRead(
+          uploadDataSink,
+          currentReadTask,
+          prepareBodyTooLongException(expectedLength, totalBytesReadFromOkHttp),
+        )
+        return@readFromOkHttp
+      }
 
-    if (readResult != ReadResult.END_OF_BODY) {
-      throw prepareBodyTooLongException(length, totalBytesReadFromOkHttp)
+      check(filledByteBuffer.position() == 0) {
+        "END_OF_BODY reads shouldn't write anything to the buffer"
+      }
+
+      // revert the position change
+      filledByteBuffer.position(bufferPosition)
+
+      uploadDataSink.onReadSucceeded(false)
     }
-
-    check(filledByteBuffer.position() == 0) {
-      "END_OF_BODY reads shouldn't write anything to the buffer"
-    }
-
-    // revert the position change
-    filledByteBuffer.position(bufferPosition)
-
-    uploadDataSink.onReadSucceeded(false)
   }
 
-  @SuppressWarnings("Interruption") // See comment on readKnownBodyLength.
   private fun readUnknownBodyLength(uploadDataSink: UploadDataSink, byteBuffer: ByteBuffer) {
-    try {
-      val readResult = readFromOkHttp(byteBuffer)
+    readFromOkHttp(uploadDataSink, byteBuffer) { readResult ->
       uploadDataSink.onReadSucceeded(readResult == ReadResult.END_OF_BODY)
-    } catch (e: TimeoutException) {
-      readTaskFuture!!.cancel(true)
-      uploadDataSink.onReadError(IOException(e))
-    } catch (e: ExecutionException) {
-      readTaskFuture!!.cancel(true)
-      uploadDataSink.onReadError(IOException(e))
     }
   }
 
@@ -181,15 +183,38 @@ internal class RequestBodyConverter(
     }
   }
 
-  private fun readFromOkHttp(byteBuffer: ByteBuffer): ReadResult {
+  private fun readFromOkHttp(
+    uploadDataSink: UploadDataSink,
+    byteBuffer: ByteBuffer,
+    onSuccess: (ReadResult) -> Unit,
+  ) {
+    val currentBroker = broker
+    val currentReadTask = readTaskFuture
     val positionBeforeRead = byteBuffer.position()
-    val readResult = getUninterruptibly(broker.enqueueBodyRead(byteBuffer), writeTimeoutMillis)
-    val bytesRead = byteBuffer.position() - positionBeforeRead
-    totalBytesReadFromOkHttp += bytesRead
-    return readResult
+    currentBroker.enqueueBodyRead(byteBuffer, writeTimeoutMillis) { readResult, throwable ->
+      if (currentBroker !== broker) {
+        return@enqueueBodyRead
+      }
+      if (throwable != null) {
+        failRead(uploadDataSink, currentReadTask, throwable)
+        return@enqueueBodyRead
+      }
+      val bytesRead = byteBuffer.position() - positionBeforeRead
+      totalBytesReadFromOkHttp += bytesRead
+      onSuccess(checkNotNull(readResult))
+    }
   }
 
-  @SuppressWarnings("Interruption") // See comment on readKnownBodyLength.
+  // We deliberately interrupt the background body-reading task on error/timeout so
+  // UploadBodyDataBroker#getPendingCronetRead (which blocks on pendingRead.take()) unblocks
+  // and terminates instead of leaking the executor thread.
+  @SuppressWarnings("Interruption")
+  private fun failRead(uploadDataSink: UploadDataSink, readTask: Future<*>?, cause: Throwable) {
+    uploadDataSink.onReadError(cause as? IOException ?: IOException(cause))
+    readTask?.cancel(true)
+  }
+
+  @SuppressWarnings("Interruption") // See comment on failRead.
   override fun rewind(uploadDataSink: UploadDataSink) {
     if (okHttpRequestBody.isOneShot()) {
       uploadDataSink.onRewindError(UnsupportedOperationException("Body is one-shot"))
@@ -218,27 +243,12 @@ internal class RequestBodyConverter(
     uploadDataSink.onRewindSucceeded()
   }
 
-  companion object {
-    private fun <T> getUninterruptibly(future: Future<T>, timeoutMillis: Long): T {
-      var interrupted = false
-      try {
-        var remainingNanos = MILLISECONDS.toNanos(timeoutMillis)
-        val end = System.nanoTime() + remainingNanos
-        while (true) {
-          try {
-            return future.get(remainingNanos, NANOSECONDS)
-          } catch (_: InterruptedException) {
-            interrupted = true
-            remainingNanos = end - System.nanoTime()
-          }
-        }
-      } finally {
-        if (interrupted) {
-          Thread.currentThread().interrupt()
-        }
-      }
-    }
+  @SuppressWarnings("Interruption") // See comment on failRead.
+  override fun close() {
+    readTaskFuture?.cancel(true)
+  }
 
+  companion object {
     private fun prepareBodyTooLongException(
       expectedLength: Long,
       minActualLength: Long,

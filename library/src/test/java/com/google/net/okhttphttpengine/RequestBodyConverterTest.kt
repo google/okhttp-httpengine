@@ -23,8 +23,12 @@ import com.google.common.truth.Truth.assertThat
 import java.io.IOException
 import java.nio.ByteBuffer
 import java.util.concurrent.CompletableFuture
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit.SECONDS
+import java.util.concurrent.TimeoutException
+import java.util.concurrent.atomic.AtomicReference
 import okhttp3.MediaType
 import okhttp3.RequestBody
 import okio.Buffer
@@ -72,8 +76,9 @@ class RequestBodyConverterTest {
     val requestBody = TestRequestBody(content, (KB_56 + 1).toLong())
     val provider = RequestBodyConverter(requestBody, executor, NO_TIMEOUT)
 
-    val exception = assertThrows(IOException::class.java) { readAll(provider) }
-    assertThat(exception).hasMessageThat().contains("The source has been exhausted")
+    val exception = assertThrows(ExecutionException::class.java) { readAll(provider) }
+    assertThat(exception).hasCauseThat().isInstanceOf(IOException::class.java)
+    assertThat(exception).hasCauseThat().hasMessageThat().contains("The source has been exhausted")
   }
 
   @Test
@@ -82,10 +87,26 @@ class RequestBodyConverterTest {
     val requestBody = TestRequestBody(content, (KB_56 - 1).toLong())
     val provider = RequestBodyConverter(requestBody, executor, NO_TIMEOUT)
 
-    val exception = assertThrows(IOException::class.java) { readAll(provider) }
+    val exception = assertThrows(ExecutionException::class.java) { readAll(provider) }
+    assertThat(exception).hasCauseThat().isInstanceOf(IOException::class.java)
     assertThat(exception)
+      .hasCauseThat()
       .hasMessageThat()
       .contains("Expected ${KB_56 - 1} bytes but got at least $KB_56")
+  }
+
+  @Test
+  fun testKnownLength_actualBodyTooLongOnChunkBoundary() {
+    val content = TestUtils.generateRandomBytesArray(KB_56 + 1)
+    val requestBody = TestRequestBody(content, KB_56.toLong())
+    val provider = RequestBodyConverter(requestBody, executor, NO_TIMEOUT)
+
+    val exception = assertThrows(ExecutionException::class.java) { readAll(provider) }
+    assertThat(exception).hasCauseThat().isInstanceOf(IOException::class.java)
+    assertThat(exception)
+      .hasCauseThat()
+      .hasMessageThat()
+      .contains("Expected $KB_56 bytes but got at least ${KB_56 + 1}")
   }
 
   @Test
@@ -167,6 +188,93 @@ class RequestBodyConverterTest {
     assertThat(exception).hasCauseThat().isInstanceOf(UnsupportedOperationException::class.java)
   }
 
+  @Test
+  fun testRead_doesNotBlockAndCompletesOnReadTask() {
+    val content = TestUtils.generateRandomBytesArray(1024)
+    val writeStarted = CountDownLatch(1)
+    val allowWrite = CountDownLatch(1)
+    val writeThread = AtomicReference<Thread>()
+    val requestBody =
+      object : RequestBody() {
+        override fun contentType(): MediaType? = null
+
+        override fun contentLength(): Long = content.size.toLong()
+
+        override fun writeTo(sink: BufferedSink) {
+          writeThread.set(Thread.currentThread())
+          writeStarted.countDown()
+          assertThat(allowWrite.await(5, SECONDS)).isTrue()
+          sink.write(content)
+        }
+      }
+    val provider = RequestBodyConverter(requestBody, executor, NO_TIMEOUT)
+
+    val sink = TestUploadDataSink()
+    val byteBuffer = ByteBuffer.allocateDirect(8 * 1024)
+    provider.read(sink, byteBuffer)
+
+    // read() must return immediately before writeTo() produces any data.
+    assertThat(writeStarted.await(5, SECONDS)).isTrue()
+    assertThat(sink.isDone()).isFalse()
+
+    allowWrite.countDown()
+    assertThat(sink.waitForCallback()).isFalse()
+    assertThat(sink.callbackThread.get()).isSameInstanceAs(writeThread.get())
+
+    byteBuffer.flip()
+    val actual = ByteArray(byteBuffer.remaining())
+    byteBuffer.get(actual)
+    assertThat(actual).isEqualTo(content)
+  }
+
+  @Test
+  fun testWriteTimeout() {
+    val writeInterrupted = CountDownLatch(1)
+    val requestBody =
+      object : RequestBody() {
+        override fun contentType(): MediaType? = null
+
+        override fun contentLength(): Long = 1024L
+
+        override fun writeTo(sink: BufferedSink) {
+          try {
+            CountDownLatch(1).await()
+          } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            writeInterrupted.countDown()
+          }
+        }
+      }
+    val provider = RequestBodyConverter(requestBody, executor, writeTimeoutMillis = 100)
+
+    val sink = TestUploadDataSink()
+    provider.read(sink, ByteBuffer.allocateDirect(8 * 1024))
+
+    val exception = assertThrows(ExecutionException::class.java) { sink.waitForCallback() }
+    assertThat(exception).hasCauseThat().isInstanceOf(IOException::class.java)
+    assertThat(exception.cause).hasCauseThat().isInstanceOf(TimeoutException::class.java)
+    assertThat(writeInterrupted.await(5, SECONDS)).isTrue()
+  }
+
+  @Test
+  fun testWriteTo_throwsException() {
+    val requestBody =
+      object : RequestBody() {
+        override fun contentType(): MediaType? = null
+
+        override fun contentLength(): Long = 1024L
+
+        override fun writeTo(sink: BufferedSink) {
+          throw IOException("Write failed!")
+        }
+      }
+    val provider = RequestBodyConverter(requestBody, executor, NO_TIMEOUT)
+
+    val exception = assertThrows(ExecutionException::class.java) { readAll(provider) }
+    assertThat(exception).hasCauseThat().isInstanceOf(IOException::class.java)
+    assertThat(exception).hasCauseThat().hasMessageThat().isEqualTo("Write failed!")
+  }
+
   private class TestRequestBody(
     private val content: ByteArray,
     private val contentLength: Long = content.size.toLong(),
@@ -193,16 +301,21 @@ class RequestBodyConverterTest {
 
     private val result = CompletableFuture<Boolean>()
     private val rewindResult = CompletableFuture<Void?>()
+    val callbackThread = AtomicReference<Thread>()
 
     override fun onReadSucceeded(finalChunk: Boolean) {
+      callbackThread.set(Thread.currentThread())
       result.complete(finalChunk)
       rewindResult.completeExceptionally(AssertionError("Unexpected onReadSucceeded"))
     }
 
     override fun onReadError(exception: Exception) {
+      callbackThread.set(Thread.currentThread())
       result.completeExceptionally(exception)
       rewindResult.completeExceptionally(AssertionError("Unexpected onReadError", exception))
     }
+
+    fun isDone(): Boolean = result.isDone
 
     /**
      * Waits for [onReadSucceeded] or [onReadError] to be called and returns the value of

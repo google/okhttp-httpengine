@@ -20,7 +20,8 @@ import java.io.IOException
 import java.nio.ByteBuffer
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.CompletableFuture
-import java.util.concurrent.Future
+import java.util.concurrent.TimeUnit.MILLISECONDS
+import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import okio.Buffer
@@ -54,22 +55,39 @@ internal class UploadBodyDataBroker : Sink {
   /**
    * Indicates that Cronet is ready to receive another body part.
    *
-   * This method is executed by Cronet's upload data provider.
+   * This method is executed by Cronet's upload data provider and does not block. [callback] is
+   * invoked when the read completes or fails.
    */
-  fun enqueueBodyRead(readBuffer: ByteBuffer): Future<ReadResult> {
+  fun enqueueBodyRead(
+    readBuffer: ByteBuffer,
+    timeoutMillis: Int,
+    callback: (ReadResult?, Throwable?) -> Unit,
+  ) {
     var backgroundThrowable = backgroundReadThrowable.get()
     if (backgroundThrowable != null) {
-      return CompletableFuture.failedFuture(backgroundThrowable)
+      callback(null, backgroundThrowable)
+      return
     }
     val future = CompletableFuture<ReadResult>()
-    pendingRead.add(Pair(readBuffer, future))
+    future.whenComplete(callback)
+    val entry = Pair(readBuffer, future)
+    pendingRead.add(entry)
 
-    // Properly handle interleaving handleBackgroundReadError / enqueueBodyRead calls.
+    if (timeoutMillis > 0 && !future.isDone) {
+      val timer = CompletableFuture<Void?>().orTimeout(timeoutMillis.toLong(), MILLISECONDS)
+      future.whenComplete { _, _ -> timer.cancel(false) }
+      timer.whenComplete { _, throwable ->
+        if (throwable is TimeoutException && pendingRead.remove(entry)) {
+          future.completeExceptionally(throwable)
+        }
+      }
+    }
+
+    // Properly handle interleaving setBackgroundReadError / enqueueBodyRead calls.
     backgroundThrowable = backgroundReadThrowable.get()
-    if (backgroundThrowable != null) {
+    if (backgroundThrowable != null && pendingRead.remove(entry)) {
       future.completeExceptionally(backgroundThrowable)
     }
-    return future
   }
 
   /**
