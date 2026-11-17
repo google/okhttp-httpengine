@@ -1154,21 +1154,23 @@ abstract class CallTest {
       )
     val executor = Executors.newSingleThreadExecutor()
     val result = executor.submit<Response> { call.execute() }
-    assertThat(requestInFlight.await(10, TimeUnit.SECONDS)).isTrue()
-    call.cancel()
-    val exception =
+    // The request headers were sent before the body was held back, so MockWebServer records a
+    // truncated request with an I/O failure and an empty body once Cronet's cancellation poller
+    // aborts the in-flight socket on the wire. Wait for that before unblocking writeTo() so this
+    // test does not deadlock when writeTo() runs on the call.execute() thread.
+    val recordedRequest =
       try {
-        assertFailsWith<ExecutionException> { result.get() }
+        assertThat(requestInFlight.await(10, TimeUnit.SECONDS)).isTrue()
+        call.cancel()
+        server.takeRequest()
       } finally {
         callCanceled.countDown()
       }
-    assertThat(exception).hasCauseThat().hasMessageThat().contains("canceled")
-
-    // The request headers were sent before the body was held back, so MockWebServer records a
-    // truncated request with an I/O failure and an empty body.
-    val recordedRequest = server.takeRequest()
     assertThat(recordedRequest.failure).isNotNull()
     assertThat(recordedRequest.bodySize).isEqualTo(0)
+
+    val exception = assertFailsWith<ExecutionException> { result.get() }
+    assertThat(exception).hasCauseThat().hasMessageThat().contains("canceled")
   }
 
   @Test
