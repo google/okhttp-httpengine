@@ -17,10 +17,7 @@
 package com.google.net.okhttphttpengine
 
 import android.net.http.UrlResponseInfo
-import java.io.IOException
 import java.net.ProtocolException
-import java.util.concurrent.ExecutionException
-import java.util.concurrent.Future
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.Protocol
 import okhttp3.Request
@@ -36,18 +33,16 @@ import okio.buffer
  */
 internal class ResponseConverter {
   /**
-   * Creates an OkHttp's Response from the OkHttp-Cronet bridging callback.
+   * Creates an OkHttp's Response from the Cronet [UrlResponseInfo] and body [Source].
    *
-   * As long as the callback's `UrlResponseInfo` is available this method is non-blocking. However,
-   * this method doesn't fetch the entire body response. As a result, subsequent calls to the
+   * This method doesn't fetch the entire body response. As a result, subsequent calls to the
    * result's [Response.body] methods might block further.
    */
-  fun toResponse(request: Request, callback: OkHttpBridgeRequestCallback): Response {
-    val cronetResponseInfo = getFutureValue(callback.urlResponseInfo)
-    val responseBuilder =
-      createResponse(request, cronetResponseInfo, getFutureValue(callback.bodySource))
-    return responseBuilder.build()
-  }
+  fun toResponse(
+    request: Request,
+    cronetResponseInfo: UrlResponseInfo,
+    bodySource: Source,
+  ): Response = createResponse(request, cronetResponseInfo, bodySource).build()
 
   companion object {
     private const val CONTENT_LENGTH_HEADER_NAME = "Content-Length"
@@ -167,24 +162,5 @@ internal class ResponseConverter {
     /** Returns the last header value for the given name, or null if the header isn't present. */
     private fun getLastHeaderValue(name: String, responseInfo: UrlResponseInfo): String? =
       responseInfo.headers.asMap[name]?.lastOrNull()
-
-    private fun <T> getFutureValue(future: Future<T>): T {
-      var interrupted = false
-      try {
-        while (true) {
-          try {
-            return future.get()
-          } catch (_: InterruptedException) {
-            interrupted = true
-          } catch (e: ExecutionException) {
-            throw IOException(e)
-          }
-        }
-      } finally {
-        if (interrupted) {
-          Thread.currentThread().interrupt()
-        }
-      }
-    }
   }
 }

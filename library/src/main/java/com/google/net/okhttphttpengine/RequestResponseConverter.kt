@@ -102,16 +102,21 @@ internal class RequestResponseConverter(
       }
     }
 
+    val urlRequest = builder.build()
     return CronetRequestAndOkHttpResponse(
-      builder.build(),
-      createResponseSupplier(okHttpRequest, callback),
+      urlRequest,
+      createResponseSupplier(okHttpRequest, urlRequest, callback),
     )
   }
 
   private fun createResponseSupplier(
     request: Request,
+    urlRequest: UrlRequest,
     callback: OkHttpBridgeRequestCallback,
-  ): ResponseSupplier = ResponseSupplier { responseConverter.toResponse(request, callback) }
+  ): ResponseSupplier = ResponseSupplier {
+    val (responseInfo, bodySource) = callback.waitForResponseHeaders(urlRequest)
+    responseConverter.toResponse(request, responseInfo, bodySource)
+  }
 
   /** A [java.util.concurrent.Future] like holder for OkHttp's [Response]. */
   fun interface ResponseSupplier {
