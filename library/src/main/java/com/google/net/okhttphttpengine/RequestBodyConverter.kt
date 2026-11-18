@@ -21,7 +21,6 @@ import android.net.http.UploadDataSink
 import java.io.IOException
 import java.nio.ByteBuffer
 import java.util.concurrent.BlockingQueue
-import java.util.concurrent.TimeUnit.MILLISECONDS
 import okhttp3.RequestBody
 import okio.Buffer
 import okio.Sink
@@ -41,11 +40,9 @@ import okio.buffer
 internal class RequestBodyConverter(
   private val okHttpRequestBody: RequestBody,
   private val contentLength: Long,
-  writeTimeoutMillis: Long,
+  private val writeTimeoutMillis: Long,
   private val events: BlockingQueue<Event>,
 ) : UploadDataProvider() {
-  private val writeTimeoutMillis: Long =
-    if (writeTimeoutMillis == 0L) Long.MAX_VALUE else writeTimeoutMillis
   private var activeUploadEvent: Event.Upload? = null
 
   init {
@@ -308,16 +305,7 @@ internal class RequestBodyConverter(
         var bytesRemaining = byteCount
         while (bytesRemaining > 0L) {
           val read = obtainActiveRead()
-          val buffer = read.buffer
-          val originalLimit = buffer.limit()
-          val bytesToCopy = minOf(buffer.remaining().toLong(), bytesRemaining).toInt()
-          buffer.limit(buffer.position() + bytesToCopy)
-          val bytesRead =
-            try {
-              source.read(buffer)
-            } finally {
-              buffer.limit(originalLimit)
-            }
+          val bytesRead = read.buffer.withMaxRemaining(bytesRemaining) { source.read(it) }
           check(bytesRead > 0) { "Source exhausted unexpectedly" }
           bytesRemaining -= bytesRead
           totalBytesWritten += bytesRead
@@ -374,13 +362,7 @@ internal class RequestBodyConverter(
     }
 
     private fun pollNextRead(): Event.UploadRead {
-      val event =
-        try {
-          events.poll(writeTimeoutMillis, MILLISECONDS)
-        } catch (_: InterruptedException) {
-          Thread.currentThread().interrupt()
-          null
-        } ?: throw CronetTimeoutException()
+      val event = events.pollWithTimeout(writeTimeoutMillis)
       // We expect to only receive UploadRead events until we have uploaded the entire request body.
       // If we get anything else, it can mean something went wrong, or the server started responding
       // before the upload finished. Note in the latter case, standard OkHttp behavior is to keep

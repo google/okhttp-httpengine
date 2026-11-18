@@ -23,6 +23,7 @@ import android.net.http.UrlRequest
 import android.net.http.UrlResponseInfo
 import java.io.IOException
 import java.nio.ByteBuffer
+import java.util.concurrent.BlockingQueue
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeUnit.MILLISECONDS
@@ -59,6 +60,46 @@ internal sealed interface Event {
 }
 
 /**
+ * Polls an [Event] from the queue using an OkHttp timeout (`0L` means no timeout), throwing
+ * [CronetTimeoutException] if the poll times out or the calling thread is interrupted.
+ */
+@Throws(CronetTimeoutException::class)
+internal fun BlockingQueue<Event>.pollWithTimeout(timeoutMillis: Long): Event {
+  val effectiveTimeoutMillis = if (timeoutMillis == 0L) Long.MAX_VALUE else timeoutMillis
+  val event =
+    try {
+      poll(effectiveTimeoutMillis, MILLISECONDS)
+    } catch (_: InterruptedException) {
+      Thread.currentThread().interrupt()
+      null
+    }
+  return event ?: throw CronetTimeoutException()
+}
+
+/**
+ * Invokes [block] with this buffer's [ByteBuffer.limit] temporarily clamped so that at most
+ * [maxByteCount] bytes remain, restoring the original limit afterward.
+ *
+ * This works around Okio's [Buffer.read] and [Buffer.write] overloads for [ByteBuffer] not
+ * accepting a `byteCount` parameter.
+ */
+internal inline fun <T> ByteBuffer.withMaxRemaining(
+  maxByteCount: Long,
+  block: (ByteBuffer) -> T,
+): T {
+  if (remaining() <= maxByteCount) {
+    return block(this)
+  }
+  val originalLimit = limit()
+  limit(position() + maxByteCount.toInt())
+  return try {
+    block(this)
+  } finally {
+    limit(originalLimit)
+  }
+}
+
+/**
  * An implementation of Cronet's callback. This is the heart of the bridge and deals with most of
  * the async-sync paradigm translation.
  *
@@ -71,7 +112,8 @@ internal sealed interface Event {
  * request in flight (which is safe to assume), and relies on reasonable fairness of thread
  * scheduling, especially when handling cancellations.
  */
-internal class OkHttpBridgeRequestCallback(readTimeoutMillis: Long) : UrlRequest.Callback {
+internal class OkHttpBridgeRequestCallback(private val readTimeoutMillis: Long) :
+  UrlRequest.Callback {
 
   /** Signal whether the request is finished and the response has been fully read. */
   private var finished = false
@@ -104,12 +146,6 @@ internal class OkHttpBridgeRequestCallback(readTimeoutMillis: Long) : UrlRequest
 
   /** The converter handling request body uploads on the user thread, if the request has a body. */
   private var requestBodyConverter: RequestBodyConverter? = null
-
-  /** The read timeout as specified by OkHttp. */
-  // So that we don't have to special case infinity. Int.MAX_VALUE is ~infinity for all practical
-  // use cases.
-  private val readTimeoutMillis: Long =
-    if (readTimeoutMillis == 0L) Int.MAX_VALUE.toLong() else readTimeoutMillis
 
   /** The request being processed. */
   @Volatile private var request: UrlRequest? = null
@@ -191,14 +227,6 @@ internal class OkHttpBridgeRequestCallback(readTimeoutMillis: Long) : UrlRequest
       }
     }
   }
-
-  private fun pollEvent(timeoutMillis: Long): Event? =
-    try {
-      events.poll(timeoutMillis, MILLISECONDS)
-    } catch (_: InterruptedException) {
-      Thread.currentThread().interrupt()
-      null
-    }
 
   private fun takeEventUninterruptibly(): Event {
     var interrupted = false
@@ -307,7 +335,7 @@ internal class OkHttpBridgeRequestCallback(readTimeoutMillis: Long) : UrlRequest
       }
 
       // Now that the buffer is non-empty, write as much data as possible downstream.
-      val bytesWritten = copyByteBufferToOkioBuffer(localBuffer, sink, byteCount)
+      val bytesWritten = localBuffer.withMaxRemaining(byteCount) { sink.write(it) }
       check(bytesWritten > 0) { "Bytes written should be positive" }
 
       // In case the buffer became empty again, clear it so that it can be used for reading from the
@@ -347,8 +375,7 @@ internal class OkHttpBridgeRequestCallback(readTimeoutMillis: Long) : UrlRequest
       var readCompleted = false
       try {
         while (true) {
-          // If pollEvent returns null, either events.poll() was interrupted or it timed out.
-          val event = pollEvent(readTimeoutMillis) ?: throw CronetTimeoutException()
+          val event = events.pollWithTimeout(readTimeoutMillis)
           when (event) {
             is Event.Failed -> throw IOException(event.exception)
             is Event.Succeeded -> return false
@@ -399,30 +426,5 @@ internal class OkHttpBridgeRequestCallback(readTimeoutMillis: Long) : UrlRequest
      */
     // If you change this value, make sure to reflect the change in ReadIntegrityTest.
     private const val CRONET_BYTE_BUFFER_CAPACITY = 32 * 1024
-
-    /**
-     * Copies the data from a [ByteBuffer] to a [Buffer]. Equivalent to calling [Buffer.write], but
-     * only copies up to `byteCount` bytes.
-     *
-     * @param from The ByteBuffer to read from.
-     * @param to The Buffer to write to.
-     * @param byteCount The maximum number of bytes to copy.
-     * @return the number of bytes written to the buffer.
-     */
-    private fun copyByteBufferToOkioBuffer(from: ByteBuffer, to: Buffer, byteCount: Long): Int =
-      if (from.remaining() <= byteCount) {
-        to.write(from)
-      } else {
-        val originalLimit = from.limit()
-        try {
-          // Sadly, Buffer#write() does not take a byteCount when writing to a ByteBuffer. We work
-          // around this limitation by temporarily adjusting the limit.
-          from.limit(from.position() + byteCount.toInt())
-          to.write(from)
-        } finally {
-          // Restore the original limit to preserve buffer state
-          from.limit(originalLimit)
-        }
-      }
   }
 }
