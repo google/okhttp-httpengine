@@ -21,7 +21,6 @@ import android.net.http.UrlRequest
 import android.util.Log
 import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.TimeUnit.MILLISECONDS
 import okhttp3.Call
@@ -97,14 +96,11 @@ class CronetInterceptor private constructor(private val converter: RequestRespon
         try {
           requestAndOkHttpResponse.request.start()
           toInterceptorResponse(requestAndOkHttpResponse.getResponse(), chain.call())
-        } catch (e: RuntimeException) {
+        } catch (t: Throwable) {
           // If the response is retrieved successfully the caller is responsible for closing
           // the response, which will remove it from the active calls map.
           activeCalls.remove(chain.call())
-          throw e
-        } catch (e: IOException) {
-          activeCalls.remove(chain.call())
-          throw e
+          throw t
         }
       }
     }
@@ -117,14 +113,7 @@ class CronetInterceptor private constructor(private val converter: RequestRespon
   class Builder internal constructor(private val cronetEngine: HttpEngine) {
     /** Builds the interceptor. The same builder can be used to build multiple interceptors. */
     fun build(): CronetInterceptor {
-      val converter =
-        RequestResponseConverter(
-          cronetEngine,
-          // There must always be enough executors to blocking-read the OkHttp request bodies
-          // otherwise deadlocks can occur.
-          Executors.newCachedThreadPool(),
-          ResponseConverter(),
-        )
+      val converter = RequestResponseConverter(cronetEngine, ResponseConverter())
 
       return CronetInterceptor(converter)
     }

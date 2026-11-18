@@ -18,38 +18,35 @@ package com.google.net.okhttphttpengine
 
 import android.net.http.UploadDataProvider
 import android.net.http.UploadDataSink
-import com.google.net.okhttphttpengine.UploadBodyDataBroker.ReadResult
 import java.io.IOException
 import java.nio.ByteBuffer
-import java.util.concurrent.ExecutorService
-import java.util.concurrent.Future
+import java.util.concurrent.BlockingQueue
+import java.util.concurrent.TimeUnit.MILLISECONDS
 import okhttp3.RequestBody
+import okio.Buffer
+import okio.Sink
+import okio.Timeout
 import okio.buffer
 
 /**
- * An [UploadDataProvider] that bridges OkHttp's [RequestBody] to Cronet without holding the entire
- * request body in memory.
- * 1. [RequestBody.writeTo] is invoked on the body in a background task, where the sink blocks until
- *    Cronet requests data.
- * 2. A non-blocking call to [UploadDataProvider.read] enqueues Cronet's buffer, unblocking the
- *    background sink to copy a chunk of the body into the buffer and invoke
- *    [UploadDataSink.onReadSucceeded], before blocking again until the next read.
- *
- * This is repeated until the entire body has been read.
+ * An [UploadDataProvider] that streams OkHttp's [RequestBody] on the calling (user) thread without
+ * holding the entire body in memory or spawning a background thread:
+ * 1. [getLength], [read], and [rewind] hold no mutable state and only enqueue events onto [events].
+ * 2. [handleUploadEvent] executes exclusively on the user thread, confining all upload state and
+ *    [UploadDataSink] completions to a single thread with zero locks.
+ * 3. Upload failures throw directly out of [handleUploadEvent] so `waitForResponseHeaders`
+ *    immediately cancels the `UrlRequest`, while non-read [Event]s (such as early HTTP responses)
+ *    abort [writeBody] and return the [Event] without cancelling `UrlRequest`.
  */
 internal class RequestBodyConverter(
   private val okHttpRequestBody: RequestBody,
   private val contentLength: Long,
-  private val readTaskExecutor: ExecutorService,
-  private val writeTimeoutMillis: Int,
+  writeTimeoutMillis: Long,
+  private val events: BlockingQueue<Event>,
 ) : UploadDataProvider() {
-  @Volatile private var broker = UploadBodyDataBroker()
-
-  /** The future for the task that reads the OkHttp request body in the background. */
-  @Volatile private var readTaskFuture: Future<*>? = null
-
-  /** The number of bytes we read from the OkHttp body thus far. */
-  @Volatile private var totalBytesReadFromOkHttp: Long = 0
+  private val writeTimeoutMillis: Long =
+    if (writeTimeoutMillis == 0L) Long.MAX_VALUE else writeTimeoutMillis
+  private var activeUploadEvent: Event.Upload? = null
 
   init {
     require(writeTimeoutMillis >= 0)
@@ -57,201 +54,362 @@ internal class RequestBodyConverter(
 
   override fun getLength(): Long = contentLength
 
-  @Throws(IOException::class)
   override fun read(uploadDataSink: UploadDataSink, byteBuffer: ByteBuffer) {
-    ensureReadTaskStarted()
-
-    if (contentLength == -1L) {
-      readUnknownBodyLength(uploadDataSink, byteBuffer)
-    } else {
-      readKnownBodyLength(uploadDataSink, byteBuffer, contentLength)
-    }
+    events.add(Event.UploadRead(uploadDataSink, byteBuffer))
   }
 
-  private fun readKnownBodyLength(
-    uploadDataSink: UploadDataSink,
-    byteBuffer: ByteBuffer,
-    expectedLength: Long,
-  ) {
-    val currentReadTask = readTaskFuture
-    readFromOkHttp(uploadDataSink, byteBuffer) { readResult ->
-      if (totalBytesReadFromOkHttp > expectedLength) {
-        failRead(
-          uploadDataSink,
-          currentReadTask,
-          prepareBodyTooLongException(expectedLength, totalBytesReadFromOkHttp),
-        )
-        return@readFromOkHttp
-      }
-
-      if (totalBytesReadFromOkHttp < expectedLength) {
-        when (readResult) {
-          ReadResult.SUCCESS -> uploadDataSink.onReadSucceeded(false)
-          ReadResult.END_OF_BODY ->
-            failRead(
-              uploadDataSink,
-              currentReadTask,
-              IOException("The source has been exhausted but we expected more data!"),
-            )
-        }
-        return@readFromOkHttp
-      }
-      // Else we're handling what's supposed to be the last chunk
-      handleLastBodyRead(uploadDataSink, byteBuffer, expectedLength)
-    }
+  override fun rewind(uploadDataSink: UploadDataSink) {
+    events.add(Event.UploadRewind(uploadDataSink))
   }
 
   /**
-   * The last body read is special for fixed length bodies - if Cronet receives exactly the right
-   * amount of data it won't ask for more, even if there is more data in the stream. As a result,
-   * when we read the advertised number of bytes, we need to make sure that the stream is indeed
-   * finished.
+   * Handles an [Event.Upload] on the calling thread by executing the corresponding [RequestBody]
+   * operation ([RequestBody.writeTo] for [Event.UploadRead], or [RequestBody.isOneShot] for
+   * [Event.UploadRewind]) and completing its [UploadDataSink].
+   *
+   * Unlike [setActiveUploadEvent], this method actively processes the upload and invokes user
+   * [RequestBody] code; it must only be called while the request is proceeding normally (not while
+   * canceling or draining).
+   *
+   * @return `null` if the upload event completed normally, or the non-[Event.UploadRead] [Event]
+   *   that interrupted a read (such as [Event.ResponseStarted], [Event.RedirectReceived],
+   *   [Event.UploadRewind], [Event.Failed], or [Event.Canceled]) so the caller can process it next.
+   * @throws IOException if a client-side upload failure occurs during [Event.UploadRead] —
+   *   specifically, if [RequestBody.writeTo] throws an [IOException], writes fewer or more bytes
+   *   than [contentLength], or waiting for Cronet's next read times out ([CronetTimeoutException])
+   *   — even if [RequestBody.writeTo] catches and swallows the sink's exception. Any other
+   *   [Throwable] thrown by [RequestBody.writeTo], [RequestBody.isOneShot], or the sink also
+   *   propagates directly (even if swallowed by [RequestBody.writeTo]).
    */
-  private fun handleLastBodyRead(
-    uploadDataSink: UploadDataSink,
-    filledByteBuffer: ByteBuffer,
-    expectedLength: Long,
-  ) {
-    // We reuse the same buffer for the END_OF_DATA read (it should be non-destructive and if
-    // it overwrites what's in there we don't mind as that's an error anyway). We just need
-    // to make sure we restore the original position afterwards. We don't use mark() / reset()
-    // as the mark position can be invalidated by limit manipulation.
-    val currentReadTask = readTaskFuture
-    val bufferPosition = filledByteBuffer.position()
-    filledByteBuffer.position(0)
-
-    readFromOkHttp(uploadDataSink, filledByteBuffer) { readResult ->
-      if (readResult != ReadResult.END_OF_BODY) {
-        failRead(
-          uploadDataSink,
-          currentReadTask,
-          prepareBodyTooLongException(expectedLength, totalBytesReadFromOkHttp),
-        )
-        return@readFromOkHttp
+  @Throws(IOException::class)
+  fun handleUploadEvent(event: Event.Upload): Event? =
+    when (event) {
+      is Event.UploadRead -> writeBody(event)
+      is Event.UploadRewind -> {
+        rewindBody(event)
+        null
       }
-
-      check(filledByteBuffer.position() == 0) {
-        "END_OF_BODY reads shouldn't write anything to the buffer"
-      }
-
-      // revert the position change
-      filledByteBuffer.position(bufferPosition)
-
-      uploadDataSink.onReadSucceeded(false)
     }
-  }
-
-  private fun readUnknownBodyLength(uploadDataSink: UploadDataSink, byteBuffer: ByteBuffer) {
-    readFromOkHttp(uploadDataSink, byteBuffer) { readResult ->
-      uploadDataSink.onReadSucceeded(readResult == ReadResult.END_OF_BODY)
-    }
-  }
 
   /**
-   * Starts a background task to write OkHttp's request body to Cronet.
-   *
-   * Calling this method will start a background task in which OkHttp will start writing the request
-   * body to Cronet.
-   *
-   * This method is idempotent. Calling it more than once has no effect. It is crucial, however, to
-   * ensure it is called at least once - otherwise the request body will never be written to Cronet.
-   *
-   * This method is not thread-safe and is not expected to be called concurrently.
+   * Streams [okHttpRequestBody] via [RequestBody.writeTo] on the calling thread, starting with
+   * [firstRead] and dequeuing subsequent [Event.UploadRead] buffers from [events] until the upload
+   * finishes or is interrupted.
    */
-  private fun ensureReadTaskStarted() {
-    // We don't expect concurrent calls so a simple flag is sufficient
-    if (readTaskFuture == null) {
-      val currentBroker = broker
-      readTaskFuture = readTaskExecutor.submit {
+  @Throws(IOException::class)
+  private fun writeBody(firstRead: Event.UploadRead): Event? {
+    setActiveUploadEvent(firstRead)
+    val sink = RequestBodySink()
+    lateinit var finalState: SinkState
+    try {
+      // Note: the code below may result in bufferedSink.close() being called multiple times; this
+      // is benign, RealBufferedSink will safely short-circuit after the first call.
+      sink.buffer().use { bufferedSink ->
         try {
-          val bufferedSink = currentBroker.buffer()
           okHttpRequestBody.writeTo(bufferedSink)
           // The user (RequestBody#writeTo) is done writing the request body.
           // At this point, the user might or might not have closed the sink.
           // Assume the sink might be already closed, so flush() cannot be called.
 
-          // Close the sink. Upon the first call, close() will flush any
-          // bytes remaining in the buffer, and will signal Cronet that we're done
-          // writing the request body. Subsequent calls are no-ops. It is crucial to
-          // call close() at least once. Otherwise, Cronet will be stuck waiting for
-          // more data to come, which will never come. This will result in a timeout.
-          bufferedSink.close()
-        } catch (t: Throwable) {
-          currentBroker.setBackgroundReadError(t)
+          // If the sink is still Open, close it now to flush any bytes remaining in the buffer and
+          // signal Cronet that we're done writing the request body. Otherwise, Cronet will be stuck
+          // waiting for more data to come, which will never come. This will result in a timeout.
+          if (sink.state is SinkState.Open) {
+            bufferedSink.close()
+          }
+        } finally {
+          finalState = sink.state
+          // BufferedSink.close() may call write() and/or close() on the underlying RequestBodySink.
+          // If the sink is already interrupted this will throw. Avoid this by turning the sink into
+          // a no-op before close() is called.
+          sink.state = SinkState.BlackHole
+        }
+      }
+    } catch (_: InterruptedByCronetException) {
+      // The purpose of InterruptedByCronetException is to tell the user to stop
+      // writing when they call write() or close(). We don't want that exception
+      // to bubble up as the request may not have failed; the user may still be
+      // able to read the response, which may be a redirect or an HTTP error
+      // response.
+      //
+      // We could also make this exception type public and ask the user to
+      // swallow this exception themselves in their writeTo() implementation,
+      // but in practice it's unlikely most users will do that, as this is a
+      // subtle edge case that is specific to okhttp_httpengine (standard OkHttp
+      // will attempt to keep going with the upload instead, which is worse).
+      //
+      // Note if the user has not called close(), we call close() for them (see
+      // above) and swallow any InterruptedByCronetException that may be thrown from
+      // that implicit close() call. This means the user has no way to know that
+      // the upload did not finish. This is probably fine because the server
+      // will almost certainly reply with some kind of error (or redirect)
+      // anyway; it would be very surprising for a server to return an OK
+      // response before the upload finishes. Users can always protect against
+      // this by calling close() themselves instead of letting us do it.
+    }
+
+    return when (val state = finalState) {
+      SinkState.Closed -> null
+      is SinkState.InterruptedByCronet -> state.event
+      is SinkState.InterruptedByClient -> throw state.cause
+      else -> error("Unexpected final sink state: $state")
+    }
+  }
+
+  private fun rewindBody(rewind: Event.UploadRewind) {
+    setActiveUploadEvent(rewind)
+    val isOneShot = okHttpRequestBody.isOneShot()
+    activeUploadEvent = null
+    if (isOneShot) {
+      rewind.sink.onRewindError(UnsupportedOperationException("Body is one-shot"))
+    } else {
+      // No need to do anything else here, because this method is only called after writeBody() is
+      // done already (either normally, or through an InterruptedByCronetException caused by the
+      // UploadRewind event). On the next UploadRead event, writeBody() will be called again and
+      // will call RequestBody.writeTo() again, which is how rewinding works in OkHttp.
+      rewind.sink.onRewindSucceeded()
+    }
+  }
+
+  /**
+   * Records an unanswered [Event.Upload] without executing any [RequestBody] code or completing its
+   * [UploadDataSink], so that [onTerminalEvent] will later fail it with
+   * [UploadDataSink.onReadError] or [UploadDataSink.onRewindError].
+   *
+   * Unlike [handleUploadEvent], this method is intended for cancellation/draining paths where the
+   * request is already terminating and user [RequestBody] methods must not be invoked, while
+   * Cronet's contract still requires any outstanding [UploadDataSink] to be answered before
+   * resources can be safely freed.
+   */
+  fun setActiveUploadEvent(event: Event.Upload) {
+    // The API contract of UploadDataProvider guarantees that `read()` and `rewind()` cannot be
+    // called if a previous read or rewind has not been completed yet.
+    check(activeUploadEvent == null) {
+      "Unexpected concurrent upload event: $activeUploadEvent and $event"
+    }
+    activeUploadEvent = event
+  }
+
+  /**
+   * Fails any unanswered [Event.Upload] once the request has reached a terminal callback
+   * ([Event.Succeeded], [Event.Failed], or [Event.Canceled]) so Cronet can clean up the upload
+   * stream.
+   *
+   * One may wonder why we do not simply call `onReadError` as soon as the sink enters
+   * `InterruptedByCronet`. The reason is because Cronet will (sadly) immediately fail the entire
+   * `UrlRequest` as soon as we call `onReadError`, which prevents the response from being read. To
+   * work around this limitation, we defer the error call until after we are completely done with
+   * the request, at which point it cannot do any harm.
+   */
+  fun onTerminalEvent() {
+    val event = activeUploadEvent ?: return
+    activeUploadEvent = null
+    when (event) {
+      is Event.UploadRead ->
+        event.sink.onReadError(IOException("Request terminated with an active upload read"))
+      is Event.UploadRewind ->
+        event.sink.onRewindError(IOException("Request terminated with an active upload rewind"))
+    }
+  }
+
+  /**
+   * Lifecycle state of a single [writeBody] attempt.
+   *
+   * State is tracked explicitly on [RequestBodySink] rather than inferred from exceptions escaping
+   * [RequestBody.writeTo], because user `writeTo` implementations may catch and swallow exceptions
+   * thrown by the sink (or the user may even be calling [Sink] methods from a different thread than
+   * the one we called [RequestBody.writeTo] on).
+   */
+  private sealed interface SinkState {
+    /**
+     * Initial state while [RequestBody.writeTo] is streaming bytes into Cronet [Event.UploadRead]
+     * buffers and the final chunk has not yet been committed.
+     */
+    data object Open : SinkState
+
+    /**
+     * Entered in [RequestBodySink.close] once the full request body (matching [contentLength], if
+     * known) has been written and committed via [UploadDataSink.onReadSucceeded]. [writeBody]
+     * returns `null` so `waitForResponseHeaders` proceeds to await response headers.
+     */
+    data object Closed : SinkState
+
+    /**
+     * Post-[writeBody] cleanup state where all [Sink] operations become no-ops (discarding any
+     * buffered bytes) so the [okio.BufferedSink] wrapper can be closed unconditionally without
+     * throwing or transmitting partial data.
+     */
+    data object BlackHole : SinkState
+
+    /**
+     * Cronet interrupted the upload before it finished: entered when
+     * [RequestBodySink.obtainActiveRead] dequeues a non-[Event.UploadRead] event from [events]
+     * (such as an early server [Event.ResponseStarted], [Event.RedirectReceived],
+     * [Event.UploadRewind], [Event.Failed], or [Event.Canceled]).
+     *
+     * Unlike [InterruptedByClient], no client-side upload error occurred: [obtainActiveRead] throws
+     * [InterruptedByCronetException] only to unwind `writeTo`, and [writeBody] catches
+     * [InterruptedByCronetException] and returns [event] to `waitForResponseHeaders` *without*
+     * cancelling `UrlRequest` so early HTTP responses, redirects, Rewinds, or Cronet request
+     * failures/cancellations are processed normally by the caller's event loop.
+     */
+    class InterruptedByCronet(val event: Event) : SinkState
+
+    /**
+     * Client-side upload error: entered when a [Sink] method throws any [Throwable] (other than
+     * [InterruptedByCronetException]), writes fewer or more bytes than [contentLength], or times
+     * out waiting for Cronet's next read ([CronetTimeoutException]).
+     *
+     * Client-side failures are not recoverable: if we report a read error to Cronet, it will
+     * immediately fail the entire request. Therefore, [writeBody] rethrows [cause] (even if
+     * `writeTo` swallowed the sink's exception) so `waitForResponseHeaders` immediately cancels
+     * `UrlRequest` and propagates [cause] to the caller.
+     */
+    class InterruptedByClient(val cause: Throwable) : SinkState
+  }
+
+  private inner class RequestBodySink : Sink {
+    private var totalBytesWritten: Long = 0
+    var state: SinkState = SinkState.Open
+
+    private inline fun runSinkOperation(block: () -> Unit) {
+      when (val current = state) {
+        SinkState.Open ->
+          try {
+            block()
+          } catch (e: InterruptedByCronetException) {
+            state = SinkState.InterruptedByCronet(e.event)
+            throw e
+          } catch (t: Throwable) {
+            state = SinkState.InterruptedByClient(t)
+            throw t
+          }
+        SinkState.Closed -> error("closed")
+        SinkState.BlackHole -> {}
+        is SinkState.InterruptedByCronet -> throw InterruptedByCronetException(current.event)
+        is SinkState.InterruptedByClient ->
+          throw IOException("Upload already failed", current.cause)
+      }
+    }
+
+    @Throws(IOException::class)
+    override fun write(source: Buffer, byteCount: Long) {
+      if (state === SinkState.BlackHole) {
+        source.skip(byteCount)
+        return
+      }
+      runSinkOperation {
+        if (contentLength != -1L && byteCount > contentLength - totalBytesWritten) {
+          throw IOException(
+            "Expected $contentLength bytes but got at least ${totalBytesWritten + byteCount}"
+          )
+        }
+
+        var bytesRemaining = byteCount
+        while (bytesRemaining > 0L) {
+          val read = obtainActiveRead()
+          val buffer = read.buffer
+          val originalLimit = buffer.limit()
+          val bytesToCopy = minOf(buffer.remaining().toLong(), bytesRemaining).toInt()
+          buffer.limit(buffer.position() + bytesToCopy)
+          val bytesRead =
+            try {
+              source.read(buffer)
+            } finally {
+              buffer.limit(originalLimit)
+            }
+          check(bytesRead > 0) { "Source exhausted unexpectedly" }
+          bytesRemaining -= bytesRead
+          totalBytesWritten += bytesRead
+
+          // For fixed-length bodies, hold the final read uncommitted when totalBytesWritten reaches
+          // contentLength until close() confirms the body has no extra bytes.
+          if (contentLength == -1L || totalBytesWritten < contentLength) {
+            activeUploadEvent = null
+            read.sink.onReadSucceeded(false)
+          }
         }
       }
     }
-  }
 
-  private fun readFromOkHttp(
-    uploadDataSink: UploadDataSink,
-    byteBuffer: ByteBuffer,
-    onSuccess: (ReadResult) -> Unit,
-  ) {
-    val currentBroker = broker
-    val currentReadTask = readTaskFuture
-    val positionBeforeRead = byteBuffer.position()
-    currentBroker.enqueueBodyRead(byteBuffer, writeTimeoutMillis) { readResult, throwable ->
-      if (currentBroker !== broker) {
-        return@enqueueBodyRead
+    @Throws(IOException::class) override fun flush() = runSinkOperation {}
+
+    override fun timeout(): Timeout = Timeout.NONE
+
+    @Throws(IOException::class)
+    override fun close() {
+      if (state === SinkState.Closed) return
+      runSinkOperation {
+        if (contentLength != -1L && totalBytesWritten < contentLength) {
+          throw IOException("The source has been exhausted but we expected more data!")
+        }
+
+        val read = obtainActiveRead()
+        activeUploadEvent = null
+        read.sink.onReadSucceeded(contentLength == -1L)
+        state = SinkState.Closed
       }
-      if (throwable != null) {
-        failRead(uploadDataSink, currentReadTask, throwable)
-        return@enqueueBodyRead
+    }
+
+    private fun obtainActiveRead(): Event.UploadRead {
+      val read =
+        when (val current = activeUploadEvent) {
+          null -> pollNextRead()
+          is Event.UploadRead -> current
+          // If a rewind event occurs during the upload phase of the request, we immediately unwind
+          // and process the rewind event; it is not supposed to sit in `activeUploadEvent`.
+          else -> error("Unexpected active upload event during writeBody: $current")
+        }
+      // Between obtainActiveRead() calls we run user code (i.e. [RequestBody.writeTo]); therefore,
+      // a potentially unbounded amount of time could have elapsed since we last looked at the event
+      // queue. During this time, it is quite possible that we may have received an UploadRead event
+      // from Cronet, followed by an interruption event. We could just let that interruption
+      // event sit in the queue until the next call to obtainActiveRead(), but if we do that we may
+      // end up letting the user do pointless work on an upload that is actually aborted. So, as an
+      // optimization, we check for this case now so that we can report the interruption sooner.
+      // This also ensures that, if the interruption is received between the last chunk and close(),
+      // close() will correctly report the interruption instead of pretending the upload succeeded.
+      events.poll()?.let { throw InterruptedByCronetException(it) }
+      return read
+    }
+
+    private fun pollNextRead(): Event.UploadRead {
+      val event =
+        try {
+          events.poll(writeTimeoutMillis, MILLISECONDS)
+        } catch (_: InterruptedException) {
+          Thread.currentThread().interrupt()
+          null
+        } ?: throw CronetTimeoutException()
+      // We expect to only receive UploadRead events until we have uploaded the entire request body.
+      // If we get anything else, it can mean something went wrong, or the server started responding
+      // before the upload finished. Note in the latter case, standard OkHttp behavior is to keep
+      // uploading anyway, even though the server likely stopped listening. This is arguably a flaw
+      // in OkHttp, as it can lead to confusing outcomes (e.g. deadlock while trying to upload as
+      // the server is not consuming bytes anymore). Here we diverge from OkHttp behavior and throw
+      // an "aborted" exception which is clearer and also allows the user to potentially read the
+      // response. We may want to revisit this if this difference in behavior causes breakage for
+      // users.
+      if (event !is Event.UploadRead) {
+        throw InterruptedByCronetException(event)
       }
-      val bytesRead = byteBuffer.position() - positionBeforeRead
-      totalBytesReadFromOkHttp += bytesRead
-      onSuccess(checkNotNull(readResult))
+      setActiveUploadEvent(event)
+      return event
     }
   }
 
-  // We deliberately interrupt the background body-reading task on error/timeout so
-  // UploadBodyDataBroker#getPendingCronetRead (which blocks on pendingRead.take()) unblocks
-  // and terminates instead of leaking the executor thread.
-  @SuppressWarnings("Interruption")
-  private fun failRead(uploadDataSink: UploadDataSink, readTask: Future<*>?, cause: Throwable) {
-    uploadDataSink.onReadError(cause as? IOException ?: IOException(cause))
-    readTask?.cancel(true)
-  }
-
-  @SuppressWarnings("Interruption") // See comment on failRead.
-  override fun rewind(uploadDataSink: UploadDataSink) {
-    if (okHttpRequestBody.isOneShot()) {
-      uploadDataSink.onRewindError(UnsupportedOperationException("Body is one-shot"))
-      return
-    }
-
-    // Interrupt the okHttpRequestBody.writeTo() call, if any. This hopefully compels the user's
-    // RequestBody.writeTo() implementation to stop producing data that's going nowhere.
-    //
-    // Note: there may be subtle differences in behaviour with OkHttp here. If the thread gets
-    // interrupted in UploadDataBodyBroker.write() while waiting for the next read() call from
-    // HttpEngine (getPendingCronetRead())) then write() will throw, which is similar to what
-    // OkHttp would do (although the exception type may differ). On the other hand, if the
-    // thread is interrupted while UploadDataBodyBroker is waiting for the next write() call,
-    // then it's the user code (okHttpRequestBody.writeTo()) that gets interrupted, which is
-    // something that would not happen in standard OkHttp. This approach is a bit more efficient
-    // because it stops user code from producing a pointless chunk that's going nowhere, at the
-    // cost of a small deviation from standard OkHttp behavior.
-    readTaskFuture?.cancel(true)
-    readTaskFuture = null
-    totalBytesReadFromOkHttp = 0
-    // Swap out the broker so that any ongoing writes or errors (especially interruption errors)
-    // are thrown away and do not affect the post-rewind state.
-    broker = UploadBodyDataBroker()
-
-    uploadDataSink.onRewindSucceeded()
-  }
-
-  @SuppressWarnings("Interruption") // See comment on failRead.
-  override fun close() {
-    readTaskFuture?.cancel(true)
-  }
-
-  companion object {
-    private fun prepareBodyTooLongException(
-      expectedLength: Long,
-      minActualLength: Long,
-    ): IOException = IOException("Expected $expectedLength bytes but got at least $minActualLength")
-  }
+  private class InterruptedByCronetException(val event: Event) :
+    IOException(
+      when (event) {
+        is Event.ResponseStarted ->
+          "Upload aborted because response started (HTTP ${event.info.httpStatusCode})"
+        is Event.RedirectReceived ->
+          "Upload aborted because redirect received (HTTP ${event.info.httpStatusCode})"
+        is Event.UploadRewind -> "Upload aborted because upload rewind was requested"
+        is Event.Failed -> "Upload aborted because request failed"
+        Event.Canceled -> "Upload aborted because request was canceled"
+        else -> error("Unexpected event during upload: $event")
+      },
+      (event as? Event.Failed)?.exception,
+    )
 }

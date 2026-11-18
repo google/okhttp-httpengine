@@ -17,12 +17,20 @@
 package com.google.net.okhttphttpengine
 
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
 import com.google.common.truth.Truth.assertThat
 import com.google.net.cronet.testing.CronetEngineTestAppRule
+import java.io.FileNotFoundException
 import java.io.IOException
 import java.nio.charset.StandardCharsets.UTF_8
+import java.security.KeyFactory
+import java.security.KeyPair
+import java.security.cert.CertificateFactory
+import java.security.cert.X509Certificate
+import java.security.spec.PKCS8EncodedKeySpec
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeUnit.MILLISECONDS
 import java.util.concurrent.TimeUnit.SECONDS
 import java.util.concurrent.atomic.AtomicReference
 import okhttp3.Call
@@ -30,16 +38,22 @@ import okhttp3.Callback
 import okhttp3.Cookie
 import okhttp3.CookieJar
 import okhttp3.HttpUrl
+import okhttp3.MediaType
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
 import okhttp3.Request
+import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import okhttp3.mockwebserver.RecordedRequest
+import okhttp3.mockwebserver.SocketPolicy
+import okhttp3.tls.HandshakeCertificates
+import okhttp3.tls.HeldCertificate
+import okio.BufferedSink
 import org.junit.Assert.assertThrows
 import org.junit.Before
 import org.junit.Rule
@@ -262,6 +276,394 @@ class CronetInterceptorEndToEndTest {
   }
 
   @Test
+  fun testRequestBodyCallbacks_runOnCallerThread() {
+    server.enqueue(MockResponse().setResponseCode(307).addHeader("Location: /b"))
+    server.enqueue(MockResponse().setResponseCode(200).setBody("Reached /b!"))
+
+    val callerThread = Thread.currentThread()
+    val contentTypeThreads = mutableListOf<Thread>()
+    val contentLengthThreads = mutableListOf<Thread>()
+    val isOneShotThreads = mutableListOf<Thread>()
+    val writeToThreads = mutableListOf<Thread>()
+    val delegateBody = "Request Body".toRequestBody(UTF_8_TEXT)
+
+    val requestBody =
+      object : RequestBody() {
+        override fun contentType(): MediaType? {
+          contentTypeThreads.add(Thread.currentThread())
+          return delegateBody.contentType()
+        }
+
+        override fun contentLength(): Long {
+          contentLengthThreads.add(Thread.currentThread())
+          return delegateBody.contentLength()
+        }
+
+        override fun isOneShot(): Boolean {
+          isOneShotThreads.add(Thread.currentThread())
+          return false
+        }
+
+        override fun writeTo(sink: BufferedSink) {
+          writeToThreads.add(Thread.currentThread())
+          delegateBody.writeTo(sink)
+        }
+      }
+
+    val client = OkHttpClient.Builder().addInterceptor(underTest).build()
+    val request = Request.Builder().post(requestBody).url(server.url("/a")).build()
+
+    client.newCall(request).execute().use { response ->
+      assertThat(response.code).isEqualTo(200)
+      assertThat(response.body.string()).isEqualTo("Reached /b!")
+    }
+
+    assertThat(server.takeRequest().body.readUtf8()).isEqualTo("Request Body")
+    assertThat(server.takeRequest().body.readUtf8()).isEqualTo("Request Body")
+
+    assertThat(contentTypeThreads).isNotEmpty()
+    assertThat(contentTypeThreads.distinct()).containsExactly(callerThread)
+    assertThat(contentLengthThreads).containsExactly(callerThread, callerThread)
+    assertThat(isOneShotThreads).containsExactly(callerThread)
+    assertThat(writeToThreads).containsExactly(callerThread, callerThread)
+    assertThat(callerThread.isInterrupted).isFalse()
+  }
+
+  @Test
+  fun testEarlyErrorResponseDuringUpload_deliversErrorResponseEvenIfWriteToSwallowsExceptions() {
+    server.enqueue(
+      MockResponse()
+        .setResponseCode(413)
+        .addHeader("Connection", "close")
+        .setBody("Payload too large")
+        .setSocketPolicy(SocketPolicy.DO_NOT_READ_REQUEST_BODY)
+    )
+
+    val requestBody =
+      object : RequestBody() {
+        override fun contentType(): MediaType = UTF_8_TEXT
+
+        override fun contentLength(): Long = BODY_CONTENT.size.toLong()
+
+        override fun writeTo(sink: BufferedSink) {
+          try {
+            var offset = 0
+            while (offset < BODY_CONTENT.size) {
+              val chunk = minOf(8192, BODY_CONTENT.size - offset)
+              sink.write(BODY_CONTENT, offset, chunk)
+              sink.flush()
+              offset += chunk
+            }
+          } catch (_: IOException) {
+            // Swallow abort/socket IOException and attempt extra operations before returning.
+          }
+          try {
+            sink.close()
+          } catch (_: IOException) {}
+        }
+      }
+
+    val client = OkHttpClient.Builder().addInterceptor(underTest).build()
+    val request = Request.Builder().post(requestBody).url(server.url("/upload")).build()
+
+    client.newCall(request).execute().use { response ->
+      assertThat(response.code).isEqualTo(413)
+      assertThat(response.body.string()).isEqualTo("Payload too large")
+    }
+    assertThat(Thread.currentThread().isInterrupted).isFalse()
+  }
+
+  @Test
+  fun testEarlyResponseBetweenUploadReads_responseCanStillBeRead() {
+    enableProtocol(Protocol.HTTP_2)
+
+    val readyForEarlyResponse = CountDownLatch(1)
+    server.dispatcher =
+      object : Dispatcher() {
+        override fun peek(): MockResponse =
+          MockResponse().setSocketPolicy(SocketPolicy.DO_NOT_READ_REQUEST_BODY)
+
+        override fun dispatch(request: RecordedRequest): MockResponse {
+          assertThat(readyForEarlyResponse.await(5, SECONDS)).isTrue()
+          return MockResponse()
+            .setResponseCode(413)
+            .setBody("Payload too large")
+            .setSocketPolicy(SocketPolicy.DO_NOT_READ_REQUEST_BODY)
+        }
+      }
+
+    val abortException = AtomicReference<IOException>()
+    val requestBody =
+      object : RequestBody() {
+        override fun contentType(): MediaType = UTF_8_TEXT
+
+        override fun contentLength(): Long = 128 * 1024L
+
+        override fun writeTo(sink: BufferedSink) {
+          // Each 16 KiB write fills one Cronet UploadDataProvider.read() buffer and commits it via
+          // onReadSucceeded(false), leaving activeRead == null. After 4 writes (64 KiB), the
+          // HTTP/2 stream's 65,535-byte flow-control send window is full (since the server does
+          // not read the request body), so Cronet does not issue a 5th UploadDataProvider.read().
+          repeat(4) {
+            sink.write(ByteArray(16 * 1024))
+            sink.flush()
+          }
+          readyForEarlyResponse.countDown()
+          // This 5th write blocks in obtainActiveRead() with activeRead == null (in-between upload
+          // reads) until the server's 413 response triggers onResponseStarted().
+          try {
+            sink.write(ByteArray(16 * 1024))
+            sink.flush()
+          } catch (e: IOException) {
+            abortException.set(e)
+          }
+          try {
+            sink.close()
+          } catch (_: IOException) {}
+        }
+      }
+
+    val client = OkHttpClient.Builder().addInterceptor(underTest).build()
+    val request = Request.Builder().post(requestBody).url(server.url("/upload")).build()
+
+    client.newCall(request).execute().use { response ->
+      assertThat(response.protocol).isEqualTo(Protocol.HTTP_2)
+      assertThat(response.code).isEqualTo(413)
+      assertThat(response.body.string()).isEqualTo("Payload too large")
+    }
+    assertThat(abortException.get())
+      .hasMessageThat()
+      .contains("Upload aborted because response started (HTTP 413)")
+    assertThat(Thread.currentThread().isInterrupted).isFalse()
+  }
+
+  @Test
+  fun testEarlyResponseInMiddleOfUploadRead_responseCanStillBeRead() {
+    enableProtocol(Protocol.HTTP_2)
+
+    val writeToEntered = CountDownLatch(1)
+    val uploadDispatched = CountDownLatch(1)
+    server.dispatcher =
+      object : Dispatcher() {
+        override fun peek(): MockResponse =
+          MockResponse().setSocketPolicy(SocketPolicy.DO_NOT_READ_REQUEST_BODY)
+
+        override fun dispatch(request: RecordedRequest): MockResponse =
+          when (request.path) {
+            "/upload" -> {
+              assertThat(writeToEntered.await(5, SECONDS)).isTrue()
+              uploadDispatched.countDown()
+              MockResponse()
+                .setResponseCode(413)
+                .setBody("Payload too large")
+                .setSocketPolicy(SocketPolicy.DO_NOT_READ_REQUEST_BODY)
+            }
+            "/barrier" ->
+              MockResponse().setResponseCode(200).setBody("ok").setBodyDelay(50, MILLISECONDS)
+            else -> error("Unexpected path: ${request.path}")
+          }
+      }
+
+    val client = OkHttpClient.Builder().addInterceptor(underTest).build()
+    val abortException = AtomicReference<IOException>()
+    val requestBody =
+      object : RequestBody() {
+        override fun contentType(): MediaType = UTF_8_TEXT
+
+        override fun contentLength(): Long = 64 * 1024L
+
+        override fun writeTo(sink: BufferedSink) {
+          // Entering writeTo() means Cronet has called the first UploadDataProvider.read() and
+          // activeRead is currently held open (uncommitted) waiting for bytes.
+          writeToEntered.countDown()
+          assertThat(uploadDispatched.await(5, SECONDS)).isTrue()
+          // Send a barrier request over the same HTTP/2 connection so that when it completes,
+          // Cronet has already received the earlier 413 response frames for /upload and invoked
+          // onResponseStarted() while the first upload read is still active.
+          client.newCall(Request.Builder().url(server.url("/barrier")).build()).execute().use {
+            assertThat(it.code).isEqualTo(200)
+          }
+
+          // Because Event.ResponseStarted is already queued while the first UploadRead is still
+          // active, the very first write/flush must immediately throw UploadAbortedException
+          // without completing the first UploadRead.
+          try {
+            sink.write(ByteArray(100))
+            sink.flush()
+          } catch (e: IOException) {
+            abortException.set(e)
+          }
+          try {
+            sink.close()
+          } catch (_: IOException) {}
+        }
+      }
+
+    val request = Request.Builder().post(requestBody).url(server.url("/upload")).build()
+
+    client.newCall(request).execute().use { response ->
+      assertThat(response.protocol).isEqualTo(Protocol.HTTP_2)
+      assertThat(response.code).isEqualTo(413)
+      assertThat(response.body.string()).isEqualTo("Payload too large")
+    }
+    assertThat(abortException.get())
+      .hasMessageThat()
+      .contains("Upload aborted because response started (HTTP 413)")
+    assertThat(Thread.currentThread().isInterrupted).isFalse()
+  }
+
+  @Test
+  fun testWriteTimeout_stalledUploadFailsEvenIfWriteToSwallowsExceptions() {
+    val releaseServer = CountDownLatch(1)
+    server.dispatcher =
+      object : Dispatcher() {
+        override fun peek(): MockResponse =
+          MockResponse().setSocketPolicy(SocketPolicy.DO_NOT_READ_REQUEST_BODY)
+
+        override fun dispatch(request: RecordedRequest): MockResponse {
+          releaseServer.await(10, SECONDS)
+          return MockResponse().setResponseCode(200)
+        }
+      }
+
+    val chunk = ByteArray(64 * 1024)
+    val totalBytes = 64L * 1024 * 1024
+    val requestBody =
+      object : RequestBody() {
+        override fun contentType(): MediaType = UTF_8_TEXT
+
+        override fun contentLength(): Long = totalBytes
+
+        override fun writeTo(sink: BufferedSink) {
+          var written = 0L
+          while (written < totalBytes) {
+            try {
+              sink.write(chunk)
+              sink.flush()
+              written += chunk.size
+            } catch (_: Throwable) {
+              break
+            }
+          }
+          try {
+            sink.close()
+          } catch (_: Throwable) {}
+        }
+      }
+
+    val client =
+      OkHttpClient.Builder().writeTimeout(200, MILLISECONDS).addInterceptor(underTest).build()
+    val request = Request.Builder().post(requestBody).url(server.url("/upload")).build()
+
+    try {
+      assertThrows(CronetTimeoutException::class.java) { client.newCall(request).execute() }
+      assertThat(Thread.currentThread().isInterrupted).isFalse()
+    } finally {
+      releaseServer.countDown()
+    }
+  }
+
+  @Test
+  fun testUploadErrorDuringStalledUpload_cancelsUrlRequestImmediatelyWithoutWaitingForNextRead() {
+    val releaseServer = CountDownLatch(1)
+    server.dispatcher =
+      object : Dispatcher() {
+        override fun peek(): MockResponse =
+          MockResponse().setSocketPolicy(SocketPolicy.DO_NOT_READ_REQUEST_BODY)
+
+        override fun dispatch(request: RecordedRequest): MockResponse {
+          releaseServer.await(10, SECONDS)
+          return MockResponse().setResponseCode(200)
+        }
+      }
+
+    val expectedFailure = FileNotFoundException("Disk read failure mid-upload")
+    val requestBody =
+      object : RequestBody() {
+        override fun contentType(): MediaType = UTF_8_TEXT
+
+        override fun contentLength(): Long = 64L * 1024 * 1024
+
+        override fun writeTo(sink: BufferedSink) {
+          sink.write(ByteArray(16 * 1024))
+          sink.flush()
+          throw expectedFailure
+        }
+      }
+
+    val client =
+      OkHttpClient.Builder()
+        .writeTimeout(60, SECONDS)
+        .readTimeout(60, SECONDS)
+        .addInterceptor(underTest)
+        .build()
+    val request = Request.Builder().post(requestBody).url(server.url("/upload")).build()
+
+    try {
+      val thrown =
+        assertThrows(FileNotFoundException::class.java) { client.newCall(request).execute() }
+      assertThat(thrown).isSameInstanceAs(expectedFailure)
+      assertThat(Thread.currentThread().isInterrupted).isFalse()
+    } finally {
+      releaseServer.countDown()
+    }
+  }
+
+  @Test
+  fun testRequestBodySwallowsLengthMismatchException_stillFailsCall() {
+    server.enqueue(MockResponse().setResponseCode(200).setBody("Unexpected success"))
+
+    val requestBody =
+      object : RequestBody() {
+        override fun contentType(): MediaType = UTF_8_TEXT
+
+        override fun contentLength(): Long = 16 * 1024L
+
+        override fun writeTo(sink: BufferedSink) {
+          sink.write(ByteArray(8 * 1024))
+          try {
+            sink.close()
+          } catch (_: IOException) {
+            // Swallow body-too-short exception and return normally.
+          }
+        }
+      }
+
+    val client = OkHttpClient.Builder().addInterceptor(underTest).build()
+    val request = Request.Builder().post(requestBody).url(server.url("/upload")).build()
+
+    val e = assertThrows(IOException::class.java) { client.newCall(request).execute() }
+    assertThat(e).hasMessageThat().contains("The source has been exhausted")
+    assertThat(Thread.currentThread().isInterrupted).isFalse()
+  }
+
+  @Test
+  fun testRequestBodyThrowsRuntimeException_cancelsUrlRequestAndPropagates() {
+    server.enqueue(MockResponse().setResponseCode(200).setBody("Unexpected success"))
+
+    val requestBody =
+      object : RequestBody() {
+        override fun contentType(): MediaType = UTF_8_TEXT
+
+        override fun contentLength(): Long = 16 * 1024L
+
+        override fun writeTo(sink: BufferedSink) {
+          sink.write(ByteArray(8 * 1024))
+          sink.flush()
+          throw IllegalStateException("writeTo boom")
+        }
+      }
+
+    val client = OkHttpClient.Builder().addInterceptor(underTest).build()
+    val request = Request.Builder().post(requestBody).url(server.url("/upload")).build()
+
+    val thrown =
+      assertThrows(IllegalStateException::class.java) { client.newCall(request).execute() }
+    assertThat(thrown).hasMessageThat().isEqualTo("writeTo boom")
+    assertThat(Thread.currentThread().isInterrupted).isFalse()
+  }
+
+  @Test
   fun testRedirect_crossOrigin_stripsAuthorizationHeader() {
     MockWebServer().use { server2 ->
       server2.start()
@@ -417,6 +819,24 @@ class CronetInterceptorEndToEndTest {
       assertThat(response.request.header("Cookie")).isEqualTo("manual=1")
     }
     assertThat(server.takeRequest().getHeader("Cookie")).isEqualTo("jar=2")
+  }
+
+  private fun enableProtocol(protocol: Protocol) {
+    val context = InstrumentationRegistry.getInstrumentation().context
+    val certificate =
+      context.resources.openRawResource(R.raw.localhost_cert).use { certIs ->
+        CertificateFactory.getInstance("X.509").generateCertificate(certIs) as X509Certificate
+      }
+    val privateKey =
+      context.resources.openRawResource(R.raw.localhost_key).use { keyIs ->
+        val keySpec = PKCS8EncodedKeySpec(keyIs.readBytes())
+        KeyFactory.getInstance("RSA").generatePrivate(keySpec)
+      }
+    val heldCertificate = HeldCertificate(KeyPair(certificate.publicKey, privateKey), certificate)
+    val handshakeCertificates =
+      HandshakeCertificates.Builder().heldCertificate(heldCertificate).build()
+    server.useHttps(handshakeCertificates.sslSocketFactory(), false)
+    server.protocols = listOf(protocol, Protocol.HTTP_1_1)
   }
 
   companion object {

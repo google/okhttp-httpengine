@@ -1802,10 +1802,7 @@ abstract class CallTest {
             }
           },
       )
-    val recordedResponse = executeSynchronously(request)
-    assertThat(recordedResponse.failure).isNotNull()
-    assertThat(Throwables.getRootCause(recordedResponse.failure!!))
-      .isInstanceOf(OutOfMemoryError::class.java)
+    assertFailsWith<OutOfMemoryError> { client.newCall(request).execute() }
   }
 
   @Test

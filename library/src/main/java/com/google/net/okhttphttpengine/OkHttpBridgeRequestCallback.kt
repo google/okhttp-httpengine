@@ -17,30 +17,45 @@
 package com.google.net.okhttphttpengine
 
 import android.net.http.HttpException
+import android.net.http.UploadDataProvider
+import android.net.http.UploadDataSink
 import android.net.http.UrlRequest
 import android.net.http.UrlResponseInfo
 import java.io.IOException
 import java.nio.ByteBuffer
 import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeUnit.MILLISECONDS
-import java.util.concurrent.atomic.AtomicBoolean
+import okhttp3.RequestBody
 import okio.Buffer
 import okio.Source
 import okio.Timeout
 
 /** Events posted from Cronet callbacks to the user thread. */
 internal sealed interface Event {
+  /** Terminal [UrlRequest.Callback] events after which Cronet emits no further callbacks. */
+  sealed interface Terminal : Event
+
+  /** [UploadDataProvider] callbacks that require a matching completion call on [sink]. */
+  sealed interface Upload : Event {
+    val sink: UploadDataSink
+  }
+
+  class UploadRead(override val sink: UploadDataSink, val buffer: ByteBuffer) : Upload
+
+  class UploadRewind(override val sink: UploadDataSink) : Upload
+
   class ResponseStarted(val info: UrlResponseInfo) : Event
 
   class RedirectReceived(val info: UrlResponseInfo) : Event
 
   object ReadCompleted : Event
 
-  object Succeeded : Event
+  object Succeeded : Terminal
 
-  class Failed(val exception: HttpException) : Event
+  class Failed(val exception: HttpException) : Terminal
 
-  object Canceled : Event
+  object Canceled : Terminal
 }
 
 /**
@@ -59,16 +74,36 @@ internal sealed interface Event {
 internal class OkHttpBridgeRequestCallback(readTimeoutMillis: Long) : UrlRequest.Callback {
 
   /** Signal whether the request is finished and the response has been fully read. */
-  private val finished = AtomicBoolean(false)
+  private var finished = false
 
   /** Signal whether the request was canceled. */
-  private val canceled = AtomicBoolean(false)
+  private var canceled = false
 
   /**
    * An internal, blocking, thread-safe queue passing events between Cronet callbacks and the user
    * thread.
    */
-  private val events = LinkedBlockingQueue<Event>()
+  private val events =
+    object : LinkedBlockingQueue<Event>() {
+      override fun take(): Event = super.take().also(::onEventDequeued)
+
+      override fun poll(): Event? = super.poll()?.also(::onEventDequeued)
+
+      override fun poll(timeout: Long, unit: TimeUnit): Event? =
+        super.poll(timeout, unit)?.also(::onEventDequeued)
+    }
+
+  private fun onEventDequeued(event: Event) {
+    if (event is Event.Terminal) {
+      finished = true
+    }
+    if (event is Event.Canceled) {
+      canceled = true
+    }
+  }
+
+  /** The converter handling request body uploads on the user thread, if the request has a body. */
+  private var requestBodyConverter: RequestBodyConverter? = null
 
   /** The read timeout as specified by OkHttp. */
   // So that we don't have to special case infinity. Int.MAX_VALUE is ~infinity for all practical
@@ -83,24 +118,87 @@ internal class OkHttpBridgeRequestCallback(readTimeoutMillis: Long) : UrlRequest
     require(readTimeoutMillis >= 0)
   }
 
+  fun attachRequestBody(
+    body: RequestBody,
+    contentLength: Long,
+    writeTimeoutMillis: Long,
+  ): UploadDataProvider =
+    RequestBodyConverter(body, contentLength, writeTimeoutMillis, events).also {
+      requestBodyConverter = it
+    }
+
   /**
-   * Blocks until the response headers are available (or the request fails/is canceled) and returns
-   * the [UrlResponseInfo] along with the response body [Source].
+   * Drives any request body upload on the calling thread and blocks until the response headers are
+   * available (or the request fails/is canceled), returning the [UrlResponseInfo] along with the
+   * response body [Source].
    */
   @Throws(IOException::class)
   fun waitForResponseHeaders(urlRequest: UrlRequest): Pair<UrlResponseInfo, Source> {
     request = urlRequest
-    while (true) {
-      when (val event = takeEventUninterruptibly()) {
-        is Event.ResponseStarted -> return Pair(event.info, CronetBodySource())
-        is Event.RedirectReceived -> return Pair(event.info, RedirectBodySource)
-        is Event.Failed -> throw IOException(event.exception)
-        is Event.Canceled -> throw IOException("The request was canceled!")
-        is Event.ReadCompleted,
-        is Event.Succeeded -> error("Unexpected event before response headers: $event")
+    var responseStarted = false
+    try {
+      var nextEvent: Event? = null
+      while (true) {
+        val event = nextEvent ?: takeEventUninterruptibly()
+        nextEvent = null
+        when (event) {
+          is Event.Upload -> nextEvent = checkNotNull(requestBodyConverter).handleUploadEvent(event)
+          is Event.ResponseStarted -> {
+            responseStarted = true
+            return Pair(event.info, CronetBodySource())
+          }
+          is Event.RedirectReceived -> {
+            // We want to bypass the HttpEngine redirect logic and handle redirects ourselves in
+            // RedirectHandler. Surface the redirect result and let the finally block cancel the
+            // HttpEngine request.
+            return Pair(event.info, RedirectBodySource)
+          }
+          is Event.Failed -> throw IOException(event.exception)
+          is Event.Canceled -> throw IOException("The request was canceled!")
+          else -> error("Unexpected event before response headers: $event")
+        }
+      }
+    } finally {
+      if (!responseStarted) {
+        // Make sure the request is cancelled if anything unexpected occurs, especially if the user
+        // throws during upload in handleUploadEvent(). (There is no point in letting the request
+        // continue if upload fails because HttpEngine does not support continuing on a failed
+        // upload - it will immediately fail the request anyway. Cancelling allows us to fail
+        // faster: the alternative would be to wait for the next UploadRead event and fail that,
+        // which could take an unbounded amount of time.)
+        cancelAndDrain(urlRequest)
       }
     }
   }
+
+  private fun cancelAndDrain(urlRequest: UrlRequest) {
+    try {
+      if (!finished) {
+        urlRequest.cancel()
+        drainUntilTerminalEvent()
+      }
+    } finally {
+      requestBodyConverter?.onTerminalEvent()
+    }
+  }
+
+  private fun drainUntilTerminalEvent() {
+    while (!finished) {
+      val event = takeEventUninterruptibly()
+      if (event is Event.Upload) {
+        // Record any unanswered upload callback so it is failed on termination.
+        checkNotNull(requestBodyConverter).setActiveUploadEvent(event)
+      }
+    }
+  }
+
+  private fun pollEvent(timeoutMillis: Long): Event? =
+    try {
+      events.poll(timeoutMillis, MILLISECONDS)
+    } catch (_: InterruptedException) {
+      Thread.currentThread().interrupt()
+      null
+    }
 
   private fun takeEventUninterruptibly(): Event {
     var interrupted = false
@@ -124,10 +222,7 @@ internal class OkHttpBridgeRequestCallback(readTimeoutMillis: Long) : UrlRequest
     urlResponseInfo: UrlResponseInfo,
     nextUrl: String,
   ) {
-    // We want to bypass the HttpEngine redirect logic and handle redirects ourselves in
-    // RedirectHandler. Surface the redirect result and cancel the HttpEngine request.
     events.add(Event.RedirectReceived(urlResponseInfo))
-    urlRequest.cancel()
   }
 
   override fun onResponseStarted(urlRequest: UrlRequest, urlResponseInfo: UrlResponseInfo) {
@@ -155,7 +250,6 @@ internal class OkHttpBridgeRequestCallback(readTimeoutMillis: Long) : UrlRequest
   }
 
   override fun onCanceled(urlRequest: UrlRequest, responseInfo: UrlResponseInfo?) {
-    canceled.set(true)
     events.add(Event.Canceled)
   }
 
@@ -169,14 +263,14 @@ internal class OkHttpBridgeRequestCallback(readTimeoutMillis: Long) : UrlRequest
 
     @Throws(IOException::class)
     override fun read(sink: Buffer, byteCount: Long): Long {
-      if (canceled.get()) {
+      if (canceled) {
         throw IOException("The request was canceled!")
       }
 
       require(byteCount >= 0) { "byteCount < 0: $byteCount" }
       check(!closed) { "closed" }
 
-      if (finished.get()) {
+      if (finished) {
         return -1
       }
 
@@ -250,42 +344,29 @@ internal class OkHttpBridgeRequestCallback(readTimeoutMillis: Long) : UrlRequest
       val localRequest = request!!
       localRequest.read(localBuffer)
 
-      val event: Event? =
-        try {
-          events.poll(readTimeoutMillis, MILLISECONDS)
-        } catch (e: InterruptedException) {
-          Thread.currentThread().interrupt()
-          null
+      var readCompleted = false
+      try {
+        while (true) {
+          // If pollEvent returns null, either events.poll() was interrupted or it timed out.
+          val event = pollEvent(readTimeoutMillis) ?: throw CronetTimeoutException()
+          when (event) {
+            is Event.Failed -> throw IOException(event.exception)
+            is Event.Succeeded -> return false
+            is Event.Canceled -> throw IOException("The request was canceled!")
+            is Event.ReadCompleted -> {
+              readCompleted = true
+              return true
+            }
+            else -> error("Unexpected event while reading body: $event")
+          }
         }
-
-      if (event == null) {
-        // Either events.poll() was interrupted or it timed out.
-        localRequest.cancel()
-        throw CronetTimeoutException()
-      }
-
-      return when (event) {
-        // We null the buffer in final statuses to allow fast GC of the buffer even if the callback
-        // is still in use.
-        is Event.Failed -> {
-          finished.set(true)
+      } finally {
+        if (!readCompleted) {
+          // We null the buffer in final statuses to allow fast GC of the buffer even if the
+          // callback is still in use.
           buffer = null
-          throw IOException(event.exception)
+          cancelAndDrain(localRequest)
         }
-        is Event.Succeeded -> {
-          finished.set(true)
-          buffer = null
-          false
-        }
-        is Event.Canceled -> {
-          // The canceled flag is already set by the onCanceled method
-          // so not setting it here.
-          buffer = null
-          throw IOException("The request was canceled!")
-        }
-        is Event.ReadCompleted -> true
-        is Event.ResponseStarted,
-        is Event.RedirectReceived -> error("Unexpected event while reading body: $event")
       }
     }
 
@@ -298,9 +379,7 @@ internal class OkHttpBridgeRequestCallback(readTimeoutMillis: Long) : UrlRequest
         return
       }
       closed = true
-      if (!finished.get()) {
-        request!!.cancel()
-      }
+      cancelAndDrain(request!!)
     }
   }
 

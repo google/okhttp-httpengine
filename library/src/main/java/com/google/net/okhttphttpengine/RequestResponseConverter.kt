@@ -20,14 +20,12 @@ import android.net.http.HttpEngine
 import android.net.http.UrlRequest
 import android.util.Log
 import java.util.concurrent.Executor
-import java.util.concurrent.ExecutorService
 import okhttp3.Request
 import okhttp3.Response
 
 /** Converts OkHttp requests to Cronet requests. */
 internal class RequestResponseConverter(
   private val cronetEngine: HttpEngine,
-  private val requestBodyReaderExecutor: ExecutorService,
   private val responseConverter: ResponseConverter,
 ) {
   /**
@@ -94,10 +92,11 @@ internal class RequestResponseConverter(
           builder.addHeader(CONTENT_TYPE_HEADER_NAME, CONTENT_TYPE_HEADER_DEFAULT_VALUE)
         }
 
-        // RequestBodyConverter methods are non-blocking (reads complete asynchronously from
-        // requestBodyReaderExecutor), so use a direct executor to avoid extra thread hops.
+        // RequestBodyConverter methods are lightweight and only enqueue events onto the callback's
+        // queue, while the actual RequestBody reading runs on the caller's thread. Use a direct
+        // executor to avoid extra thread hops.
         builder.setUploadDataProvider(
-          RequestBodyConverter(body, contentLength, requestBodyReaderExecutor, writeTimeoutMillis),
+          callback.attachRequestBody(body, contentLength, writeTimeoutMillis.toLong()),
           DIRECT_EXECUTOR,
         )
       }
