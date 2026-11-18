@@ -17,18 +17,11 @@
 package com.google.net.okhttphttpengine
 
 import android.net.http.HttpEngine
-import android.net.http.UrlRequest
-import android.util.Log
 import java.io.IOException
-import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.ScheduledThreadPoolExecutor
-import java.util.concurrent.TimeUnit.MILLISECONDS
 import okhttp3.Call
+import okhttp3.EventListener
 import okhttp3.Interceptor
-import okhttp3.MediaType
 import okhttp3.Response
-import okhttp3.ResponseBody
-import okio.BufferedSource
 
 /**
  * An OkHttp interceptor that redirects HTTP traffic to use Cronet instead of using the OkHttp
@@ -45,42 +38,14 @@ import okio.BufferedSource
  *    architecture.
  */
 class CronetInterceptor private constructor(private val converter: RequestResponseConverter) :
-  Interceptor, AutoCloseable {
-  private val activeCalls = ConcurrentHashMap<Call, UrlRequest>()
-  private val scheduledExecutor = ScheduledThreadPoolExecutor(1)
-
-  init {
-    // TODO: There's no other way to know if the call is canceled but polling
-    //  (https://github.com/square/okhttp/issues/7164).
-    @Suppress("unused")
-    val unusedFuture =
-      scheduledExecutor.scheduleWithFixedDelay(
-        {
-          val activeCallsIterator = activeCalls.entries.iterator()
-
-          while (activeCallsIterator.hasNext()) {
-            try {
-              val activeCall = activeCallsIterator.next()
-              if (activeCall.key.isCanceled()) {
-                activeCallsIterator.remove()
-                activeCall.value.cancel()
-              }
-            } catch (e: RuntimeException) {
-              Log.w(TAG, "Unable to propagate cancellation status", e)
-            }
-          }
-        },
-        CANCELLATION_CHECK_INTERVAL_MILLIS,
-        CANCELLATION_CHECK_INTERVAL_MILLIS,
-        MILLISECONDS,
-      )
-  }
+  Interceptor {
 
   @Throws(IOException::class)
   override fun intercept(chain: Interceptor.Chain): Response =
     RedirectHandler.execute(chain) { request ->
       CookieHandler.execute(request, chain.cookieJar) { requestWithCookies ->
-        if (chain.call().isCanceled()) {
+        val call = chain.call()
+        if (call.isCanceled()) {
           throw IOException("Canceled")
         }
 
@@ -91,23 +56,33 @@ class CronetInterceptor private constructor(private val converter: RequestRespon
             chain.writeTimeoutMillis(),
           )
 
-        activeCalls[chain.call()] = requestAndOkHttpResponse.request
-
-        try {
-          requestAndOkHttpResponse.request.start()
-          toInterceptorResponse(requestAndOkHttpResponse.getResponse(), chain.call())
-        } catch (t: Throwable) {
-          // If the response is retrieved successfully the caller is responsible for closing
-          // the response, which will remove it from the active calls map.
-          activeCalls.remove(chain.call())
-          throw t
+        val urlRequest = requestAndOkHttpResponse.request
+        if (call.isCanceled()) {
+          throw IOException("Canceled")
         }
+        // Register the cancellation listener only after starting the request because
+        // UrlRequest.start() must not be called if cancel() has already been called. Then re-check
+        // isCanceled() afterwards so a cancellation racing with start()/addEventListener() is not
+        // missed. Note calling UrlRequest.cancel() multiple times is always safe - subsequent calls
+        // are no-ops.
+        urlRequest.start()
+        // Performance optimization opportunity: this code runs on every redirect, which may
+        // result in an accumulation of "dead" event listeners as everything is happening on the
+        // same `Call`. This is likely benign as the objects involved are lightweight and there is
+        // a hard limit on the number of redirects.
+        call.addEventListener(
+          object : EventListener() {
+            override fun canceled(call: Call) {
+              urlRequest.cancel()
+            }
+          }
+        )
+        if (call.isCanceled()) {
+          urlRequest.cancel()
+        }
+        requestAndOkHttpResponse.getResponse()
       }
     }
-
-  override fun close() {
-    scheduledExecutor.shutdown()
-  }
 
   /** A builder for [CronetInterceptor]. */
   class Builder internal constructor(private val cronetEngine: HttpEngine) {
@@ -115,37 +90,7 @@ class CronetInterceptor private constructor(private val converter: RequestRespon
     fun build(): CronetInterceptor = CronetInterceptor(RequestResponseConverter(cronetEngine))
   }
 
-  private fun toInterceptorResponse(response: Response, call: Call): Response {
-    val body = checkNotNull(response.body)
-
-    if (body is CronetInterceptorResponseBody) {
-      return response
-    }
-
-    return response.newBuilder().body(CronetInterceptorResponseBody(body, call)).build()
-  }
-
-  private inner class CronetInterceptorResponseBody(
-    private val delegate: ResponseBody,
-    private val call: Call,
-  ) : ResponseBody() {
-    override fun contentType(): MediaType? = delegate.contentType()
-
-    override fun contentLength(): Long = delegate.contentLength()
-
-    override fun source(): BufferedSource = delegate.source()
-
-    override fun close() {
-      delegate.close()
-      activeCalls.remove(call)
-    }
-  }
-
   companion object {
-    private const val TAG = "CronetInterceptor"
-
-    private const val CANCELLATION_CHECK_INTERVAL_MILLIS = 500L
-
     /** Creates a [CronetInterceptor] builder. */
     fun newBuilder(cronetEngine: HttpEngine): Builder = Builder(cronetEngine)
   }

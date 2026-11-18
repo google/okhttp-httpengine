@@ -109,7 +109,6 @@ limitations and features that are not provided by the bridge:
     Cronet requires a non-empty `Content-Type` on upload.
 -   The WebSocket protocol is not supported by Cronet, and therefore is not
     supported by this library either.
--   `Call` cancellation signals are propagated with a delay.
 -   If the Cronet interceptor isn't the last application interceptor, the
     subsequent interceptors are bypassed.
 -   Most of the `OkHttpClient` network-related configuration which is handled by

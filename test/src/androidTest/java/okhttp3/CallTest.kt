@@ -1101,14 +1101,13 @@ abstract class CallTest {
   /** Cancel a call that's waiting for connect to complete. */
   private fun cancelDuringConnect(scheme: String) {
     server.enqueue(MockResponse.Builder().onRequestStart(Stall).build())
-    val cancelDelayMillis = 1500L
+    val cancelDelayMillis = 300L
     val call = client.newCall(Request(server.url("/").newBuilder().scheme(scheme).build()))
     cancelLater(call, cancelDelayMillis)
     val startNanos = System.nanoTime()
     assertFailsWith<IOException> { call.execute() }
     val elapsedNanos = System.nanoTime() - startNanos
-    // For Cronet interceptor the signal propagates with a delay, relax the tolerance
-    val tolerance = 600L
+    val tolerance = 100L
     assertThat(TimeUnit.NANOSECONDS.toMillis(elapsedNanos))
       .isIn(Range.closed(cancelDelayMillis - tolerance, cancelDelayMillis + tolerance))
   }
@@ -1155,9 +1154,9 @@ abstract class CallTest {
     val executor = Executors.newSingleThreadExecutor()
     val result = executor.submit<Response> { call.execute() }
     // The request headers were sent before the body was held back, so MockWebServer records a
-    // truncated request with an I/O failure and an empty body once Cronet's cancellation poller
-    // aborts the in-flight socket on the wire. Wait for that before unblocking writeTo() so this
-    // test does not deadlock when writeTo() runs on the call.execute() thread.
+    // truncated request with an I/O failure and an empty body once Cronet aborts the in-flight
+    // socket on the wire. Wait for that before unblocking writeTo() so this test does not deadlock
+    // when writeTo() runs on the call.execute() thread.
     val recordedRequest =
       try {
         assertThat(requestInFlight.await(10, TimeUnit.SECONDS)).isTrue()
@@ -1181,13 +1180,6 @@ abstract class CallTest {
       object : mockwebserver3.Dispatcher() {
         override fun dispatch(request: RecordedRequest): MockResponse {
           call.cancel()
-          // The cancellation signal isn't propagated immediately if we're using an interceptor.
-          // Wait a bit to make sure it propagates.
-          try {
-            Thread.sleep(1000)
-          } catch (e: InterruptedException) {
-            throw AssertionError(e)
-          }
           return MockResponse(body = "A")
         }
       }
@@ -1215,11 +1207,6 @@ abstract class CallTest {
       object : mockwebserver3.Dispatcher() {
         override fun dispatch(request: RecordedRequest): MockResponse {
           call.cancel()
-          try {
-            Thread.sleep(1000)
-          } catch (e: InterruptedException) {
-            throw AssertionError(e)
-          }
           return MockResponse(body = "A")
         }
       }
