@@ -33,12 +33,14 @@ import org.junit.runner.RunWith
 @RunWith(AndroidJUnit4::class)
 class ResponseConverterTest {
 
-  private val underTest = ResponseConverter()
-
   @Test
   fun testAllFields_success() {
     val actualResponse =
-      underTest.toResponse(GOOGLE_COM_REQUEST, GoogleComResponseInfo(), createGoogleComBodySource())
+      ResponseConverter.toResponse(
+        GOOGLE_COM_REQUEST,
+        GoogleComResponseInfo(),
+        createGoogleComBodySource(),
+      )
 
     assertThat(actualResponse.code).isEqualTo(200)
     assertThat(actualResponse.message).isEmpty()
@@ -69,7 +71,7 @@ class ResponseConverterTest {
       }
 
     val actualResponse =
-      underTest.toResponse(GOOGLE_COM_REQUEST, responseInfo, createGoogleComBodySource())
+      ResponseConverter.toResponse(GOOGLE_COM_REQUEST, responseInfo, createGoogleComBodySource())
 
     val body = actualResponse.body
     assertThat(body.contentLength()).isEqualTo(-1)
@@ -88,7 +90,7 @@ class ResponseConverterTest {
       }
 
     val actualResponse =
-      underTest.toResponse(GOOGLE_COM_REQUEST, responseInfo, createGoogleComBodySource())
+      ResponseConverter.toResponse(GOOGLE_COM_REQUEST, responseInfo, createGoogleComBodySource())
 
     val body = actualResponse.body
     assertThat(body.contentLength()).isEqualTo(-1)
@@ -106,7 +108,7 @@ class ResponseConverterTest {
       }
 
     val actualResponse =
-      underTest.toResponse(GOOGLE_COM_REQUEST, responseInfo, createGoogleComBodySource())
+      ResponseConverter.toResponse(GOOGLE_COM_REQUEST, responseInfo, createGoogleComBodySource())
 
     val body = actualResponse.body
     assertThat(body.contentLength()).isEqualTo(-1)
@@ -124,7 +126,7 @@ class ResponseConverterTest {
       }
 
     val actualResponse =
-      underTest.toResponse(GOOGLE_COM_REQUEST, responseInfo, createGoogleComBodySource())
+      ResponseConverter.toResponse(GOOGLE_COM_REQUEST, responseInfo, createGoogleComBodySource())
     val body = actualResponse.body
     assertThat(body.contentType()).isNull()
     assertThat(body.string()).isEqualTo(GOOGLE_COM_BODY)
@@ -138,7 +140,7 @@ class ResponseConverterTest {
       }
 
     val actualResponse =
-      underTest.toResponse(GOOGLE_COM_REQUEST, responseInfo, createGoogleComBodySource())
+      ResponseConverter.toResponse(GOOGLE_COM_REQUEST, responseInfo, createGoogleComBodySource())
     assertThat(actualResponse.protocol).isEqualTo(Protocol.HTTP_1_0)
     assertThat(actualResponse.body.string()).isEqualTo(GOOGLE_COM_BODY)
   }

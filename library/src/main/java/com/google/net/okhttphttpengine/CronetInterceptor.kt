@@ -112,11 +112,7 @@ class CronetInterceptor private constructor(private val converter: RequestRespon
   /** A builder for [CronetInterceptor]. */
   class Builder internal constructor(private val cronetEngine: HttpEngine) {
     /** Builds the interceptor. The same builder can be used to build multiple interceptors. */
-    fun build(): CronetInterceptor {
-      val converter = RequestResponseConverter(cronetEngine, ResponseConverter())
-
-      return CronetInterceptor(converter)
-    }
+    fun build(): CronetInterceptor = CronetInterceptor(RequestResponseConverter(cronetEngine))
   }
 
   private fun toInterceptorResponse(response: Response, call: Call): Response {

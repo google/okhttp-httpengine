@@ -24,10 +24,7 @@ import okhttp3.Request
 import okhttp3.Response
 
 /** Converts OkHttp requests to Cronet requests. */
-internal class RequestResponseConverter(
-  private val cronetEngine: HttpEngine,
-  private val responseConverter: ResponseConverter,
-) {
+internal class RequestResponseConverter(private val cronetEngine: HttpEngine) {
   /**
    * Converts OkHttp's [Request] to a corresponding Cronet's [UrlRequest].
    *
@@ -115,7 +112,7 @@ internal class RequestResponseConverter(
     callback: OkHttpBridgeRequestCallback,
   ): ResponseSupplier = ResponseSupplier {
     val (responseInfo, bodySource) = callback.waitForResponseHeaders(urlRequest)
-    responseConverter.toResponse(request, responseInfo, bodySource)
+    ResponseConverter.toResponse(request, responseInfo, bodySource)
   }
 
   /** A [java.util.concurrent.Future] like holder for OkHttp's [Response]. */
