@@ -17,36 +17,32 @@
 package com.google.net.okhttphttpengine
 
 import android.net.http.HttpEngine
-import android.net.http.UrlRequest
 import android.util.Log
+import java.io.IOException
 import java.util.concurrent.Executor
+import okhttp3.Call
+import okhttp3.EventListener
 import okhttp3.Request
 import okhttp3.Response
 
-/** Converts OkHttp requests to Cronet requests. */
+/** Converts OkHttp requests to Cronet requests and executes them. */
 internal class RequestResponseConverter(private val cronetEngine: HttpEngine) {
   /**
-   * Converts OkHttp's [Request] to a corresponding Cronet's [UrlRequest].
-   *
-   * Since Cronet doesn't have a notion of a Response, which is handled entirely from the callbacks,
-   * this method also returns a [java.util.concurrent.Future] like object the caller should use to
-   * obtain the matching [Response] for the given request. For example:
-   * ```
-   * RequestResponseConverter converter = ...
-   * CronetRequestAndOkHttpResponse reqResp = converter.convert(okHttpRequest);
-   * reqResp.getRequest.start();
-   *
-   * // Will block until status code, headers... are available
-   * Response okHttpResponse = reqResp.getResponse();
-   *
-   * // use OkHttp Response as usual
-   * ```
+   * Converts OkHttp's [Request] to a corresponding Cronet `UrlRequest`, starts it on [call], drives
+   * any request body upload on the calling thread, and blocks until the OkHttp [Response] headers
+   * are available.
    */
+  @Throws(IOException::class)
   fun convert(
     okHttpRequest: Request,
     readTimeoutMillis: Int,
     writeTimeoutMillis: Int,
-  ): CronetRequestAndOkHttpResponse {
+    call: Call,
+  ): Response {
+    if (call.isCanceled()) {
+      throw IOException("Canceled")
+    }
+
     val callback = OkHttpBridgeRequestCallback(readTimeoutMillis.toLong())
 
     // The OkHttp request callback methods are lightweight, the heavy lifting is done by OkHttp /
@@ -100,32 +96,31 @@ internal class RequestResponseConverter(private val cronetEngine: HttpEngine) {
     }
 
     val urlRequest = builder.build()
-    return CronetRequestAndOkHttpResponse(
-      urlRequest,
-      createResponseSupplier(okHttpRequest, urlRequest, callback),
+    if (call.isCanceled()) {
+      throw IOException("Canceled")
+    }
+    // Register the cancellation listener only after starting the request because
+    // UrlRequest.start() must not be called if cancel() has already been called. Then re-check
+    // isCanceled() afterwards so a cancellation racing with start()/addEventListener() is not
+    // missed. Note calling UrlRequest.cancel() multiple times is always safe - subsequent calls
+    // are no-ops.
+    urlRequest.start()
+    // Performance optimization opportunity: this code runs on every redirect, which may
+    // result in an accumulation of "dead" event listeners as everything is happening on the
+    // same `Call`. This is likely benign as the objects involved are lightweight and there is
+    // a hard limit on the number of redirects.
+    call.addEventListener(
+      object : EventListener() {
+        override fun canceled(call: Call) {
+          urlRequest.cancel()
+        }
+      }
     )
-  }
-
-  private fun createResponseSupplier(
-    request: Request,
-    urlRequest: UrlRequest,
-    callback: OkHttpBridgeRequestCallback,
-  ): ResponseSupplier = ResponseSupplier {
+    if (call.isCanceled()) {
+      urlRequest.cancel()
+    }
     val (responseInfo, bodySource) = callback.waitForResponseHeaders(urlRequest)
-    ResponseConverter.toResponse(request, responseInfo, bodySource)
-  }
-
-  /** A [java.util.concurrent.Future] like holder for OkHttp's [Response]. */
-  fun interface ResponseSupplier {
-    fun getResponse(): Response
-  }
-
-  /** A simple data class for bundling Cronet request and OkHttp response. */
-  class CronetRequestAndOkHttpResponse(
-    val request: UrlRequest,
-    private val responseSupplier: ResponseSupplier,
-  ) {
-    fun getResponse(): Response = responseSupplier.getResponse()
+    return ResponseConverter.toResponse(okHttpRequest, responseInfo, bodySource)
   }
 
   private companion object {

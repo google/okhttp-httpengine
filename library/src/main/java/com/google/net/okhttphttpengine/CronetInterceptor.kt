@@ -18,8 +18,6 @@ package com.google.net.okhttphttpengine
 
 import android.net.http.HttpEngine
 import java.io.IOException
-import okhttp3.Call
-import okhttp3.EventListener
 import okhttp3.Interceptor
 import okhttp3.Response
 
@@ -44,43 +42,12 @@ class CronetInterceptor private constructor(private val converter: RequestRespon
   override fun intercept(chain: Interceptor.Chain): Response =
     RedirectHandler.execute(chain) { request ->
       CookieHandler.execute(request, chain.cookieJar) { requestWithCookies ->
-        val call = chain.call()
-        if (call.isCanceled()) {
-          throw IOException("Canceled")
-        }
-
-        val requestAndOkHttpResponse =
-          converter.convert(
-            requestWithCookies,
-            chain.readTimeoutMillis(),
-            chain.writeTimeoutMillis(),
-          )
-
-        val urlRequest = requestAndOkHttpResponse.request
-        if (call.isCanceled()) {
-          throw IOException("Canceled")
-        }
-        // Register the cancellation listener only after starting the request because
-        // UrlRequest.start() must not be called if cancel() has already been called. Then re-check
-        // isCanceled() afterwards so a cancellation racing with start()/addEventListener() is not
-        // missed. Note calling UrlRequest.cancel() multiple times is always safe - subsequent calls
-        // are no-ops.
-        urlRequest.start()
-        // Performance optimization opportunity: this code runs on every redirect, which may
-        // result in an accumulation of "dead" event listeners as everything is happening on the
-        // same `Call`. This is likely benign as the objects involved are lightweight and there is
-        // a hard limit on the number of redirects.
-        call.addEventListener(
-          object : EventListener() {
-            override fun canceled(call: Call) {
-              urlRequest.cancel()
-            }
-          }
+        converter.convert(
+          requestWithCookies,
+          chain.readTimeoutMillis(),
+          chain.writeTimeoutMillis(),
+          chain.call(),
         )
-        if (call.isCanceled()) {
-          urlRequest.cancel()
-        }
-        requestAndOkHttpResponse.getResponse()
       }
     }
 
