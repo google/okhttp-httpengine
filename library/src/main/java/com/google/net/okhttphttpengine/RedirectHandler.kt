@@ -29,9 +29,9 @@ import okhttp3.Response
  * Logic is designed to emulate OkHttp's - see OkHttp's internal RetryAndFollowUpInterceptor.
  *
  * Note that HttpEngine does not provide redirect bodies; we will throw if the user attempts to read
- * one (see RedirectBodySource in OkHttpBridgeRequestCallback). One exception is HTTP status code
- * 300, which Cronet does not treat as a redirect but we do (for consistency with OkHttp); in this
- * case, the redirect body is available.
+ * one (see RedirectBodySource in RequestRunner). One exception is HTTP status code 300, which
+ * Cronet does not treat as a redirect but we do (for consistency with OkHttp); in this case, the
+ * redirect body is available.
  */
 internal object RedirectHandler {
   private const val HTTP_MULT_CHOICE = 300

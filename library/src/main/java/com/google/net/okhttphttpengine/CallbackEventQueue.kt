@@ -1,0 +1,177 @@
+/*
+ * Copyright 2022 Google LLC
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *      http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package com.google.net.okhttphttpengine
+
+import android.net.http.HttpException
+import android.net.http.UploadDataProvider as CronetUploadDataProvider
+import android.net.http.UploadDataSink
+import android.net.http.UrlRequest
+import android.net.http.UrlResponseInfo
+import java.nio.ByteBuffer
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.TimeUnit.MILLISECONDS
+
+/** Events posted from Cronet callbacks to the user thread. */
+internal sealed interface Event {
+  /** Terminal [UrlRequest.Callback] events after which Cronet emits no further callbacks. */
+  sealed interface Terminal : Event
+
+  /** [UploadDataProvider] callbacks that require a matching completion call on [sink]. */
+  sealed interface Upload : Event {
+    val sink: UploadDataSink
+  }
+
+  data class UploadRead(override val sink: UploadDataSink, val buffer: ByteBuffer) : Upload
+
+  data class UploadRewind(override val sink: UploadDataSink) : Upload
+
+  data class ResponseStarted(val info: UrlResponseInfo) : Event
+
+  data class RedirectReceived(val info: UrlResponseInfo) : Event
+
+  data object ReadCompleted : Event
+
+  data object Succeeded : Terminal
+
+  data class Failed(val exception: HttpException) : Terminal
+
+  data object Canceled : Terminal
+}
+
+/**
+ * Isolates all Cronet callbacks ([UrlRequest.Callback] and [UploadDataProvider]) and the [Event]
+ * queue connecting the Cronet thread to the user thread:
+ * 1. The [UrlRequest.Callback] and [UploadDataProvider] methods run on the Cronet thread (via a
+ *    direct executor), hold no mutable state, and only enqueue [Event]s onto [events].
+ * 2. The dequeue methods ([takeUninterruptibly], [poll], [pollWithTimeout]) and state properties
+ *    ([finished], [canceled]) are accessed exclusively on the user thread.
+ */
+internal class CallbackEventQueue : UrlRequest.Callback {
+  /**
+   * Events that Cronet reported through callbacks on the Cronet network thread, but have not yet
+   * been dequeued by the user thread.
+   *
+   * In general, Cronet does not fire multiple callbacks in a row; the next callback can only fire
+   * if we asked Cronet to continue. For this reason, this queue is expected to contain at most one
+   * event at all times. The only exception is UploadRead events, which can be immediately followed
+   * by another event if the upload is interrupted.
+   */
+  private val events = LinkedBlockingQueue<Event>()
+
+  /** Signal whether the request is finished and no further callbacks will be emitted. */
+  var finished = false
+    private set
+
+  /** Signal whether the request was canceled. */
+  var canceled = false
+    private set
+
+  /** Dequeues the next [Event], blocking uninterruptibly until one is available. */
+  fun takeUninterruptibly(): Event {
+    var interrupted = false
+    try {
+      while (true) {
+        try {
+          return events.take().also(::onEventDequeued)
+        } catch (_: InterruptedException) {
+          interrupted = true
+        }
+      }
+    } finally {
+      if (interrupted) {
+        Thread.currentThread().interrupt()
+      }
+    }
+  }
+
+  /** Dequeues the next [Event] if one is immediately available, or returns `null` if empty. */
+  fun poll(): Event? = events.poll()?.also(::onEventDequeued)
+
+  /**
+   * Dequeues the next [Event] using an OkHttp timeout (`0L` means no timeout), throwing
+   * [CronetTimeoutException] if the poll times out or the calling thread is interrupted.
+   */
+  @Throws(CronetTimeoutException::class)
+  fun pollWithTimeout(timeoutMillis: Long): Event {
+    val effectiveTimeoutMillis = if (timeoutMillis == 0L) Long.MAX_VALUE else timeoutMillis
+    val event =
+      try {
+        events.poll(effectiveTimeoutMillis, MILLISECONDS)?.also(::onEventDequeued)
+      } catch (_: InterruptedException) {
+        Thread.currentThread().interrupt()
+        null
+      }
+    return event ?: throw CronetTimeoutException()
+  }
+
+  private fun onEventDequeued(event: Event) {
+    if (event is Event.Terminal) {
+      finished = true
+    }
+    if (event is Event.Canceled) {
+      canceled = true
+    }
+  }
+
+  override fun onRedirectReceived(
+    urlRequest: UrlRequest,
+    urlResponseInfo: UrlResponseInfo,
+    nextUrl: String,
+  ) {
+    events.add(Event.RedirectReceived(urlResponseInfo))
+  }
+
+  override fun onResponseStarted(urlRequest: UrlRequest, urlResponseInfo: UrlResponseInfo) {
+    events.add(Event.ResponseStarted(urlResponseInfo))
+  }
+
+  override fun onReadCompleted(
+    urlRequest: UrlRequest,
+    urlResponseInfo: UrlResponseInfo,
+    byteBuffer: ByteBuffer,
+  ) {
+    events.add(Event.ReadCompleted)
+  }
+
+  override fun onSucceeded(urlRequest: UrlRequest, urlResponseInfo: UrlResponseInfo) {
+    events.add(Event.Succeeded)
+  }
+
+  override fun onFailed(
+    urlRequest: UrlRequest,
+    urlResponseInfo: UrlResponseInfo?,
+    e: HttpException,
+  ) {
+    events.add(Event.Failed(e))
+  }
+
+  override fun onCanceled(urlRequest: UrlRequest, responseInfo: UrlResponseInfo?) {
+    events.add(Event.Canceled)
+  }
+
+  inner class UploadDataProvider(private val contentLength: Long) : CronetUploadDataProvider() {
+    override fun getLength(): Long = contentLength
+
+    override fun read(uploadDataSink: UploadDataSink, byteBuffer: ByteBuffer) {
+      events.add(Event.UploadRead(uploadDataSink, byteBuffer))
+    }
+
+    override fun rewind(uploadDataSink: UploadDataSink) {
+      events.add(Event.UploadRewind(uploadDataSink))
+    }
+  }
+}

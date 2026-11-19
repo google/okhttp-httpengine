@@ -16,11 +16,8 @@
 
 package com.google.net.okhttphttpengine
 
-import android.net.http.UploadDataProvider
 import android.net.http.UploadDataSink
 import java.io.IOException
-import java.nio.ByteBuffer
-import java.util.concurrent.BlockingQueue
 import okhttp3.RequestBody
 import okio.Buffer
 import okio.Sink
@@ -28,35 +25,24 @@ import okio.Timeout
 import okio.buffer
 
 /**
- * An [UploadDataProvider] that streams OkHttp's [RequestBody] on the calling (user) thread without
- * holding the entire body in memory or spawning a background thread:
- * 1. [getLength], [read], and [rewind] hold no mutable state and only enqueue events onto [events].
- * 2. [handleUploadEvent] executes exclusively on the user thread, confining all upload state and
+ * Streams OkHttp's [RequestBody] on the calling (user) thread without holding the entire body in
+ * memory or spawning a background thread:
+ * 1. [handleUploadEvent] executes exclusively on the user thread, confining all upload state and
  *    [UploadDataSink] completions to a single thread with zero locks.
- * 3. Upload failures throw directly out of [handleUploadEvent] so `waitForResponseHeaders`
- *    immediately cancels the `UrlRequest`, while non-read [Event]s (such as early HTTP responses)
- *    abort [writeBody] and return the [Event] without cancelling `UrlRequest`.
+ * 2. Upload failures throw directly out of [handleUploadEvent] so `execute` immediately cancels the
+ *    `UrlRequest`, while non-read [Event]s (such as early HTTP responses) abort [writeBody] and
+ *    return the [Event] without cancelling `UrlRequest`.
  */
-internal class RequestBodyConverter(
+internal class RequestBodyWriter(
   private val okHttpRequestBody: RequestBody,
   private val contentLength: Long,
   private val writeTimeoutMillis: Long,
-  private val events: BlockingQueue<Event>,
-) : UploadDataProvider() {
+  private val eventQueue: CallbackEventQueue,
+) {
   private var activeUploadEvent: Event.Upload? = null
 
   init {
     require(writeTimeoutMillis >= 0)
-  }
-
-  override fun getLength(): Long = contentLength
-
-  override fun read(uploadDataSink: UploadDataSink, byteBuffer: ByteBuffer) {
-    events.add(Event.UploadRead(uploadDataSink, byteBuffer))
-  }
-
-  override fun rewind(uploadDataSink: UploadDataSink) {
-    events.add(Event.UploadRewind(uploadDataSink))
   }
 
   /**
@@ -90,8 +76,8 @@ internal class RequestBodyConverter(
 
   /**
    * Streams [okHttpRequestBody] via [RequestBody.writeTo] on the calling thread, starting with
-   * [firstRead] and dequeuing subsequent [Event.UploadRead] buffers from [events] until the upload
-   * finishes or is interrupted.
+   * [firstRead] and dequeuing subsequent [Event.UploadRead] buffers from [eventQueue] until the
+   * upload finishes or is interrupted.
    */
   @Throws(IOException::class)
   private fun writeBody(firstRead: Event.UploadRead): Event? {
@@ -227,7 +213,7 @@ internal class RequestBodyConverter(
     /**
      * Entered in [RequestBodySink.close] once the full request body (matching [contentLength], if
      * known) has been written and committed via [UploadDataSink.onReadSucceeded]. [writeBody]
-     * returns `null` so `waitForResponseHeaders` proceeds to await response headers.
+     * returns `null` so `execute` proceeds to await response headers.
      */
     data object Closed : SinkState
 
@@ -240,14 +226,14 @@ internal class RequestBodyConverter(
 
     /**
      * Cronet interrupted the upload before it finished: entered when
-     * [RequestBodySink.obtainActiveRead] dequeues a non-[Event.UploadRead] event from [events]
+     * [RequestBodySink.obtainActiveRead] dequeues a non-[Event.UploadRead] event from [eventQueue]
      * (such as an early server [Event.ResponseStarted], [Event.RedirectReceived],
      * [Event.UploadRewind], [Event.Failed], or [Event.Canceled]).
      *
      * Unlike [InterruptedByClient], no client-side upload error occurred: [obtainActiveRead] throws
      * [InterruptedByCronetException] only to unwind `writeTo`, and [writeBody] catches
-     * [InterruptedByCronetException] and returns [event] to `waitForResponseHeaders` *without*
-     * cancelling `UrlRequest` so early HTTP responses, redirects, Rewinds, or Cronet request
+     * [InterruptedByCronetException] and returns [event] to `execute` *without* cancelling
+     * `UrlRequest` so early HTTP responses, redirects, Rewinds, or Cronet request
      * failures/cancellations are processed normally by the caller's event loop.
      */
     class InterruptedByCronet(val event: Event) : SinkState
@@ -259,8 +245,8 @@ internal class RequestBodyConverter(
      *
      * Client-side failures are not recoverable: if we report a read error to Cronet, it will
      * immediately fail the entire request. Therefore, [writeBody] rethrows [cause] (even if
-     * `writeTo` swallowed the sink's exception) so `waitForResponseHeaders` immediately cancels
-     * `UrlRequest` and propagates [cause] to the caller.
+     * `writeTo` swallowed the sink's exception) so `execute` immediately cancels `UrlRequest` and
+     * propagates [cause] to the caller.
      */
     class InterruptedByClient(val cause: Throwable) : SinkState
   }
@@ -357,12 +343,12 @@ internal class RequestBodyConverter(
       // optimization, we check for this case now so that we can report the interruption sooner.
       // This also ensures that, if the interruption is received between the last chunk and close(),
       // close() will correctly report the interruption instead of pretending the upload succeeded.
-      events.poll()?.let { throw InterruptedByCronetException(it) }
+      eventQueue.poll()?.let { throw InterruptedByCronetException(it) }
       return read
     }
 
     private fun pollNextRead(): Event.UploadRead {
-      val event = events.pollWithTimeout(writeTimeoutMillis)
+      val event = eventQueue.pollWithTimeout(writeTimeoutMillis)
       // We expect to only receive UploadRead events until we have uploaded the entire request body.
       // If we get anything else, it can mean something went wrong, or the server started responding
       // before the upload finished. Note in the latter case, standard OkHttp behavior is to keep

@@ -73,7 +73,7 @@ class ReadIntegrityTest {
   }
 
   companion object {
-    /** See [OkHttpBridgeRequestCallback.CRONET_BYTE_BUFFER_CAPACITY]. */
+    /** See [RequestRunner.CRONET_BYTE_BUFFER_CAPACITY]. */
     private const val CRONET_BYTE_BUFFER_CAPACITY = 32 * 1024
 
     /**

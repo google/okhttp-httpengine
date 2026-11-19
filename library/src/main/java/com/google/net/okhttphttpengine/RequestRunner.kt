@@ -16,65 +16,13 @@
 
 package com.google.net.okhttphttpengine
 
-import android.net.http.HttpException
-import android.net.http.UploadDataProvider
-import android.net.http.UploadDataSink
 import android.net.http.UrlRequest
 import android.net.http.UrlResponseInfo
 import java.io.IOException
 import java.nio.ByteBuffer
-import java.util.concurrent.BlockingQueue
-import java.util.concurrent.LinkedBlockingQueue
-import java.util.concurrent.TimeUnit
-import java.util.concurrent.TimeUnit.MILLISECONDS
-import okhttp3.RequestBody
 import okio.Buffer
 import okio.Source
 import okio.Timeout
-
-/** Events posted from Cronet callbacks to the user thread. */
-internal sealed interface Event {
-  /** Terminal [UrlRequest.Callback] events after which Cronet emits no further callbacks. */
-  sealed interface Terminal : Event
-
-  /** [UploadDataProvider] callbacks that require a matching completion call on [sink]. */
-  sealed interface Upload : Event {
-    val sink: UploadDataSink
-  }
-
-  class UploadRead(override val sink: UploadDataSink, val buffer: ByteBuffer) : Upload
-
-  class UploadRewind(override val sink: UploadDataSink) : Upload
-
-  class ResponseStarted(val info: UrlResponseInfo) : Event
-
-  class RedirectReceived(val info: UrlResponseInfo) : Event
-
-  object ReadCompleted : Event
-
-  object Succeeded : Terminal
-
-  class Failed(val exception: HttpException) : Terminal
-
-  object Canceled : Terminal
-}
-
-/**
- * Polls an [Event] from the queue using an OkHttp timeout (`0L` means no timeout), throwing
- * [CronetTimeoutException] if the poll times out or the calling thread is interrupted.
- */
-@Throws(CronetTimeoutException::class)
-internal fun BlockingQueue<Event>.pollWithTimeout(timeoutMillis: Long): Event {
-  val effectiveTimeoutMillis = if (timeoutMillis == 0L) Long.MAX_VALUE else timeoutMillis
-  val event =
-    try {
-      poll(effectiveTimeoutMillis, MILLISECONDS)
-    } catch (_: InterruptedException) {
-      Thread.currentThread().interrupt()
-      null
-    }
-  return event ?: throw CronetTimeoutException()
-}
 
 /**
  * Invokes [block] with this buffer's [ByteBuffer.limit] temporarily clamped so that at most
@@ -100,68 +48,22 @@ internal inline fun <T> ByteBuffer.withMaxRemaining(
 }
 
 /**
- * An implementation of Cronet's callback. This is the heart of the bridge and deals with most of
- * the async-sync paradigm translation.
- *
- * Translating the UrlResponseInfo is relatively straightforward as the entire object is available
- * immediately and is relatively small, so it can easily fit in memory.
- *
- * Translating the body is a bit more tricky because of the mismatch between OkHttp and Cronet
- * designs. We invoke Cronet's read and wait for the result using synchronization primitives (see
- * BodySource implementation). The implementation is assuming that there's always at most one read()
- * request in flight (which is safe to assume), and relies on reasonable fairness of thread
- * scheduling, especially when handling cancellations.
+ * Drives a Cronet [UrlRequest] on the calling (user) thread by consuming [Event]s from
+ * [eventQueue], translating Cronet's asynchronous callbacks into synchronous OkHttp execution:
+ * 1. [execute] streams any request body via [requestBodyWriter] and blocks until the
+ *    [UrlResponseInfo] headers are available.
+ * 2. [CronetBodySource] invokes [UrlRequest.read] and blocks on [eventQueue] for each response body
+ *    chunk, assuming at most one `read()` request is in flight at a time.
  */
-internal class OkHttpBridgeRequestCallback(private val readTimeoutMillis: Long) :
-  UrlRequest.Callback {
-
-  /** Signal whether the request is finished and the response has been fully read. */
-  private var finished = false
-
-  /** Signal whether the request was canceled. */
-  private var canceled = false
-
-  /**
-   * An internal, blocking, thread-safe queue passing events between Cronet callbacks and the user
-   * thread.
-   */
-  private val events =
-    object : LinkedBlockingQueue<Event>() {
-      override fun take(): Event = super.take().also(::onEventDequeued)
-
-      override fun poll(): Event? = super.poll()?.also(::onEventDequeued)
-
-      override fun poll(timeout: Long, unit: TimeUnit): Event? =
-        super.poll(timeout, unit)?.also(::onEventDequeued)
-    }
-
-  private fun onEventDequeued(event: Event) {
-    if (event is Event.Terminal) {
-      finished = true
-    }
-    if (event is Event.Canceled) {
-      canceled = true
-    }
-  }
-
-  /** The converter handling request body uploads on the user thread, if the request has a body. */
-  private var requestBodyConverter: RequestBodyConverter? = null
-
-  /** The request being processed. */
-  @Volatile private var request: UrlRequest? = null
-
+internal class RequestRunner(
+  private val urlRequest: UrlRequest,
+  private val readTimeoutMillis: Long,
+  private val eventQueue: CallbackEventQueue,
+  private val requestBodyWriter: RequestBodyWriter?,
+) {
   init {
     require(readTimeoutMillis >= 0)
   }
-
-  fun attachRequestBody(
-    body: RequestBody,
-    contentLength: Long,
-    writeTimeoutMillis: Long,
-  ): UploadDataProvider =
-    RequestBodyConverter(body, contentLength, writeTimeoutMillis, events).also {
-      requestBodyConverter = it
-    }
 
   /**
    * Drives any request body upload on the calling thread and blocks until the response headers are
@@ -169,16 +71,15 @@ internal class OkHttpBridgeRequestCallback(private val readTimeoutMillis: Long) 
    * response body [Source].
    */
   @Throws(IOException::class)
-  fun waitForResponseHeaders(urlRequest: UrlRequest): Pair<UrlResponseInfo, Source> {
-    request = urlRequest
+  fun execute(): Pair<UrlResponseInfo, Source> {
     var responseStarted = false
     try {
       var nextEvent: Event? = null
       while (true) {
-        val event = nextEvent ?: takeEventUninterruptibly()
+        val event = nextEvent ?: eventQueue.takeUninterruptibly()
         nextEvent = null
         when (event) {
-          is Event.Upload -> nextEvent = checkNotNull(requestBodyConverter).handleUploadEvent(event)
+          is Event.Upload -> nextEvent = checkNotNull(requestBodyWriter).handleUploadEvent(event)
           is Event.ResponseStarted -> {
             responseStarted = true
             return Pair(event.info, CronetBodySource())
@@ -202,83 +103,30 @@ internal class OkHttpBridgeRequestCallback(private val readTimeoutMillis: Long) 
         // upload - it will immediately fail the request anyway. Cancelling allows us to fail
         // faster: the alternative would be to wait for the next UploadRead event and fail that,
         // which could take an unbounded amount of time.)
-        cancelAndDrain(urlRequest)
+        cancelAndDrain()
       }
     }
   }
 
-  private fun cancelAndDrain(urlRequest: UrlRequest) {
+  private fun cancelAndDrain() {
     try {
-      if (!finished) {
+      if (!eventQueue.finished) {
         urlRequest.cancel()
         drainUntilTerminalEvent()
       }
     } finally {
-      requestBodyConverter?.onTerminalEvent()
+      requestBodyWriter?.onTerminalEvent()
     }
   }
 
   private fun drainUntilTerminalEvent() {
-    while (!finished) {
-      val event = takeEventUninterruptibly()
+    while (!eventQueue.finished) {
+      val event = eventQueue.takeUninterruptibly()
       if (event is Event.Upload) {
         // Record any unanswered upload callback so it is failed on termination.
-        checkNotNull(requestBodyConverter).setActiveUploadEvent(event)
+        checkNotNull(requestBodyWriter).setActiveUploadEvent(event)
       }
     }
-  }
-
-  private fun takeEventUninterruptibly(): Event {
-    var interrupted = false
-    try {
-      while (true) {
-        try {
-          return events.take()
-        } catch (_: InterruptedException) {
-          interrupted = true
-        }
-      }
-    } finally {
-      if (interrupted) {
-        Thread.currentThread().interrupt()
-      }
-    }
-  }
-
-  override fun onRedirectReceived(
-    urlRequest: UrlRequest,
-    urlResponseInfo: UrlResponseInfo,
-    nextUrl: String,
-  ) {
-    events.add(Event.RedirectReceived(urlResponseInfo))
-  }
-
-  override fun onResponseStarted(urlRequest: UrlRequest, urlResponseInfo: UrlResponseInfo) {
-    events.add(Event.ResponseStarted(urlResponseInfo))
-  }
-
-  override fun onReadCompleted(
-    urlRequest: UrlRequest,
-    urlResponseInfo: UrlResponseInfo,
-    byteBuffer: ByteBuffer,
-  ) {
-    events.add(Event.ReadCompleted)
-  }
-
-  override fun onSucceeded(urlRequest: UrlRequest, urlResponseInfo: UrlResponseInfo) {
-    events.add(Event.Succeeded)
-  }
-
-  override fun onFailed(
-    urlRequest: UrlRequest,
-    urlResponseInfo: UrlResponseInfo?,
-    e: HttpException,
-  ) {
-    events.add(Event.Failed(e))
-  }
-
-  override fun onCanceled(urlRequest: UrlRequest, responseInfo: UrlResponseInfo?) {
-    events.add(Event.Canceled)
   }
 
   private inner class CronetBodySource : Source {
@@ -291,14 +139,14 @@ internal class OkHttpBridgeRequestCallback(private val readTimeoutMillis: Long) 
 
     @Throws(IOException::class)
     override fun read(sink: Buffer, byteCount: Long): Long {
-      if (canceled) {
+      if (eventQueue.canceled) {
         throw IOException("The request was canceled!")
       }
 
       require(byteCount >= 0) { "byteCount < 0: $byteCount" }
       check(!closed) { "closed" }
 
-      if (finished) {
+      if (eventQueue.finished) {
         return -1
       }
 
@@ -369,13 +217,12 @@ internal class OkHttpBridgeRequestCallback(private val readTimeoutMillis: Long) 
       check(localBuffer.position() == 0) { "Buffer position is not 0" }
       check(localBuffer.limit() == localBuffer.capacity()) { "Buffer limit is not capacity" }
 
-      val localRequest = request!!
-      localRequest.read(localBuffer)
+      urlRequest.read(localBuffer)
 
       var readCompleted = false
       try {
         while (true) {
-          val event = events.pollWithTimeout(readTimeoutMillis)
+          val event = eventQueue.pollWithTimeout(readTimeoutMillis)
           when (event) {
             is Event.Failed -> throw IOException(event.exception)
             is Event.Succeeded -> return false
@@ -390,9 +237,9 @@ internal class OkHttpBridgeRequestCallback(private val readTimeoutMillis: Long) 
       } finally {
         if (!readCompleted) {
           // We null the buffer in final statuses to allow fast GC of the buffer even if the
-          // callback is still in use.
+          // source is still referenced.
           buffer = null
-          cancelAndDrain(localRequest)
+          cancelAndDrain()
         }
       }
     }
@@ -406,7 +253,7 @@ internal class OkHttpBridgeRequestCallback(private val readTimeoutMillis: Long) 
         return
       }
       closed = true
-      cancelAndDrain(request!!)
+      cancelAndDrain()
     }
   }
 
@@ -421,7 +268,7 @@ internal class OkHttpBridgeRequestCallback(private val readTimeoutMillis: Long) 
 
   companion object {
     /**
-     * The byte buffer capacity for reading Cronet response bodies. Each response callback will
+     * The byte buffer capacity for reading Cronet response bodies. Each response body source will
      * allocate its own buffer of this size once the response starts being processed.
      */
     // If you change this value, make sure to reflect the change in ReadIntegrityTest.

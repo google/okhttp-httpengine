@@ -20,6 +20,7 @@ import android.net.http.HeaderBlock
 import android.net.http.HttpException
 import android.net.http.UploadDataProvider
 import android.net.http.UploadDataSink
+import android.net.http.UrlRequest
 import android.net.http.UrlResponseInfo
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.google.common.truth.Truth.assertThat
@@ -31,7 +32,6 @@ import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.Executors
-import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit.SECONDS
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
@@ -45,14 +45,16 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.Timeout
 import org.junit.runner.RunWith
+import org.mockito.Mockito.mock
 
 @RunWith(AndroidJUnit4::class)
-class RequestBodyConverterTest {
+class RequestBodyWriterTest {
 
   @get:Rule val globalTimeout = Timeout.seconds(5)
 
   private val executor = Executors.newSingleThreadExecutor()
-  private val events = LinkedBlockingQueue<Event>()
+  private val eventQueue = CallbackEventQueue()
+  private var uploadDataProvider = eventQueue.UploadDataProvider(-1)
 
   @After
   fun tearDown() {
@@ -63,35 +65,35 @@ class RequestBodyConverterTest {
   fun testUnknownLength() {
     val content = TestUtils.generateRandomBytesArray(KB_56)
     val requestBody = TestRequestBody(content, -1)
-    val provider = createProvider(requestBody)
+    val writer = createWriter(requestBody)
 
-    assertThat(readAll(provider)).isEqualTo(content)
+    assertThat(readAll(writer)).isEqualTo(content)
   }
 
   @Test
   fun testUnknownLength_emptyBody() {
     val requestBody = TestRequestBody(ByteArray(0), -1)
-    val provider = createProvider(requestBody)
+    val writer = createWriter(requestBody)
 
-    assertThat(readAll(provider)).isEmpty()
+    assertThat(readAll(writer)).isEmpty()
   }
 
   @Test
   fun testKnownLength() {
     val content = TestUtils.generateRandomBytesArray(KB_56)
     val requestBody = TestRequestBody(content)
-    val provider = createProvider(requestBody)
+    val writer = createWriter(requestBody)
 
-    assertThat(readAll(provider)).isEqualTo(content)
+    assertThat(readAll(writer)).isEqualTo(content)
   }
 
   @Test
   fun testKnownLength_actualBodyTooShort() {
     val content = TestUtils.generateRandomBytesArray(KB_56)
     val requestBody = TestRequestBody(content, (KB_56 + 1).toLong())
-    val provider = createProvider(requestBody)
+    val writer = createWriter(requestBody)
 
-    val exception = assertThrows(IOException::class.java) { readAll(provider) }
+    val exception = assertThrows(IOException::class.java) { readAll(writer) }
     assertThat(exception).hasMessageThat().contains("The source has been exhausted")
   }
 
@@ -99,9 +101,9 @@ class RequestBodyConverterTest {
   fun testKnownLength_actualBodyTooLong() {
     val content = TestUtils.generateRandomBytesArray(KB_56)
     val requestBody = TestRequestBody(content, (KB_56 - 1).toLong())
-    val provider = createProvider(requestBody)
+    val writer = createWriter(requestBody)
 
-    val exception = assertThrows(IOException::class.java) { readAll(provider) }
+    val exception = assertThrows(IOException::class.java) { readAll(writer) }
     assertThat(exception)
       .hasMessageThat()
       .contains("Expected ${KB_56 - 1} bytes but got at least $KB_56")
@@ -112,9 +114,9 @@ class RequestBodyConverterTest {
   fun testKnownLength_actualBodyTooLongOnChunkBoundary() {
     val content = TestUtils.generateRandomBytesArray(KB_56 + 1)
     val requestBody = TestRequestBody(content, KB_56.toLong())
-    val provider = createProvider(requestBody)
+    val writer = createWriter(requestBody)
 
-    val exception = assertThrows(IOException::class.java) { readAll(provider) }
+    val exception = assertThrows(IOException::class.java) { readAll(writer) }
     assertThat(exception)
       .hasMessageThat()
       .contains("Expected $KB_56 bytes but got at least ${KB_56 + 1}")
@@ -124,60 +126,60 @@ class RequestBodyConverterTest {
   fun testUnknownLength_closeSinkAfterWrite() {
     val content = TestUtils.generateRandomBytesArray(KB_56)
     val requestBody = TestRequestBody(content, -1, true)
-    val provider = createProvider(requestBody)
+    val writer = createWriter(requestBody)
 
-    assertThat(readAll(provider)).isEqualTo(content)
+    assertThat(readAll(writer)).isEqualTo(content)
   }
 
   @Test
   fun testKnownLength_closeSinkAfterWrite() {
     val content = TestUtils.generateRandomBytesArray(KB_56)
     val requestBody = TestRequestBody(content, content.size.toLong(), true)
-    val provider = createProvider(requestBody)
+    val writer = createWriter(requestBody)
 
-    assertThat(readAll(provider)).isEqualTo(content)
+    assertThat(readAll(writer)).isEqualTo(content)
   }
 
   @Test
   fun testKnownLength_rewindAfterFullRead() {
     val content = TestUtils.generateRandomBytesArray(KB_56)
     val requestBody = TestRequestBody(content)
-    val provider = createProvider(requestBody)
+    val writer = createWriter(requestBody)
 
-    assertThat(readAll(provider)).isEqualTo(content)
-    rewind(provider)
-    assertThat(readAll(provider)).isEqualTo(content)
+    assertThat(readAll(writer)).isEqualTo(content)
+    rewind(writer)
+    assertThat(readAll(writer)).isEqualTo(content)
   }
 
   @Test
   fun testUnknownLength_rewindAfterFullRead() {
     val content = TestUtils.generateRandomBytesArray(KB_56)
     val requestBody = TestRequestBody(content, -1)
-    val provider = createProvider(requestBody)
+    val writer = createWriter(requestBody)
 
-    assertThat(readAll(provider)).isEqualTo(content)
-    rewind(provider)
-    assertThat(readAll(provider)).isEqualTo(content)
+    assertThat(readAll(writer)).isEqualTo(content)
+    rewind(writer)
+    assertThat(readAll(writer)).isEqualTo(content)
   }
 
   @Test
   fun testKnownLength_rewindAfterPartialRead() {
     val content = TestUtils.generateRandomBytesArray(KB_56)
     val requestBody = TestRequestBody(content)
-    val provider = createProvider(requestBody)
+    val writer = createWriter(requestBody)
 
-    rewindAfterPartialRead(provider)
-    assertThat(readAll(provider)).isEqualTo(content)
+    rewindAfterPartialRead(writer)
+    assertThat(readAll(writer)).isEqualTo(content)
   }
 
   @Test
   fun testUnknownLength_rewindAfterPartialRead() {
     val content = TestUtils.generateRandomBytesArray(KB_56)
     val requestBody = TestRequestBody(content, -1)
-    val provider = createProvider(requestBody)
+    val writer = createWriter(requestBody)
 
-    rewindAfterPartialRead(provider)
-    assertThat(readAll(provider)).isEqualTo(content)
+    rewindAfterPartialRead(writer)
+    assertThat(readAll(writer)).isEqualTo(content)
   }
 
   @Test
@@ -197,23 +199,23 @@ class RequestBodyConverterTest {
           sink.write(content)
         }
       }
-    val provider = createProvider(requestBody)
+    val writer = createWriter(requestBody)
 
-    val exception = assertThrows(IOException::class.java) { readAll(provider) }
+    val exception = assertThrows(IOException::class.java) { readAll(writer) }
     assertThat(exception).hasMessageThat().isEqualTo("Transient read failure")
 
-    rewind(provider)
-    assertThat(readAll(provider)).isEqualTo(content)
+    rewind(writer)
+    assertThat(readAll(writer)).isEqualTo(content)
   }
 
   @Test
   fun testOneShot_rewindFails() {
     val content = TestUtils.generateRandomBytesArray(KB_56)
     val requestBody = TestRequestBody(content, isOneShot = true)
-    val provider = createProvider(requestBody)
+    val writer = createWriter(requestBody)
 
-    assertThat(readAll(provider)).isEqualTo(content)
-    val exception = assertThrows(UnsupportedOperationException::class.java) { rewind(provider) }
+    assertThat(readAll(writer)).isEqualTo(content)
+    val exception = assertThrows(UnsupportedOperationException::class.java) { rewind(writer) }
     assertThat(exception).hasMessageThat().isEqualTo("Body is one-shot")
   }
 
@@ -231,50 +233,50 @@ class RequestBodyConverterTest {
           sink.write(ByteArray(16))
         }
       }
-    val provider = createProvider(requestBody)
+    val writer = createWriter(requestBody)
     val rewindSink = TestUploadDataSink()
-    provider.rewind(rewindSink)
-    val rewindEvent = events.take() as Event.UploadRewind
+    uploadDataProvider.rewind(rewindSink)
+    val rewindEvent = eventQueue.takeUninterruptibly() as Event.UploadRewind
 
     val thrown =
-      assertThrows(IllegalStateException::class.java) { provider.handleUploadEvent(rewindEvent) }
+      assertThrows(IllegalStateException::class.java) { writer.handleUploadEvent(rewindEvent) }
     assertThat(thrown).hasMessageThat().isEqualTo("isOneShot boom")
     assertThat(rewindSink.isDone()).isFalse()
 
-    provider.onTerminalEvent()
+    writer.onTerminalEvent()
     val rewindError = assertThrows(IOException::class.java) { rewindSink.waitForRewindCallback() }
     assertThat(rewindError).hasMessageThat().contains("active upload rewind")
   }
 
   @Test
   fun testSetActiveUploadEvent_rewindFailedOnTerminalEvent() {
-    val provider = createProvider(TestRequestBody(ByteArray(16)))
+    val writer = createWriter(TestRequestBody(ByteArray(16)))
     val rewindSink = TestUploadDataSink()
-    provider.rewind(rewindSink)
-    val rewindEvent = events.take() as Event.UploadRewind
+    uploadDataProvider.rewind(rewindSink)
+    val rewindEvent = eventQueue.takeUninterruptibly() as Event.UploadRewind
 
-    provider.setActiveUploadEvent(rewindEvent)
+    writer.setActiveUploadEvent(rewindEvent)
     assertThat(rewindSink.isDone()).isFalse()
 
-    provider.onTerminalEvent()
+    writer.onTerminalEvent()
     val rewindError = assertThrows(IOException::class.java) { rewindSink.waitForRewindCallback() }
     assertThat(rewindError).hasMessageThat().contains("active upload rewind")
     // Subsequent terminal notifications are no-ops.
-    provider.onTerminalEvent()
+    writer.onTerminalEvent()
   }
 
   @Test
   fun testSetActiveUploadEvent_concurrentUpload_throwsIllegalStateException() {
-    val provider = createProvider(TestRequestBody(ByteArray(16)))
+    val writer = createWriter(TestRequestBody(ByteArray(16)))
     val readSink = TestUploadDataSink()
     val rewindSink = TestUploadDataSink()
-    provider.read(readSink, ByteBuffer.allocateDirect(16))
-    provider.rewind(rewindSink)
-    val readEvent = events.take() as Event.UploadRead
-    val rewindEvent = events.take() as Event.UploadRewind
+    uploadDataProvider.read(readSink, ByteBuffer.allocateDirect(16))
+    uploadDataProvider.rewind(rewindSink)
+    val readEvent = eventQueue.takeUninterruptibly() as Event.UploadRead
+    val rewindEvent = eventQueue.takeUninterruptibly() as Event.UploadRewind
 
-    provider.setActiveUploadEvent(readEvent)
-    assertThrows(IllegalStateException::class.java) { provider.setActiveUploadEvent(rewindEvent) }
+    writer.setActiveUploadEvent(readEvent)
+    assertThrows(IllegalStateException::class.java) { writer.setActiveUploadEvent(rewindEvent) }
   }
 
   @Test
@@ -290,16 +292,16 @@ class RequestBodyConverterTest {
           throw expected
         }
       }
-    val provider = createProvider(requestBody)
+    val writer = createWriter(requestBody)
     val readSink = TestUploadDataSink()
-    provider.read(readSink, ByteBuffer.allocateDirect(64))
-    val firstRead = events.take() as Event.UploadRead
+    uploadDataProvider.read(readSink, ByteBuffer.allocateDirect(64))
+    val firstRead = eventQueue.takeUninterruptibly() as Event.UploadRead
 
-    val thrown = assertThrows(IOException::class.java) { provider.handleUploadEvent(firstRead) }
+    val thrown = assertThrows(IOException::class.java) { writer.handleUploadEvent(firstRead) }
     assertThat(thrown).isSameInstanceAs(expected)
     assertThat(readSink.isDone()).isFalse()
 
-    provider.onTerminalEvent()
+    writer.onTerminalEvent()
     assertThrows(IOException::class.java) { readSink.waitForCallback() }
   }
 
@@ -315,17 +317,16 @@ class RequestBodyConverterTest {
           throw OutOfMemoryError("Simulated OOM")
         }
       }
-    val provider = createProvider(requestBody)
+    val writer = createWriter(requestBody)
     val readSink = TestUploadDataSink()
-    provider.read(readSink, ByteBuffer.allocateDirect(64))
-    val firstRead = events.take() as Event.UploadRead
+    uploadDataProvider.read(readSink, ByteBuffer.allocateDirect(64))
+    val firstRead = eventQueue.takeUninterruptibly() as Event.UploadRead
 
-    val thrown =
-      assertThrows(OutOfMemoryError::class.java) { provider.handleUploadEvent(firstRead) }
+    val thrown = assertThrows(OutOfMemoryError::class.java) { writer.handleUploadEvent(firstRead) }
     assertThat(thrown).hasMessageThat().isEqualTo("Simulated OOM")
     assertThat(readSink.isDone()).isFalse()
 
-    provider.onTerminalEvent()
+    writer.onTerminalEvent()
     assertThrows(IOException::class.java) { readSink.waitForCallback() }
   }
 
@@ -351,18 +352,18 @@ class RequestBodyConverterTest {
           sink.write(content)
         }
       }
-    val provider = createProvider(requestBody)
+    val writer = createWriter(requestBody)
 
     val readSink = TestUploadDataSink()
     val byteBuffer = ByteBuffer.allocateDirect(8 * 1024)
-    executor.submit { provider.read(readSink, byteBuffer) }.get()
+    executor.submit { uploadDataProvider.read(readSink, byteBuffer) }.get()
 
     // read() only enqueued an event; writeTo() has not run yet.
     assertThat(readSink.isDone()).isFalse()
     assertThat(writeThread.get()).isNull()
 
-    val readEvent = events.take() as Event.UploadRead
-    assertThat(provider.handleUploadEvent(readEvent)).isNull()
+    val readEvent = eventQueue.takeUninterruptibly() as Event.UploadRead
+    assertThat(writer.handleUploadEvent(readEvent)).isNull()
 
     assertThat(readSink.waitForCallback()).isFalse()
     assertThat(writeThread.get()).isSameInstanceAs(callerThread)
@@ -375,11 +376,11 @@ class RequestBodyConverterTest {
     assertThat(actual).isEqualTo(content)
 
     val rewindSink = TestUploadDataSink()
-    executor.submit { provider.rewind(rewindSink) }.get()
+    executor.submit { uploadDataProvider.rewind(rewindSink) }.get()
     assertThat(isOneShotThread.get()).isNull()
 
-    val rewindEvent = events.take() as Event.UploadRewind
-    assertThat(provider.handleUploadEvent(rewindEvent)).isNull()
+    val rewindEvent = eventQueue.takeUninterruptibly() as Event.UploadRewind
+    assertThat(writer.handleUploadEvent(rewindEvent)).isNull()
     rewindSink.waitForRewindCallback()
     assertThat(isOneShotThread.get()).isSameInstanceAs(callerThread)
     assertThat(rewindSink.callbackThread.get()).isSameInstanceAs(callerThread)
@@ -390,16 +391,16 @@ class RequestBodyConverterTest {
   fun testWriteTimeout() {
     val content = TestUtils.generateRandomBytesArray(16 * 1024)
     val requestBody = TestRequestBody(content)
-    val provider = createProvider(requestBody, writeTimeoutMillis = 100)
+    val writer = createWriter(requestBody, writeTimeoutMillis = 100)
 
     val firstSink = TestUploadDataSink()
-    provider.read(firstSink, ByteBuffer.allocateDirect(8 * 1024))
-    val firstRead = events.take() as Event.UploadRead
+    uploadDataProvider.read(firstSink, ByteBuffer.allocateDirect(8 * 1024))
+    val firstRead = eventQueue.takeUninterruptibly() as Event.UploadRead
 
     // First 8 KiB chunk succeeds, then writeBody() times out waiting for Cronet to request the
     // second 8 KiB chunk.
     val thrown =
-      assertThrows(CronetTimeoutException::class.java) { provider.handleUploadEvent(firstRead) }
+      assertThrows(CronetTimeoutException::class.java) { writer.handleUploadEvent(firstRead) }
     assertThat(thrown.suppressed).isEmpty()
     assertThat(firstSink.waitForCallback()).isFalse()
     assertThat(Thread.currentThread().isInterrupted).isFalse()
@@ -425,12 +426,12 @@ class RequestBodyConverterTest {
           } catch (_: Throwable) {}
         }
       }
-    val provider = createProvider(requestBody, writeTimeoutMillis = 100)
+    val writer = createWriter(requestBody, writeTimeoutMillis = 100)
     val firstSink = TestUploadDataSink()
-    provider.read(firstSink, ByteBuffer.allocateDirect(8 * 1024))
-    val firstRead = events.take() as Event.UploadRead
+    uploadDataProvider.read(firstSink, ByteBuffer.allocateDirect(8 * 1024))
+    val firstRead = eventQueue.takeUninterruptibly() as Event.UploadRead
 
-    assertThrows(CronetTimeoutException::class.java) { provider.handleUploadEvent(firstRead) }
+    assertThrows(CronetTimeoutException::class.java) { writer.handleUploadEvent(firstRead) }
     assertThat(firstSink.waitForCallback()).isFalse()
   }
 
@@ -456,12 +457,12 @@ class RequestBodyConverterTest {
           }
         }
       }
-    val provider = createProvider(requestBody, writeTimeoutMillis = 100)
+    val writer = createWriter(requestBody, writeTimeoutMillis = 100)
     val firstSink = TestUploadDataSink()
-    provider.read(firstSink, ByteBuffer.allocateDirect(8 * 1024))
-    val firstRead = events.take() as Event.UploadRead
+    uploadDataProvider.read(firstSink, ByteBuffer.allocateDirect(8 * 1024))
+    val firstRead = eventQueue.takeUninterruptibly() as Event.UploadRead
 
-    assertThrows(CronetTimeoutException::class.java) { provider.handleUploadEvent(firstRead) }
+    assertThrows(CronetTimeoutException::class.java) { writer.handleUploadEvent(firstRead) }
     assertThat(firstSink.waitForCallback()).isFalse()
     assertThat(capturedBufferedSink!!.isOpen).isFalse()
   }
@@ -490,13 +491,13 @@ class RequestBodyConverterTest {
           }
         }
       }
-    val provider = createProvider(requestBody, writeTimeoutMillis = 100)
+    val writer = createWriter(requestBody, writeTimeoutMillis = 100)
     val firstSink = TestUploadDataSink()
-    provider.read(firstSink, ByteBuffer.allocateDirect(8 * 1024))
-    val firstRead = events.take() as Event.UploadRead
+    uploadDataProvider.read(firstSink, ByteBuffer.allocateDirect(8 * 1024))
+    val firstRead = eventQueue.takeUninterruptibly() as Event.UploadRead
 
     val thrown =
-      assertThrows(CronetTimeoutException::class.java) { provider.handleUploadEvent(firstRead) }
+      assertThrows(CronetTimeoutException::class.java) { writer.handleUploadEvent(firstRead) }
     assertThat(thrown.suppressed).isEmpty()
     assertThat(firstSink.waitForCallback()).isFalse()
   }
@@ -519,10 +520,10 @@ class RequestBodyConverterTest {
           sink.flush()
         }
       }
-    val provider = createProvider(requestBody, writeTimeoutMillis = 60_000)
+    val writer = createWriter(requestBody, writeTimeoutMillis = 60_000)
     val firstSink = TestUploadDataSink()
-    provider.read(firstSink, ByteBuffer.allocateDirect(8 * 1024))
-    val firstRead = events.take() as Event.UploadRead
+    uploadDataProvider.read(firstSink, ByteBuffer.allocateDirect(8 * 1024))
+    val firstRead = eventQueue.takeUninterruptibly() as Event.UploadRead
 
     val interrupter = executor.submit {
       assertThat(firstChunkComplete.await(5, SECONDS)).isTrue()
@@ -531,7 +532,7 @@ class RequestBodyConverterTest {
     }
 
     try {
-      assertThrows(CronetTimeoutException::class.java) { provider.handleUploadEvent(firstRead) }
+      assertThrows(CronetTimeoutException::class.java) { writer.handleUploadEvent(firstRead) }
       assertThat(Thread.interrupted()).isTrue()
     } finally {
       Thread.interrupted()
@@ -568,20 +569,20 @@ class RequestBodyConverterTest {
           } catch (_: IOException) {}
         }
       }
-    val provider = createProvider(requestBody)
+    val writer = createWriter(requestBody)
 
     val firstSink = TestUploadDataSink()
-    provider.read(firstSink, ByteBuffer.allocateDirect(8 * 1024))
-    val firstRead = events.take() as Event.UploadRead
+    uploadDataProvider.read(firstSink, ByteBuffer.allocateDirect(8 * 1024))
+    val firstRead = eventQueue.takeUninterruptibly() as Event.UploadRead
 
     val responseEnqueued = executor.submit {
       assertThat(firstChunkComplete.await(5, SECONDS)).isTrue()
       assertThat(firstSink.waitForCallback()).isFalse()
-      events.add(earlyResponse)
+      enqueueEvent(earlyResponse)
     }
 
-    val returnedEvent = provider.handleUploadEvent(firstRead)
-    assertThat(returnedEvent).isSameInstanceAs(earlyResponse)
+    val returnedEvent = writer.handleUploadEvent(firstRead)
+    assertThat(returnedEvent).isEqualTo(earlyResponse)
     responseEnqueued.get()
   }
 
@@ -603,34 +604,34 @@ class RequestBodyConverterTest {
           }
         }
       }
-    val provider = createProvider(requestBody)
+    val writer = createWriter(requestBody)
     val firstSink = TestUploadDataSink()
-    provider.read(firstSink, ByteBuffer.allocateDirect(8 * 1024))
-    val firstRead = events.take() as Event.UploadRead
-    events.add(earlyResponse)
+    uploadDataProvider.read(firstSink, ByteBuffer.allocateDirect(8 * 1024))
+    val firstRead = eventQueue.takeUninterruptibly() as Event.UploadRead
+    enqueueEvent(earlyResponse)
 
-    val returnedEvent = provider.handleUploadEvent(firstRead)
-    assertThat(returnedEvent).isSameInstanceAs(earlyResponse)
+    val returnedEvent = writer.handleUploadEvent(firstRead)
+    assertThat(returnedEvent).isEqualTo(earlyResponse)
     assertThat(firstSink.isDone()).isFalse()
 
-    provider.onTerminalEvent()
+    writer.onTerminalEvent()
     assertThrows(IOException::class.java) { firstSink.waitForCallback() }
   }
 
   @Test
   fun testWriteBody_concurrentUploadRead_throwsIllegalStateException() {
     val requestBody = TestRequestBody(ByteArray(16 * 1024))
-    val provider = createProvider(requestBody)
+    val writer = createWriter(requestBody)
     val firstSink = TestUploadDataSink()
     val secondSink = TestUploadDataSink()
-    provider.read(firstSink, ByteBuffer.allocateDirect(8 * 1024))
-    val firstRead = events.take() as Event.UploadRead
+    uploadDataProvider.read(firstSink, ByteBuffer.allocateDirect(8 * 1024))
+    val firstRead = eventQueue.takeUninterruptibly() as Event.UploadRead
     // Enqueueing a second UploadRead before firstRead completes violates Cronet's single-flight
     // contract and must fail fast.
-    provider.read(secondSink, ByteBuffer.allocateDirect(8 * 1024))
+    uploadDataProvider.read(secondSink, ByteBuffer.allocateDirect(8 * 1024))
 
     val thrown =
-      assertThrows(IllegalStateException::class.java) { provider.handleUploadEvent(firstRead) }
+      assertThrows(IllegalStateException::class.java) { writer.handleUploadEvent(firstRead) }
     assertThat(thrown).hasMessageThat().contains("Unexpected event during upload")
     assertThat(firstSink.isDone()).isFalse()
     assertThat(secondSink.isDone()).isFalse()
@@ -666,15 +667,15 @@ class RequestBodyConverterTest {
           }
         }
       }
-    val provider = createProvider(requestBody)
+    val writer = createWriter(requestBody)
     val firstSink = TestUploadDataSink()
     val secondSink = TestUploadDataSink()
-    provider.read(firstSink, ByteBuffer.allocateDirect(8 * 1024))
-    val firstRead = events.take() as Event.UploadRead
-    provider.read(secondSink, ByteBuffer.allocateDirect(8 * 1024))
+    uploadDataProvider.read(firstSink, ByteBuffer.allocateDirect(8 * 1024))
+    val firstRead = eventQueue.takeUninterruptibly() as Event.UploadRead
+    uploadDataProvider.read(secondSink, ByteBuffer.allocateDirect(8 * 1024))
 
     val thrown =
-      assertThrows(IllegalStateException::class.java) { provider.handleUploadEvent(firstRead) }
+      assertThrows(IllegalStateException::class.java) { writer.handleUploadEvent(firstRead) }
     assertThat(thrown).isSameInstanceAs(initialException)
     assertThat(thrown).hasMessageThat().contains("Unexpected event during upload")
     assertThat(subsequentExceptions).hasSize(2)
@@ -702,18 +703,18 @@ class RequestBodyConverterTest {
           sink.write(ByteArray(8 * 1024))
           sink.flush()
           // An interruption event arrives after the last chunk is written, before close().
-          events.add(earlyResponse)
+          enqueueEvent(earlyResponse)
         }
       }
-    val provider = createProvider(requestBody)
+    val writer = createWriter(requestBody)
     val firstSink = TestUploadDataSink()
-    provider.read(firstSink, ByteBuffer.allocateDirect(8 * 1024))
-    val firstRead = events.take() as Event.UploadRead
+    uploadDataProvider.read(firstSink, ByteBuffer.allocateDirect(8 * 1024))
+    val firstRead = eventQueue.takeUninterruptibly() as Event.UploadRead
 
-    assertThat(provider.handleUploadEvent(firstRead)).isSameInstanceAs(earlyResponse)
+    assertThat(writer.handleUploadEvent(firstRead)).isEqualTo(earlyResponse)
     assertThat(firstSink.isDone()).isFalse()
 
-    provider.onTerminalEvent()
+    writer.onTerminalEvent()
     assertThrows(IOException::class.java) { firstSink.waitForCallback() }
   }
 
@@ -733,16 +734,16 @@ class RequestBodyConverterTest {
           sink.write(ByteArray(100))
         }
       }
-    val provider = createProvider(requestBody)
+    val writer = createWriter(requestBody)
     val firstSink = TestUploadDataSink()
-    provider.read(firstSink, ByteBuffer.allocateDirect(8 * 1024))
-    val firstRead = events.take() as Event.UploadRead
-    events.add(earlyResponse)
+    uploadDataProvider.read(firstSink, ByteBuffer.allocateDirect(8 * 1024))
+    val firstRead = eventQueue.takeUninterruptibly() as Event.UploadRead
+    enqueueEvent(earlyResponse)
 
-    assertThat(provider.handleUploadEvent(firstRead)).isSameInstanceAs(earlyResponse)
+    assertThat(writer.handleUploadEvent(firstRead)).isEqualTo(earlyResponse)
     assertThat(firstSink.isDone()).isFalse()
 
-    provider.onTerminalEvent()
+    writer.onTerminalEvent()
     assertThrows(IOException::class.java) { firstSink.waitForCallback() }
   }
 
@@ -767,25 +768,25 @@ class RequestBodyConverterTest {
           sink.write(ByteArray(100))
         }
       }
-    val provider = createProvider(requestBody)
+    val writer = createWriter(requestBody)
     val firstSink = TestUploadDataSink()
     val secondSink = TestUploadDataSink()
-    provider.read(firstSink, ByteBuffer.allocateDirect(8 * 1024))
-    val firstRead = events.take() as Event.UploadRead
+    uploadDataProvider.read(firstSink, ByteBuffer.allocateDirect(8 * 1024))
+    val firstRead = eventQueue.takeUninterruptibly() as Event.UploadRead
 
     val cronetQueued = executor.submit {
       assertThat(firstChunkComplete.await(5, SECONDS)).isTrue()
       assertThat(firstSink.waitForCallback()).isFalse()
-      provider.read(secondSink, ByteBuffer.allocateDirect(8 * 1024))
-      events.add(earlyResponse)
+      uploadDataProvider.read(secondSink, ByteBuffer.allocateDirect(8 * 1024))
+      enqueueEvent(earlyResponse)
       secondReadAndResponseQueued.countDown()
     }
 
-    assertThat(provider.handleUploadEvent(firstRead)).isSameInstanceAs(earlyResponse)
+    assertThat(writer.handleUploadEvent(firstRead)).isEqualTo(earlyResponse)
     cronetQueued.get()
     assertThat(secondSink.isDone()).isFalse()
 
-    provider.onTerminalEvent()
+    writer.onTerminalEvent()
     assertThrows(IOException::class.java) { secondSink.waitForCallback() }
   }
 
@@ -812,18 +813,19 @@ class RequestBodyConverterTest {
           } catch (_: IOException) {}
         }
       }
-    val provider = createProvider(requestBody)
+    val writer = createWriter(requestBody)
     val firstSink = TestUploadDataSink()
-    provider.read(firstSink, ByteBuffer.allocateDirect(8 * 1024))
-    val firstRead = events.take() as Event.UploadRead
+    uploadDataProvider.read(firstSink, ByteBuffer.allocateDirect(8 * 1024))
+    val firstRead = eventQueue.takeUninterruptibly() as Event.UploadRead
     // If a trailing Canceled event arrives after RedirectReceived, writeBody() must still return
     // the first non-read event.
-    events.add(earlyRedirect)
-    events.add(Event.Canceled)
+    enqueueEvent(earlyRedirect)
+    enqueueEvent(Event.Canceled)
 
-    val returnedEvent = provider.handleUploadEvent(firstRead)
-    assertThat(returnedEvent).isSameInstanceAs(earlyRedirect)
+    val returnedEvent = writer.handleUploadEvent(firstRead)
+    assertThat(returnedEvent).isEqualTo(earlyRedirect)
     assertThat(firstSink.isDone()).isFalse()
+    assertThat(eventQueue.finished).isFalse()
   }
 
   @Test
@@ -844,17 +846,17 @@ class RequestBodyConverterTest {
           }
         }
       }
-    val provider = createProvider(requestBody)
+    val writer = createWriter(requestBody)
     val firstSink = TestUploadDataSink()
-    provider.read(firstSink, ByteBuffer.allocateDirect(8 * 1024))
-    val firstRead = events.take() as Event.UploadRead
-    events.add(earlyResponse)
+    uploadDataProvider.read(firstSink, ByteBuffer.allocateDirect(8 * 1024))
+    val firstRead = eventQueue.takeUninterruptibly() as Event.UploadRead
+    enqueueEvent(earlyResponse)
 
-    val thrown = assertThrows(IOException::class.java) { provider.handleUploadEvent(firstRead) }
+    val thrown = assertThrows(IOException::class.java) { writer.handleUploadEvent(firstRead) }
     assertThat(thrown).hasMessageThat().isEqualTo("Wrapped abort exception")
     assertThat(firstSink.isDone()).isFalse()
 
-    provider.onTerminalEvent()
+    writer.onTerminalEvent()
     assertThrows(IOException::class.java) { firstSink.waitForCallback() }
   }
 
@@ -904,13 +906,13 @@ class RequestBodyConverterTest {
             }
           }
         }
-      val provider = createProvider(requestBody)
+      val writer = createWriter(requestBody)
       val firstSink = TestUploadDataSink()
-      provider.read(firstSink, ByteBuffer.allocateDirect(8 * 1024))
-      val firstRead = events.take() as Event.UploadRead
-      events.add(abortEvent)
+      uploadDataProvider.read(firstSink, ByteBuffer.allocateDirect(8 * 1024))
+      val firstRead = eventQueue.takeUninterruptibly() as Event.UploadRead
+      enqueueEvent(abortEvent)
 
-      assertThat(provider.handleUploadEvent(firstRead)).isSameInstanceAs(abortEvent)
+      assertThat(writer.handleUploadEvent(firstRead)).isEqualTo(abortEvent)
       assertThat(observedExceptions).hasSize(2)
       assertThat(observedExceptions[0]).isNotSameInstanceAs(observedExceptions[1])
       for (exception in observedExceptions) {
@@ -941,20 +943,22 @@ class RequestBodyConverterTest {
           }
         }
       }
-    val provider = createProvider(requestBody)
+    val writer = createWriter(requestBody)
     val firstSink = TestUploadDataSink()
-    provider.read(firstSink, ByteBuffer.allocateDirect(8 * 1024))
-    val firstRead = events.take() as Event.UploadRead
+    uploadDataProvider.read(firstSink, ByteBuffer.allocateDirect(8 * 1024))
+    val firstRead = eventQueue.takeUninterruptibly() as Event.UploadRead
 
     val cancelEnqueued = executor.submit {
       assertThat(firstChunkComplete.await(5, SECONDS)).isTrue()
       assertThat(firstSink.waitForCallback()).isFalse()
-      events.add(Event.Canceled)
+      enqueueEvent(Event.Canceled)
     }
 
-    val error = assertThrows(OutOfMemoryError::class.java) { provider.handleUploadEvent(firstRead) }
+    val error = assertThrows(OutOfMemoryError::class.java) { writer.handleUploadEvent(firstRead) }
     assertThat(error).hasMessageThat().isEqualTo("OOM in finally")
     cancelEnqueued.get()
+    assertThat(eventQueue.finished).isTrue()
+    assertThat(eventQueue.canceled).isTrue()
   }
 
   @Test
@@ -969,9 +973,9 @@ class RequestBodyConverterTest {
           sink.use { throw FileNotFoundException("missing.bin") }
         }
       }
-    val provider = createProvider(requestBody)
+    val writer = createWriter(requestBody)
 
-    val exception = assertThrows(FileNotFoundException::class.java) { readAll(provider) }
+    val exception = assertThrows(FileNotFoundException::class.java) { readAll(writer) }
     assertThat(exception).hasMessageThat().isEqualTo("missing.bin")
   }
 
@@ -987,17 +991,17 @@ class RequestBodyConverterTest {
           sink.use {
             // Commits 0-byte chunked body via onReadSucceeded(true).
           }
-          events.add(Event.ResponseStarted(TestResponseInfo(200)))
+          enqueueEvent(Event.ResponseStarted(TestResponseInfo(200)))
           throw FileNotFoundException("Corrupt input trailer")
         }
       }
-    val provider = createProvider(requestBody)
+    val writer = createWriter(requestBody)
     val firstSink = TestUploadDataSink()
-    provider.read(firstSink, ByteBuffer.allocateDirect(8192))
-    val firstRead = events.take() as Event.UploadRead
+    uploadDataProvider.read(firstSink, ByteBuffer.allocateDirect(8192))
+    val firstRead = eventQueue.takeUninterruptibly() as Event.UploadRead
 
     val thrown =
-      assertThrows(FileNotFoundException::class.java) { provider.handleUploadEvent(firstRead) }
+      assertThrows(FileNotFoundException::class.java) { writer.handleUploadEvent(firstRead) }
     assertThat(thrown).hasMessageThat().isEqualTo("Corrupt input trailer")
     assertThat(firstSink.waitForCallback()).isTrue()
   }
@@ -1032,8 +1036,8 @@ class RequestBodyConverterTest {
           }
         }
       }
-    val overflowProvider = createProvider(overflowBody)
-    val overflowError = assertThrows(IOException::class.java) { readAll(overflowProvider) }
+    val overflowWriter = createWriter(overflowBody)
+    val overflowError = assertThrows(IOException::class.java) { readAll(overflowWriter) }
     assertThat(overflowError).hasMessageThat().contains("Expected 4 bytes")
 
     // 2. Early-response abort inside Java try-with-resources style OutputStream close
@@ -1065,13 +1069,13 @@ class RequestBodyConverterTest {
           }
         }
       }
-    val abortProvider = createProvider(abortBody)
+    val abortWriter = createWriter(abortBody)
     val firstSink = TestUploadDataSink()
-    abortProvider.read(firstSink, ByteBuffer.allocateDirect(8 * 1024))
-    val firstRead = events.take() as Event.UploadRead
-    events.add(earlyResponse)
+    uploadDataProvider.read(firstSink, ByteBuffer.allocateDirect(8 * 1024))
+    val firstRead = eventQueue.takeUninterruptibly() as Event.UploadRead
+    enqueueEvent(earlyResponse)
 
-    assertThat(abortProvider.handleUploadEvent(firstRead)).isSameInstanceAs(earlyResponse)
+    assertThat(abortWriter.handleUploadEvent(firstRead)).isEqualTo(earlyResponse)
     assertThat(firstSink.isDone()).isFalse()
   }
 
@@ -1092,9 +1096,9 @@ class RequestBodyConverterTest {
           }
         }
       }
-    val provider = createProvider(requestBody)
+    val writer = createWriter(requestBody)
 
-    val exception = assertThrows(IOException::class.java) { readAll(provider) }
+    val exception = assertThrows(IOException::class.java) { readAll(writer) }
     assertThat(exception).hasMessageThat().contains("The source has been exhausted")
   }
 
@@ -1117,9 +1121,9 @@ class RequestBodyConverterTest {
           }
         }
       }
-    val provider = createProvider(requestBody)
+    val writer = createWriter(requestBody)
 
-    val exception = assertThrows(IOException::class.java) { readAll(provider) }
+    val exception = assertThrows(IOException::class.java) { readAll(writer) }
     assertThat(exception).hasMessageThat().contains("Expected 8191 bytes but got at least 16384")
     assertThat(capturedBufferedSink!!.isOpen).isFalse()
   }
@@ -1145,9 +1149,9 @@ class RequestBodyConverterTest {
           } catch (_: IOException) {}
         }
       }
-    val provider = createProvider(requestBody)
+    val writer = createWriter(requestBody)
 
-    val exception = assertThrows(IOException::class.java) { readAll(provider) }
+    val exception = assertThrows(IOException::class.java) { readAll(writer) }
     assertThat(exception).hasMessageThat().contains("Expected 8191 bytes but got at least 16384")
   }
 
@@ -1168,12 +1172,12 @@ class RequestBodyConverterTest {
           sink.flush()
         }
       }
-    val provider = createProvider(requestBody, writeTimeoutMillis = 60_000)
+    val writer = createWriter(requestBody, writeTimeoutMillis = 60_000)
     val firstSink = TestUploadDataSink()
-    provider.read(firstSink, ByteBuffer.allocateDirect(8192))
-    val firstRead = events.take() as Event.UploadRead
+    uploadDataProvider.read(firstSink, ByteBuffer.allocateDirect(8192))
+    val firstRead = eventQueue.takeUninterruptibly() as Event.UploadRead
 
-    val exception = assertThrows(IOException::class.java) { provider.handleUploadEvent(firstRead) }
+    val exception = assertThrows(IOException::class.java) { writer.handleUploadEvent(firstRead) }
     assertThat(exception).hasMessageThat().contains("Expected 16383 bytes but got at least 16384")
     assertThat(firstSink.waitForCallback()).isFalse()
   }
@@ -1193,12 +1197,12 @@ class RequestBodyConverterTest {
           throw IOException("Post-close failure")
         }
       }
-    val provider = createProvider(requestBody)
+    val writer = createWriter(requestBody)
     val firstSink = TestUploadDataSink()
-    provider.read(firstSink, ByteBuffer.allocateDirect(8192))
-    val firstRead = events.take() as Event.UploadRead
+    uploadDataProvider.read(firstSink, ByteBuffer.allocateDirect(8192))
+    val firstRead = eventQueue.takeUninterruptibly() as Event.UploadRead
 
-    val thrown = assertThrows(IOException::class.java) { provider.handleUploadEvent(firstRead) }
+    val thrown = assertThrows(IOException::class.java) { writer.handleUploadEvent(firstRead) }
     assertThat(thrown).hasMessageThat().isEqualTo("Post-close failure")
     assertThat(firstSink.waitForCallback()).isFalse()
   }
@@ -1220,14 +1224,14 @@ class RequestBodyConverterTest {
           throw FileNotFoundException("Disk read failure with buffered bytes")
         }
       }
-    val provider1 = createProvider(body1, writeTimeoutMillis = 60_000)
+    val writer1 = createWriter(body1, writeTimeoutMillis = 60_000)
     val firstSink1 = TestUploadDataSink()
     val firstBuffer1 = ByteBuffer.allocateDirect(8 * 1024)
-    provider1.read(firstSink1, firstBuffer1)
-    val firstRead1 = events.take() as Event.UploadRead
+    uploadDataProvider.read(firstSink1, firstBuffer1)
+    val firstRead1 = eventQueue.takeUninterruptibly() as Event.UploadRead
 
     val thrown1 =
-      assertThrows(FileNotFoundException::class.java) { provider1.handleUploadEvent(firstRead1) }
+      assertThrows(FileNotFoundException::class.java) { writer1.handleUploadEvent(firstRead1) }
     assertThat(thrown1).hasMessageThat().isEqualTo("Disk read failure with buffered bytes")
     assertThat(thrown1.suppressed).isEmpty()
     assertThat(capturedBufferedSink1!!.isOpen).isFalse()
@@ -1251,13 +1255,13 @@ class RequestBodyConverterTest {
           throw FileNotFoundException("Disk read failure between chunks")
         }
       }
-    val provider2 = createProvider(body2, writeTimeoutMillis = 60_000)
+    val writer2 = createWriter(body2, writeTimeoutMillis = 60_000)
     val firstSink2 = TestUploadDataSink()
-    provider2.read(firstSink2, ByteBuffer.allocateDirect(8 * 1024))
-    val firstRead2 = events.take() as Event.UploadRead
+    uploadDataProvider.read(firstSink2, ByteBuffer.allocateDirect(8 * 1024))
+    val firstRead2 = eventQueue.takeUninterruptibly() as Event.UploadRead
 
     val thrown2 =
-      assertThrows(FileNotFoundException::class.java) { provider2.handleUploadEvent(firstRead2) }
+      assertThrows(FileNotFoundException::class.java) { writer2.handleUploadEvent(firstRead2) }
     assertThat(thrown2).hasMessageThat().isEqualTo("Disk read failure between chunks")
     assertThat(thrown2.suppressed).isEmpty()
     assertThat(capturedBufferedSink2!!.isOpen).isFalse()
@@ -1279,7 +1283,7 @@ class RequestBodyConverterTest {
           sink.close()
         }
       }
-    assertThat(readAll(createProvider(multiCloseBody))).isEqualTo(content)
+    assertThat(readAll(createWriter(multiCloseBody))).isEqualTo(content)
 
     val writeAfterCloseBody =
       object : RequestBody() {
@@ -1294,45 +1298,61 @@ class RequestBodyConverterTest {
         }
       }
     val writeAfterCloseError =
-      assertThrows(IllegalStateException::class.java) {
-        readAll(createProvider(writeAfterCloseBody))
-      }
+      assertThrows(IllegalStateException::class.java) { readAll(createWriter(writeAfterCloseBody)) }
     assertThat(writeAfterCloseError).hasMessageThat().isEqualTo("closed")
   }
 
   @Test
-  fun testContentLength_notCalledByProvider() {
+  fun testContentLength_notCalledByWriterOrProvider() {
     val content = TestUtils.generateRandomBytesArray(1024)
     val requestBody =
       object : RequestBody() {
         override fun contentType(): MediaType? = null
 
         override fun contentLength(): Long =
-          throw AssertionError("contentLength() should not be called by RequestBodyConverter")
+          throw AssertionError("contentLength() should not be called by RequestBodyWriter")
 
         override fun writeTo(sink: BufferedSink) {
           sink.write(content)
         }
       }
-    val provider = RequestBodyConverter(requestBody, content.size.toLong(), NO_TIMEOUT, events)
+    val writer = createWriter(requestBody, contentLength = content.size.toLong())
 
-    assertThat(readAll(provider)).isEqualTo(content)
+    assertThat(readAll(writer)).isEqualTo(content)
   }
 
-  private fun createProvider(
+  private fun createWriter(
     requestBody: RequestBody,
     writeTimeoutMillis: Long = NO_TIMEOUT,
-  ): RequestBodyConverter =
-    RequestBodyConverter(requestBody, requestBody.contentLength(), writeTimeoutMillis, events)
+    contentLength: Long = requestBody.contentLength(),
+  ): RequestBodyWriter {
+    uploadDataProvider = eventQueue.UploadDataProvider(contentLength)
+    return RequestBodyWriter(requestBody, contentLength, writeTimeoutMillis, eventQueue)
+  }
 
-  private fun rewind(provider: RequestBodyConverter) {
+  private fun enqueueEvent(event: Event) {
+    when (event) {
+      is Event.UploadRead -> uploadDataProvider.read(event.sink, event.buffer)
+      is Event.UploadRewind -> uploadDataProvider.rewind(event.sink)
+      is Event.ResponseStarted -> eventQueue.onResponseStarted(dummyUrlRequest, event.info)
+      is Event.RedirectReceived ->
+        eventQueue.onRedirectReceived(dummyUrlRequest, event.info, "https://example.com")
+      Event.ReadCompleted ->
+        eventQueue.onReadCompleted(dummyUrlRequest, TestResponseInfo(200), ByteBuffer.allocate(0))
+      Event.Succeeded -> eventQueue.onSucceeded(dummyUrlRequest, TestResponseInfo(200))
+      is Event.Failed -> eventQueue.onFailed(dummyUrlRequest, null, event.exception)
+      Event.Canceled -> eventQueue.onCanceled(dummyUrlRequest, null)
+    }
+  }
+
+  private fun rewind(writer: RequestBodyWriter) {
     val rewindFuture = executor.submit {
       val sink = TestUploadDataSink()
-      provider.rewind(sink)
+      uploadDataProvider.rewind(sink)
       sink.waitForRewindCallback()
     }
-    val event = events.take() as Event.UploadRewind
-    assertThat(provider.handleUploadEvent(event)).isNull()
+    val event = eventQueue.takeUninterruptibly() as Event.UploadRewind
+    assertThat(writer.handleUploadEvent(event)).isNull()
     try {
       rewindFuture.get()
     } catch (e: ExecutionException) {
@@ -1340,64 +1360,63 @@ class RequestBodyConverterTest {
     }
   }
 
-  private fun rewindAfterPartialRead(provider: RequestBodyConverter) {
+  private fun rewindAfterPartialRead(writer: RequestBodyWriter) {
     val cronetFuture = executor.submit {
       val readSink = TestUploadDataSink()
-      provider.read(readSink, ByteBuffer.allocateDirect(8 * 1024))
+      uploadDataProvider.read(readSink, ByteBuffer.allocateDirect(8 * 1024))
       assertThat(readSink.waitForCallback()).isFalse()
 
       val rewindSink = TestUploadDataSink()
-      provider.rewind(rewindSink)
+      uploadDataProvider.rewind(rewindSink)
       rewindSink.waitForRewindCallback()
     }
 
-    val firstRead = events.take() as Event.UploadRead
-    val abortEvent = provider.handleUploadEvent(firstRead)
+    val firstRead = eventQueue.takeUninterruptibly() as Event.UploadRead
+    val abortEvent = writer.handleUploadEvent(firstRead)
     assertThat(abortEvent).isInstanceOf(Event.UploadRewind::class.java)
-    assertThat(provider.handleUploadEvent(abortEvent as Event.UploadRewind)).isNull()
+    assertThat(writer.handleUploadEvent(abortEvent as Event.UploadRewind)).isNull()
     cronetFuture.get()
   }
 
   /**
    * Simulates Cronet reading the entire body on [executor] while the calling thread drives
-   * [RequestBodyConverter.handleUploadEvent].
+   * [RequestBodyWriter.handleUploadEvent].
    */
-  private fun readAll(provider: RequestBodyConverter): ByteArray {
+  private fun readAll(writer: RequestBodyWriter): ByteArray {
     val canceled = CompletableFuture<Boolean>()
     val cronetFuture =
       executor.submit<ByteArray> {
-        val bytes = cronetReadLoop(provider, canceled)
-        events.add(Event.Succeeded)
+        val bytes = cronetReadLoop(uploadDataProvider, canceled)
+        enqueueEvent(Event.Succeeded)
         bytes
       }
     try {
       var nextEvent: Event? = null
       while (true) {
-        val event = nextEvent ?: events.take()
+        val event = nextEvent ?: eventQueue.takeUninterruptibly()
         nextEvent = null
         when (event) {
-          is Event.Upload -> nextEvent = provider.handleUploadEvent(event)
+          is Event.Upload -> nextEvent = writer.handleUploadEvent(event)
           is Event.Succeeded,
           is Event.Failed,
           is Event.Canceled -> {
-            provider.onTerminalEvent()
+            writer.onTerminalEvent()
             break
           }
           else -> break
         }
       }
     } catch (t: Throwable) {
-      // Mirrors waitForResponseHeaders() calling urlRequest.cancel() and draining on upload
-      // failure.
+      // Mirrors execute() calling urlRequest.cancel() and draining on upload failure.
       canceled.completeExceptionally(CancellationException("Request canceled"))
       try {
         cronetFuture.get()
       } catch (_: ExecutionException) {}
       while (true) {
-        val queued = events.poll() ?: break
-        if (queued is Event.Upload) provider.setActiveUploadEvent(queued)
+        val queued = eventQueue.poll() ?: break
+        if (queued is Event.Upload) writer.setActiveUploadEvent(queued)
       }
-      provider.onTerminalEvent()
+      writer.onTerminalEvent()
       throw t
     }
     return try {
@@ -1507,6 +1526,8 @@ class RequestBodyConverterTest {
   companion object {
     private const val KB_56 = 56 * 1024
     private const val NO_TIMEOUT = 0L
+
+    private val dummyUrlRequest: UrlRequest = mock(UrlRequest::class.java)
 
     /** Reads the entire body from the given [UploadDataProvider] and returns it as a byte array. */
     private fun cronetReadLoop(

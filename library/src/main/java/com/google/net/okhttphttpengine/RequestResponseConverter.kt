@@ -43,13 +43,14 @@ internal class RequestResponseConverter(private val cronetEngine: HttpEngine) {
       throw IOException("Canceled")
     }
 
-    val callback = OkHttpBridgeRequestCallback(readTimeoutMillis.toLong())
+    val eventQueue = CallbackEventQueue()
 
-    // The OkHttp request callback methods are lightweight, the heavy lifting is done by OkHttp /
-    // app owned threads. Use a direct executor to avoid extra thread hops.
+    // The CallbackEventQueue methods are lightweight and only enqueue events onto the queue; the
+    // heavy lifting is done by OkHttp / app owned threads. Use a direct executor to avoid extra
+    // thread hops.
     val builder =
       cronetEngine
-        .newUrlRequestBuilder(okHttpRequest.url.toString(), DIRECT_EXECUTOR, callback)
+        .newUrlRequestBuilder(okHttpRequest.url.toString(), DIRECT_EXECUTOR, eventQueue)
         .setDirectExecutorAllowed(true)
 
     builder.setHttpMethod(okHttpRequest.method)
@@ -58,6 +59,7 @@ internal class RequestResponseConverter(private val cronetEngine: HttpEngine) {
       builder.addHeader(okHttpRequest.headers.name(i), okHttpRequest.headers.value(i))
     }
 
+    var requestBodyWriter: RequestBodyWriter? = null
     val body = okHttpRequest.body
     if (body != null) {
       val contentLength = body.contentLength()
@@ -85,13 +87,12 @@ internal class RequestResponseConverter(private val cronetEngine: HttpEngine) {
           builder.addHeader(CONTENT_TYPE_HEADER_NAME, CONTENT_TYPE_HEADER_DEFAULT_VALUE)
         }
 
-        // RequestBodyConverter methods are lightweight and only enqueue events onto the callback's
-        // queue, while the actual RequestBody reading runs on the caller's thread. Use a direct
-        // executor to avoid extra thread hops.
-        builder.setUploadDataProvider(
-          callback.attachRequestBody(body, contentLength, writeTimeoutMillis.toLong()),
-          DIRECT_EXECUTOR,
-        )
+        // UploadDataProvider methods are lightweight and only enqueue events onto eventQueue, while
+        // the actual RequestBody reading runs on the caller's thread. Use a direct executor to
+        // avoid extra thread hops.
+        builder.setUploadDataProvider(eventQueue.UploadDataProvider(contentLength), DIRECT_EXECUTOR)
+        requestBodyWriter =
+          RequestBodyWriter(body, contentLength, writeTimeoutMillis.toLong(), eventQueue)
       }
     }
 
@@ -119,7 +120,8 @@ internal class RequestResponseConverter(private val cronetEngine: HttpEngine) {
     if (call.isCanceled()) {
       urlRequest.cancel()
     }
-    val (responseInfo, bodySource) = callback.waitForResponseHeaders(urlRequest)
+    val (responseInfo, bodySource) =
+      RequestRunner(urlRequest, readTimeoutMillis.toLong(), eventQueue, requestBodyWriter).execute()
     return ResponseConverter.toResponse(okHttpRequest, responseInfo, bodySource)
   }
 
