@@ -35,7 +35,7 @@ To use this library, add the Cronet interceptor to your `OkHttpClient`.
 CronetEngine engine = new CronetEngine.Builder(context).build();
 
 OkHttpClient client = new OkHttpClient.Builder()
-   .addInterceptor(CronetInterceptor.newBuilder(engine).build())
+   .addInterceptor(HttpEngineInterceptor.newBuilder(engine).build())
    .build();
 ```
 

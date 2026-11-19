@@ -27,7 +27,7 @@ import android.widget.TextView
 import android.widget.Toast
 import com.google.common.base.Stopwatch
 import com.google.common.base.Ticker
-import com.google.net.okhttphttpengine.CronetInterceptor
+import com.google.net.okhttphttpengine.HttpEngineInterceptor
 import java.io.IOException
 import java.util.concurrent.TimeUnit.MILLISECONDS
 import java.util.concurrent.atomic.AtomicBoolean
@@ -122,10 +122,10 @@ class OkHttpActivity : Activity() {
       val httpEngine = HttpEngine.Builder(context).build()
 
       // Initialize the HttpEngine transport for OkHttp
-      val cronetInterceptor = CronetInterceptor.newBuilder(httpEngine).build()
+      val httpEngineInterceptor = HttpEngineInterceptor.newBuilder(httpEngine).build()
 
       // Initialize the OkHttp client with the HttpEngine transport
-      return OkHttpClient.Builder().addInterceptor(cronetInterceptor).build()
+      return OkHttpClient.Builder().addInterceptor(httpEngineInterceptor).build()
     }
   }
 }

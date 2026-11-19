@@ -61,16 +61,16 @@ import org.junit.Test
 import org.junit.runner.RunWith
 
 @RunWith(AndroidJUnit4::class)
-class CronetInterceptorEndToEndTest {
+class HttpEngineInterceptorEndToEndTest {
 
   @get:Rule val server = MockWebServer()
   @get:Rule val engineRule = CronetEngineTestAppRule()
 
-  private lateinit var underTest: CronetInterceptor
+  private lateinit var underTest: HttpEngineInterceptor
 
   @Before
   fun setUp() {
-    underTest = CronetInterceptor.newBuilder(engineRule.engine).build()
+    underTest = HttpEngineInterceptor.newBuilder(engineRule.engine).build()
   }
 
   @Test
@@ -866,7 +866,7 @@ class CronetInterceptorEndToEndTest {
     private fun assertEchoRequest(
       request: Request,
       expectedBody: ByteArray,
-      interceptorUnderTest: CronetInterceptor,
+      interceptorUnderTest: HttpEngineInterceptor,
     ) {
       val client = OkHttpClient.Builder().addInterceptor(interceptorUnderTest).build()
       client.newCall(request).execute().use { response ->

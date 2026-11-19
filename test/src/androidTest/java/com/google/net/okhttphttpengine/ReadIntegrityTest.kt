@@ -48,7 +48,7 @@ class ReadIntegrityTest {
   fun testReadIntegrity() {
     val callFactory =
       OkHttpClient.Builder()
-        .addInterceptor(CronetInterceptor.newBuilder(cronetEngineRule.engine).build())
+        .addInterceptor(HttpEngineInterceptor.newBuilder(cronetEngineRule.engine).build())
         .build()
 
     val expectedResponseBody = TestUtils.generateRandomBytes(responseSizeBytes)

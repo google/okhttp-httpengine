@@ -35,7 +35,7 @@ import okhttp3.Response
  * 2. Some response fields are not being populated due to mismatches between Cronet's and OkHttp's
  *    architecture.
  */
-class CronetInterceptor private constructor(private val converter: RequestResponseConverter) :
+class HttpEngineInterceptor private constructor(private val converter: RequestResponseConverter) :
   Interceptor {
 
   @Throws(IOException::class)
@@ -51,14 +51,15 @@ class CronetInterceptor private constructor(private val converter: RequestRespon
       }
     }
 
-  /** A builder for [CronetInterceptor]. */
+  /** A builder for [HttpEngineInterceptor]. */
   class Builder internal constructor(private val cronetEngine: HttpEngine) {
     /** Builds the interceptor. The same builder can be used to build multiple interceptors. */
-    fun build(): CronetInterceptor = CronetInterceptor(RequestResponseConverter(cronetEngine))
+    fun build(): HttpEngineInterceptor =
+      HttpEngineInterceptor(RequestResponseConverter(cronetEngine))
   }
 
   companion object {
-    /** Creates a [CronetInterceptor] builder. */
+    /** Creates a [HttpEngineInterceptor] builder. */
     fun newBuilder(cronetEngine: HttpEngine): Builder = Builder(cronetEngine)
   }
 }

@@ -132,12 +132,12 @@ class LargeReadBenchmarkTest {
   }
 
   @Test
-  fun testCronetInterceptor() {
+  fun testHttpEngineInterceptor() {
     val callFactory =
       OkHttpClient.Builder()
-        .addInterceptor(CronetInterceptor.newBuilder(cronetEngineRule.engine).build())
+        .addInterceptor(HttpEngineInterceptor.newBuilder(cronetEngineRule.engine).build())
         .build()
-    runAndMeasure("CronetInterceptor", callFactory)
+    runAndMeasure("HttpEngineInterceptor", callFactory)
   }
 
   @Test

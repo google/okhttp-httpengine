@@ -25,24 +25,24 @@ import org.junit.Rule
 import org.junit.runner.RunWith
 
 @RunWith(AndroidJUnit4::class)
-class CronetInterceptorCallTest : CallTest() {
+class HttpEngineInterceptorCallTest : CallTest() {
 
   @get:Rule val engineRule = CronetEngineTestAppRule()
 
   override fun createUnderTest(): OkHttpClient =
     OkHttpClient.Builder()
-      .addInterceptor(CronetInterceptor.newBuilder(engineRule.engine).build())
+      .addInterceptor(HttpEngineInterceptor.newBuilder(engineRule.engine).build())
       .build()
 
   override fun createUnderTestWithReadTimeout(timeoutMillis: Int): OkHttpClient =
     OkHttpClient.Builder()
       .readTimeout(timeoutMillis.toLong(), MILLISECONDS)
-      .addInterceptor(CronetInterceptor.newBuilder(engineRule.engine).build())
+      .addInterceptor(HttpEngineInterceptor.newBuilder(engineRule.engine).build())
       .build()
 
   override fun createUnderTestWithCallTimeout(timeoutMillis: Int): OkHttpClient =
     OkHttpClient.Builder()
       .callTimeout(timeoutMillis.toLong(), MILLISECONDS)
-      .addInterceptor(CronetInterceptor.newBuilder(engineRule.engine).build())
+      .addInterceptor(HttpEngineInterceptor.newBuilder(engineRule.engine).build())
       .build()
 }
