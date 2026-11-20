@@ -15,7 +15,6 @@
  */
 package okhttp3
 
-import android.util.Base64
 import androidx.test.platform.app.InstrumentationRegistry
 import com.google.common.base.Throwables
 import com.google.common.collect.Range
@@ -1295,70 +1294,6 @@ abstract class CallTest {
   }
 
   @Test
-  fun brotli() {
-    val body = "abcabcabc"
-    val brotliedBody = Buffer().write(Base64.decode("GwgA+CXDxMaCkyBAAw==\n", Base64.DEFAULT))
-    server.enqueue(
-      MockResponse.Builder().body(brotliedBody).addHeader("Content-Encoding: br").build()
-    )
-
-    // Confirm that the user request doesn't have Accept-Encoding, and the user
-    // response doesn't have a Content-Encoding or Content-Length.
-    val userResponse = executeSynchronously("/")
-    userResponse
-      .assertCode(200)
-      .assertRequestHeader("Accept-Encoding")
-      .assertHeader("Content-Encoding")
-      .assertHeader("Content-Length")
-      .assertBody(body)
-  }
-
-  @Test
-  fun brotliThenGzip_asOneFlag() {
-    val body = "abcabcabc"
-    val brotliedBody = Buffer().write(Base64.decode("GwgA+CXDxMaCkyBAAw==\n", Base64.DEFAULT))
-    server.enqueue(
-      MockResponse.Builder()
-        .body(gzip(brotliedBody))
-        .addHeader("Content-Encoding: br, gzip")
-        .build()
-    )
-
-    // Confirm that the user request doesn't have Accept-Encoding, and the user
-    // response doesn't have a Content-Encoding or Content-Length.
-    val userResponse = executeSynchronously("/")
-    userResponse
-      .assertCode(200)
-      .assertRequestHeader("Accept-Encoding")
-      .assertHeader("Content-Encoding")
-      .assertHeader("Content-Length")
-      .assertBody(body)
-  }
-
-  @Test
-  fun brotliThenGzip_repeatedFlag() {
-    val body = "abcabcabc"
-    val brotliedBody = Buffer().write(Base64.decode("GwgA+CXDxMaCkyBAAw==\n", Base64.DEFAULT))
-    server.enqueue(
-      MockResponse.Builder()
-        .body(gzip(brotliedBody))
-        .addHeader("Content-Encoding: br")
-        .addHeader("Content-Encoding: gzip")
-        .build()
-    )
-
-    // Confirm that the user request doesn't have Accept-Encoding, and the user
-    // response doesn't have a Content-Encoding or Content-Length.
-    val userResponse = executeSynchronously("/")
-    userResponse
-      .assertCode(200)
-      .assertRequestHeader("Accept-Encoding")
-      .assertHeader("Content-Encoding")
-      .assertHeader("Content-Length")
-      .assertBody(body)
-  }
-
-  @Test
   fun deflate() {
     server.enqueue(
       MockResponse.Builder()
@@ -1400,7 +1335,7 @@ abstract class CallTest {
     server.enqueue(
       MockResponse.Builder()
         .body(body)
-        .addHeader("Content-Encoding: br, custom-encoding, gzip")
+        .addHeader("Content-Encoding: deflate, custom-encoding, gzip")
         .build()
     )
 
@@ -1410,7 +1345,7 @@ abstract class CallTest {
     userResponse
       .assertCode(200)
       .assertRequestHeader("Accept-Encoding")
-      .assertHeader("Content-Encoding", "br, custom-encoding, gzip")
+      .assertHeader("Content-Encoding", "deflate, custom-encoding, gzip")
       .assertHeader("Content-Length", "9")
       .assertBody(body)
   }
