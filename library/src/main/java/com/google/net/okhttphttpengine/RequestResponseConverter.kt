@@ -25,12 +25,12 @@ import okhttp3.EventListener
 import okhttp3.Request
 import okhttp3.Response
 
-/** Converts OkHttp requests to Cronet requests and executes them. */
-internal class RequestResponseConverter(private val cronetEngine: HttpEngine) {
+/** Converts OkHttp requests to HttpEngine requests and executes them. */
+internal class RequestResponseConverter(private val httpEngine: HttpEngine) {
   /**
-   * Converts OkHttp's [Request] to a corresponding Cronet `UrlRequest`, starts it on [call], drives
-   * any request body upload on the calling thread, and blocks until the OkHttp [Response] headers
-   * are available.
+   * Converts OkHttp's [Request] to a corresponding HttpEngine `UrlRequest`, starts it on [call],
+   * drives any request body upload on the calling thread, and blocks until the OkHttp [Response]
+   * headers are available.
    */
   @Throws(IOException::class)
   fun convert(
@@ -49,7 +49,7 @@ internal class RequestResponseConverter(private val cronetEngine: HttpEngine) {
     // heavy lifting is done by OkHttp / app owned threads. Use a direct executor to avoid extra
     // thread hops.
     val builder =
-      cronetEngine
+      httpEngine
         .newUrlRequestBuilder(okHttpRequest.url.toString(), DIRECT_EXECUTOR, eventQueue)
         .setDirectExecutorAllowed(true)
 
@@ -74,13 +74,13 @@ internal class RequestResponseConverter(private val cronetEngine: HttpEngine) {
       }
 
       if (contentLength != 0L) {
-        // If UploadDataProvider is set, Cronet requires a non-empty Content-Type header.
+        // If UploadDataProvider is set, HttpEngine requires a non-empty Content-Type header.
         val contentTypeHeader = okHttpRequest.header(CONTENT_TYPE_HEADER_NAME)
         if (contentType == null && contentTypeHeader.isNullOrBlank()) {
           Log.w(
             TAG,
-            "Cronet OkHttp transport was passed a request body with a missing or empty" +
-              " Content-Type header. This is not supported by Cronet. Content-Type has been" +
+            "HttpEngine OkHttp transport was passed a request body with a missing or empty" +
+              " Content-Type header. This is not supported by HttpEngine. Content-Type has been" +
               " overridden to \"$CONTENT_TYPE_HEADER_DEFAULT_VALUE\"",
             Exception(),
           )
@@ -130,6 +130,6 @@ internal class RequestResponseConverter(private val cronetEngine: HttpEngine) {
     private const val CONTENT_LENGTH_HEADER_NAME = "Content-Length"
     private const val CONTENT_TYPE_HEADER_NAME = "Content-Type"
     private const val CONTENT_TYPE_HEADER_DEFAULT_VALUE = "application/octet-stream"
-    private const val TAG = "CronetTransportForOkHttp"
+    private const val TAG = "HttpEngineTransportForOkHttp"
   }
 }

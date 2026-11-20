@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-package com.google.samples.cronet.okhttptransport
+package com.google.samples.httpengine.okhttptransport
 
 import android.annotation.SuppressLint
 import android.app.Activity
@@ -101,7 +101,7 @@ class OkHttpActivity : Activity() {
       try {
         // Trigger lazy initialization of the OkHttp client.
         val unused = okHttpClient.toString()
-        "Successfully initialized Cronet transport"
+        "Successfully initialized HttpEngine transport"
       } catch (exception: Exception) {
         "An error has occurred: ${exception.message}"
       }

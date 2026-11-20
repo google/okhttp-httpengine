@@ -21,7 +21,7 @@ import android.util.Log
 import androidx.test.filters.SdkSuppress
 import androidx.test.platform.app.InstrumentationRegistry
 import com.google.common.truth.Truth.assertThat
-import com.google.net.cronet.testing.CronetEngineTestAppRule
+import com.google.net.okhttphttpengine.testing.HttpEngineTestAppRule
 import java.security.KeyFactory
 import java.security.KeyPair
 import java.security.cert.CertificateFactory
@@ -68,7 +68,7 @@ import org.junit.runners.Parameterized.Parameters
  * iteration. The benchmark is run with 5 warmup iterations and 10 test iterations.
  *
  * At the time of writing, this benchmark was used to measure the performance impact of changing
- * bridge buffer when reading the response body from Cronet, see
+ * bridge buffer when reading the response body from HttpEngine, see
  * [google/cronet-transport-for-okhttp#47](https://github.com/google/cronet-transport-for-okhttp/issues/47).
  *
  * This benchmark must be run on API 33+ devices because it uses [Thread.onSpinWait].
@@ -81,7 +81,7 @@ class LargeReadBenchmarkTest {
 
   @get:Rule val server = MockWebServer()
 
-  @get:Rule val cronetEngineRule = CronetEngineTestAppRule()
+  @get:Rule val httpEngineRule = HttpEngineTestAppRule()
 
   @JvmField @Parameter(0) var iterationName: String = ""
 
@@ -135,7 +135,7 @@ class LargeReadBenchmarkTest {
   fun testHttpEngineInterceptor() {
     val callFactory =
       OkHttpClient.Builder()
-        .addInterceptor(HttpEngineInterceptor.newBuilder(cronetEngineRule.engine).build())
+        .addInterceptor(HttpEngineInterceptor.newBuilder(httpEngineRule.engine).build())
         .build()
     runAndMeasure("HttpEngineInterceptor", callFactory)
   }

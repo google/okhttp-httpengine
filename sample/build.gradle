@@ -15,7 +15,7 @@
 apply plugin: 'com.android.application'
 
 android {
-  namespace 'com.google.samples.cronet.okhttptransport'
+  namespace 'com.google.samples.httpengine.okhttptransport'
   compileSdk 37
 
   defaultConfig {

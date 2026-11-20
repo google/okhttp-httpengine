@@ -19,7 +19,7 @@ package com.google.net.okhttphttpengine
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.google.common.truth.Truth.assertThat
-import com.google.net.cronet.testing.CronetEngineTestAppRule
+import com.google.net.okhttphttpengine.testing.HttpEngineTestAppRule
 import java.io.FileNotFoundException
 import java.io.IOException
 import java.nio.charset.StandardCharsets.UTF_8
@@ -64,7 +64,7 @@ import org.junit.runner.RunWith
 class HttpEngineInterceptorEndToEndTest {
 
   @get:Rule val server = MockWebServer()
-  @get:Rule val engineRule = CronetEngineTestAppRule()
+  @get:Rule val engineRule = HttpEngineTestAppRule()
 
   private lateinit var underTest: HttpEngineInterceptor
 
@@ -400,10 +400,11 @@ class HttpEngineInterceptorEndToEndTest {
         override fun contentLength(): Long = 128 * 1024L
 
         override fun writeTo(sink: BufferedSink) {
-          // Each 16 KiB write fills one Cronet UploadDataProvider.read() buffer and commits it via
-          // onReadSucceeded(false), leaving activeRead == null. After 4 writes (64 KiB), the
+          // Each 16 KiB write fills one HttpEngine UploadDataProvider.read() buffer and commits it
+          // via onReadSucceeded(false), leaving activeRead == null. After 4 writes (64 KiB), the
           // HTTP/2 stream's 65,535-byte flow-control send window is full (since the server does
-          // not read the request body), so Cronet does not issue a 5th UploadDataProvider.read().
+          // not read the request body), so HttpEngine does not issue a 5th
+          // UploadDataProvider.read().
           repeat(4) {
             sink.write(ByteArray(16 * 1024))
             sink.flush()
@@ -473,12 +474,12 @@ class HttpEngineInterceptorEndToEndTest {
         override fun contentLength(): Long = 64 * 1024L
 
         override fun writeTo(sink: BufferedSink) {
-          // Entering writeTo() means Cronet has called the first UploadDataProvider.read() and
+          // Entering writeTo() means HttpEngine has called the first UploadDataProvider.read() and
           // activeRead is currently held open (uncommitted) waiting for bytes.
           writeToEntered.countDown()
           assertThat(uploadDispatched.await(5, SECONDS)).isTrue()
           // Send a barrier request over the same HTTP/2 connection so that when it completes,
-          // Cronet has already received the earlier 413 response frames for /upload and invoked
+          // HttpEngine has already received the earlier 413 response frames for /upload and invoked
           // onResponseStarted() while the first upload read is still active.
           client.newCall(Request.Builder().url(server.url("/barrier")).build()).execute().use {
             assertThat(it.code).isEqualTo(200)
@@ -556,7 +557,7 @@ class HttpEngineInterceptorEndToEndTest {
     val request = Request.Builder().post(requestBody).url(server.url("/upload")).build()
 
     try {
-      assertThrows(CronetTimeoutException::class.java) { client.newCall(request).execute() }
+      assertThrows(HttpEngineTimeoutException::class.java) { client.newCall(request).execute() }
       assertThat(Thread.currentThread().isInterrupted).isFalse()
     } finally {
       releaseServer.countDown()

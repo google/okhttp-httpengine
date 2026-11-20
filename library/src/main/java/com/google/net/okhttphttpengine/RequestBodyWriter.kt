@@ -59,10 +59,11 @@ internal class RequestBodyWriter(
    *   [Event.UploadRewind], [Event.Failed], or [Event.Canceled]) so the caller can process it next.
    * @throws IOException if a client-side upload failure occurs during [Event.UploadRead] —
    *   specifically, if [RequestBody.writeTo] throws an [IOException], writes fewer or more bytes
-   *   than [contentLength], or waiting for Cronet's next read times out ([CronetTimeoutException])
-   *   — even if [RequestBody.writeTo] catches and swallows the sink's exception. Any other
-   *   [Throwable] thrown by [RequestBody.writeTo], [RequestBody.isOneShot], or the sink also
-   *   propagates directly (even if swallowed by [RequestBody.writeTo]).
+   *   than [contentLength], or waiting for HttpEngine's next read times out
+   *   ([HttpEngineTimeoutException]) — even if [RequestBody.writeTo] catches and swallows the
+   *   sink's exception. Any other [Throwable] thrown by [RequestBody.writeTo],
+   *   [RequestBody.isOneShot], or the sink also propagates directly (even if swallowed by
+   *   [RequestBody.writeTo]).
    */
   @Throws(IOException::class)
   fun handleUploadEvent(event: Event.Upload): Event? =
@@ -95,8 +96,9 @@ internal class RequestBodyWriter(
           // Assume the sink might be already closed, so flush() cannot be called.
 
           // If the sink is still Open, close it now to flush any bytes remaining in the buffer and
-          // signal Cronet that we're done writing the request body. Otherwise, Cronet will be stuck
-          // waiting for more data to come, which will never come. This will result in a timeout.
+          // signal HttpEngine that we're done writing the request body. Otherwise, HttpEngine will
+          // be stuck waiting for more data to come, which will never come. This will result in a
+          // timeout.
           if (sink.state is SinkState.Open) {
             bufferedSink.close()
           }
@@ -108,8 +110,8 @@ internal class RequestBodyWriter(
           sink.state = SinkState.BlackHole
         }
       }
-    } catch (_: InterruptedByCronetException) {
-      // The purpose of InterruptedByCronetException is to tell the user to stop
+    } catch (_: InterruptedByHttpEngineException) {
+      // The purpose of InterruptedByHttpEngineException is to tell the user to stop
       // writing when they call write() or close(). We don't want that exception
       // to bubble up as the request may not have failed; the user may still be
       // able to read the response, which may be a redirect or an HTTP error
@@ -122,7 +124,7 @@ internal class RequestBodyWriter(
       // will attempt to keep going with the upload instead, which is worse).
       //
       // Note if the user has not called close(), we call close() for them (see
-      // above) and swallow any InterruptedByCronetException that may be thrown from
+      // above) and swallow any InterruptedByHttpEngineException that may be thrown from
       // that implicit close() call. This means the user has no way to know that
       // the upload did not finish. This is probably fine because the server
       // will almost certainly reply with some kind of error (or redirect)
@@ -133,7 +135,7 @@ internal class RequestBodyWriter(
 
     return when (val state = finalState) {
       SinkState.Closed -> null
-      is SinkState.InterruptedByCronet -> state.event
+      is SinkState.InterruptedByHttpEngine -> state.event
       is SinkState.InterruptedByClient -> throw state.cause
       else -> error("Unexpected final sink state: $state")
     }
@@ -147,7 +149,7 @@ internal class RequestBodyWriter(
       rewind.sink.onRewindError(UnsupportedOperationException("Body is one-shot"))
     } else {
       // No need to do anything else here, because this method is only called after writeBody() is
-      // done already (either normally, or through an InterruptedByCronetException caused by the
+      // done already (either normally, or through an InterruptedByHttpEngineException caused by the
       // UploadRewind event). On the next UploadRead event, writeBody() will be called again and
       // will call RequestBody.writeTo() again, which is how rewinding works in OkHttp.
       rewind.sink.onRewindSucceeded()
@@ -161,7 +163,7 @@ internal class RequestBodyWriter(
    *
    * Unlike [handleUploadEvent], this method is intended for cancellation/draining paths where the
    * request is already terminating and user [RequestBody] methods must not be invoked, while
-   * Cronet's contract still requires any outstanding [UploadDataSink] to be answered before
+   * HttpEngine's contract still requires any outstanding [UploadDataSink] to be answered before
    * resources can be safely freed.
    */
   fun setActiveUploadEvent(event: Event.Upload) {
@@ -175,14 +177,14 @@ internal class RequestBodyWriter(
 
   /**
    * Fails any unanswered [Event.Upload] once the request has reached a terminal callback
-   * ([Event.Succeeded], [Event.Failed], or [Event.Canceled]) so Cronet can clean up the upload
+   * ([Event.Succeeded], [Event.Failed], or [Event.Canceled]) so HttpEngine can clean up the upload
    * stream.
    *
    * One may wonder why we do not simply call `onReadError` as soon as the sink enters
-   * `InterruptedByCronet`. The reason is because Cronet will (sadly) immediately fail the entire
-   * `UrlRequest` as soon as we call `onReadError`, which prevents the response from being read. To
-   * work around this limitation, we defer the error call until after we are completely done with
-   * the request, at which point it cannot do any harm.
+   * `InterruptedByHttpEngine`. The reason is because HttpEngine will (sadly) immediately fail the
+   * entire `UrlRequest` as soon as we call `onReadError`, which prevents the response from being
+   * read. To work around this limitation, we defer the error call until after we are completely
+   * done with the request, at which point it cannot do any harm.
    */
   fun onTerminalEvent() {
     val event = activeUploadEvent ?: return
@@ -205,8 +207,8 @@ internal class RequestBodyWriter(
    */
   private sealed interface SinkState {
     /**
-     * Initial state while [RequestBody.writeTo] is streaming bytes into Cronet [Event.UploadRead]
-     * buffers and the final chunk has not yet been committed.
+     * Initial state while [RequestBody.writeTo] is streaming bytes into HttpEngine
+     * [Event.UploadRead] buffers and the final chunk has not yet been committed.
      */
     data object Open : SinkState
 
@@ -225,25 +227,25 @@ internal class RequestBodyWriter(
     data object BlackHole : SinkState
 
     /**
-     * Cronet interrupted the upload before it finished: entered when
+     * HttpEngine interrupted the upload before it finished: entered when
      * [RequestBodySink.obtainActiveRead] dequeues a non-[Event.UploadRead] event from [eventQueue]
      * (such as an early server [Event.ResponseStarted], [Event.RedirectReceived],
      * [Event.UploadRewind], [Event.Failed], or [Event.Canceled]).
      *
      * Unlike [InterruptedByClient], no client-side upload error occurred: [obtainActiveRead] throws
-     * [InterruptedByCronetException] only to unwind `writeTo`, and [writeBody] catches
-     * [InterruptedByCronetException] and returns [event] to `execute` *without* cancelling
-     * `UrlRequest` so early HTTP responses, redirects, Rewinds, or Cronet request
+     * [InterruptedByHttpEngineException] only to unwind `writeTo`, and [writeBody] catches
+     * [InterruptedByHttpEngineException] and returns [event] to `execute` *without* cancelling
+     * `UrlRequest` so early HTTP responses, redirects, Rewinds, or HttpEngine request
      * failures/cancellations are processed normally by the caller's event loop.
      */
-    class InterruptedByCronet(val event: Event) : SinkState
+    class InterruptedByHttpEngine(val event: Event) : SinkState
 
     /**
      * Client-side upload error: entered when a [Sink] method throws any [Throwable] (other than
-     * [InterruptedByCronetException]), writes fewer or more bytes than [contentLength], or times
-     * out waiting for Cronet's next read ([CronetTimeoutException]).
+     * [InterruptedByHttpEngineException]), writes fewer or more bytes than [contentLength], or
+     * times out waiting for HttpEngine's next read ([HttpEngineTimeoutException]).
      *
-     * Client-side failures are not recoverable: if we report a read error to Cronet, it will
+     * Client-side failures are not recoverable: if we report a read error to HttpEngine, it will
      * immediately fail the entire request. Therefore, [writeBody] rethrows [cause] (even if
      * `writeTo` swallowed the sink's exception) so `execute` immediately cancels `UrlRequest` and
      * propagates [cause] to the caller.
@@ -260,8 +262,8 @@ internal class RequestBodyWriter(
         SinkState.Open ->
           try {
             block()
-          } catch (e: InterruptedByCronetException) {
-            state = SinkState.InterruptedByCronet(e.event)
+          } catch (e: InterruptedByHttpEngineException) {
+            state = SinkState.InterruptedByHttpEngine(e.event)
             throw e
           } catch (t: Throwable) {
             state = SinkState.InterruptedByClient(t)
@@ -269,7 +271,8 @@ internal class RequestBodyWriter(
           }
         SinkState.Closed -> error("closed")
         SinkState.BlackHole -> {}
-        is SinkState.InterruptedByCronet -> throw InterruptedByCronetException(current.event)
+        is SinkState.InterruptedByHttpEngine ->
+          throw InterruptedByHttpEngineException(current.event)
         is SinkState.InterruptedByClient ->
           throw IOException("Upload already failed", current.cause)
       }
@@ -337,13 +340,13 @@ internal class RequestBodyWriter(
       // Between obtainActiveRead() calls we run user code (i.e. [RequestBody.writeTo]); therefore,
       // a potentially unbounded amount of time could have elapsed since we last looked at the event
       // queue. During this time, it is quite possible that we may have received an UploadRead event
-      // from Cronet, followed by an interruption event. We could just let that interruption
+      // from HttpEngine, followed by an interruption event. We could just let that interruption
       // event sit in the queue until the next call to obtainActiveRead(), but if we do that we may
       // end up letting the user do pointless work on an upload that is actually aborted. So, as an
       // optimization, we check for this case now so that we can report the interruption sooner.
       // This also ensures that, if the interruption is received between the last chunk and close(),
       // close() will correctly report the interruption instead of pretending the upload succeeded.
-      eventQueue.poll()?.let { throw InterruptedByCronetException(it) }
+      eventQueue.poll()?.let { throw InterruptedByHttpEngineException(it) }
       return read
     }
 
@@ -359,14 +362,14 @@ internal class RequestBodyWriter(
       // response. We may want to revisit this if this difference in behavior causes breakage for
       // users.
       if (event !is Event.UploadRead) {
-        throw InterruptedByCronetException(event)
+        throw InterruptedByHttpEngineException(event)
       }
       setActiveUploadEvent(event)
       return event
     }
   }
 
-  private class InterruptedByCronetException(val event: Event) :
+  private class InterruptedByHttpEngineException(val event: Event) :
     IOException(
       when (event) {
         is Event.ResponseStarted ->

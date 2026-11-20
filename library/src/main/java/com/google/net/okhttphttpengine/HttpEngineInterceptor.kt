@@ -22,7 +22,7 @@ import okhttp3.Interceptor
 import okhttp3.Response
 
 /**
- * An OkHttp interceptor that redirects HTTP traffic to use Cronet instead of using the OkHttp
+ * An OkHttp interceptor that redirects HTTP traffic to use HttpEngine instead of using the OkHttp
  * network stack.
  *
  * The interceptor should be used as the last application interceptor to ensure that all other
@@ -32,8 +32,8 @@ import okhttp3.Response
  * there are some caveats to keep in mind:
  * 1. The entirety of OkHttp core is bypassed. This includes caching configuration and network
  *    interceptors.
- * 2. Some response fields are not being populated due to mismatches between Cronet's and OkHttp's
- *    architecture.
+ * 2. Some response fields are not being populated due to mismatches between HttpEngine's and
+ *    OkHttp's architecture.
  */
 class HttpEngineInterceptor private constructor(private val converter: RequestResponseConverter) :
   Interceptor {
@@ -52,14 +52,13 @@ class HttpEngineInterceptor private constructor(private val converter: RequestRe
     }
 
   /** A builder for [HttpEngineInterceptor]. */
-  class Builder internal constructor(private val cronetEngine: HttpEngine) {
+  class Builder internal constructor(private val httpEngine: HttpEngine) {
     /** Builds the interceptor. The same builder can be used to build multiple interceptors. */
-    fun build(): HttpEngineInterceptor =
-      HttpEngineInterceptor(RequestResponseConverter(cronetEngine))
+    fun build(): HttpEngineInterceptor = HttpEngineInterceptor(RequestResponseConverter(httpEngine))
   }
 
   companion object {
     /** Creates a [HttpEngineInterceptor] builder. */
-    fun newBuilder(cronetEngine: HttpEngine): Builder = Builder(cronetEngine)
+    fun newBuilder(httpEngine: HttpEngine): Builder = Builder(httpEngine)
   }
 }

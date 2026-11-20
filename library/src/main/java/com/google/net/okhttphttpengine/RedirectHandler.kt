@@ -30,8 +30,8 @@ import okhttp3.Response
  *
  * Note that HttpEngine does not provide redirect bodies; we will throw if the user attempts to read
  * one (see RedirectBodySource in RequestRunner). One exception is HTTP status code 300, which
- * Cronet does not treat as a redirect but we do (for consistency with OkHttp); in this case, the
- * redirect body is available.
+ * HttpEngine does not treat as a redirect but we do (for consistency with OkHttp); in this case,
+ * the redirect body is available.
  */
 internal object RedirectHandler {
   private const val HTTP_MULT_CHOICE = 300

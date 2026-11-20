@@ -1154,7 +1154,7 @@ abstract class CallTest {
     val executor = Executors.newSingleThreadExecutor()
     val result = executor.submit<Response> { call.execute() }
     // The request headers were sent before the body was held back, so MockWebServer records a
-    // truncated request with an I/O failure and an empty body once Cronet aborts the in-flight
+    // truncated request with an I/O failure and an empty body once HttpEngine aborts the in-flight
     // socket on the wire. Wait for that before unblocking writeTo() so this test does not deadlock
     // when writeTo() runs on the call.execute() thread.
     val recordedRequest =
@@ -1405,7 +1405,7 @@ abstract class CallTest {
         .build()
     )
 
-    // Cronet doesn't know how to decode "custom-encoding" so it sends the response body down
+    // HttpEngine doesn't know how to decode "custom-encoding" so it sends the response body down
     // verbatim.
     val userResponse = executeSynchronously("/")
     userResponse
@@ -1467,7 +1467,7 @@ abstract class CallTest {
     client = client.newBuilder().followRedirects(false).build()
     val response = client.newCall(Request(server.url("/a"))).execute()
     assertThat(response.code).isEqualTo(302)
-    // Cronet doesn't allow reading the body of a redirect response
+    // HttpEngine doesn't allow reading the body of a redirect response
     assertFailsWith<IllegalStateException> { response.body.string() }
       .also { expected ->
         assertThat(expected.message!!)

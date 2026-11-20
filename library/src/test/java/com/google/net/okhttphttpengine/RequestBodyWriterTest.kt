@@ -397,10 +397,10 @@ class RequestBodyWriterTest {
     uploadDataProvider.read(firstSink, ByteBuffer.allocateDirect(8 * 1024))
     val firstRead = eventQueue.takeUninterruptibly() as Event.UploadRead
 
-    // First 8 KiB chunk succeeds, then writeBody() times out waiting for Cronet to request the
+    // First 8 KiB chunk succeeds, then writeBody() times out waiting for HttpEngine to request the
     // second 8 KiB chunk.
     val thrown =
-      assertThrows(CronetTimeoutException::class.java) { writer.handleUploadEvent(firstRead) }
+      assertThrows(HttpEngineTimeoutException::class.java) { writer.handleUploadEvent(firstRead) }
     assertThat(thrown.suppressed).isEmpty()
     assertThat(firstSink.waitForCallback()).isFalse()
     assertThat(Thread.currentThread().isInterrupted).isFalse()
@@ -431,12 +431,12 @@ class RequestBodyWriterTest {
     uploadDataProvider.read(firstSink, ByteBuffer.allocateDirect(8 * 1024))
     val firstRead = eventQueue.takeUninterruptibly() as Event.UploadRead
 
-    assertThrows(CronetTimeoutException::class.java) { writer.handleUploadEvent(firstRead) }
+    assertThrows(HttpEngineTimeoutException::class.java) { writer.handleUploadEvent(firstRead) }
     assertThat(firstSink.waitForCallback()).isFalse()
   }
 
   @Test
-  fun testWriteTimeout_writeToSwallowsWriteExceptionWithoutClosing_rethrowsCronetTimeoutException() {
+  fun testWriteTimeout_writeToSwallowsWriteExceptionWithoutClosing_rethrowsHttpEngineTimeoutException() {
     var capturedBufferedSink: BufferedSink? = null
     val requestBody =
       object : RequestBody() {
@@ -452,7 +452,7 @@ class RequestBodyWriterTest {
             sink.write(ByteArray(8 * 1024))
             sink.flush()
           } catch (_: Throwable) {
-            // Swallow CronetTimeoutException without calling sink.close(); bufferedSink remains
+            // Swallow HttpEngineTimeoutException without calling sink.close(); bufferedSink remains
             // open with 8 KiB buffered.
           }
         }
@@ -462,7 +462,7 @@ class RequestBodyWriterTest {
     uploadDataProvider.read(firstSink, ByteBuffer.allocateDirect(8 * 1024))
     val firstRead = eventQueue.takeUninterruptibly() as Event.UploadRead
 
-    assertThrows(CronetTimeoutException::class.java) { writer.handleUploadEvent(firstRead) }
+    assertThrows(HttpEngineTimeoutException::class.java) { writer.handleUploadEvent(firstRead) }
     assertThat(firstSink.waitForCallback()).isFalse()
     assertThat(capturedBufferedSink!!.isOpen).isFalse()
   }
@@ -486,7 +486,7 @@ class RequestBodyWriterTest {
               sink.close()
             } catch (_: IOException) {
               // Standard closeQuietly pattern in finally: ignores IOException from close() so the
-              // in-flight CronetTimeoutException is not masked.
+              // in-flight HttpEngineTimeoutException is not masked.
             }
           }
         }
@@ -497,7 +497,7 @@ class RequestBodyWriterTest {
     val firstRead = eventQueue.takeUninterruptibly() as Event.UploadRead
 
     val thrown =
-      assertThrows(CronetTimeoutException::class.java) { writer.handleUploadEvent(firstRead) }
+      assertThrows(HttpEngineTimeoutException::class.java) { writer.handleUploadEvent(firstRead) }
     assertThat(thrown.suppressed).isEmpty()
     assertThat(firstSink.waitForCallback()).isFalse()
   }
@@ -532,7 +532,7 @@ class RequestBodyWriterTest {
     }
 
     try {
-      assertThrows(CronetTimeoutException::class.java) { writer.handleUploadEvent(firstRead) }
+      assertThrows(HttpEngineTimeoutException::class.java) { writer.handleUploadEvent(firstRead) }
       assertThat(Thread.interrupted()).isTrue()
     } finally {
       Thread.interrupted()
@@ -626,7 +626,7 @@ class RequestBodyWriterTest {
     val secondSink = TestUploadDataSink()
     uploadDataProvider.read(firstSink, ByteBuffer.allocateDirect(8 * 1024))
     val firstRead = eventQueue.takeUninterruptibly() as Event.UploadRead
-    // Enqueueing a second UploadRead before firstRead completes violates Cronet's single-flight
+    // Enqueueing a second UploadRead before firstRead completes violates HttpEngine's single-flight
     // contract and must fail fast.
     uploadDataProvider.read(secondSink, ByteBuffer.allocateDirect(8 * 1024))
 
@@ -774,7 +774,7 @@ class RequestBodyWriterTest {
     uploadDataProvider.read(firstSink, ByteBuffer.allocateDirect(8 * 1024))
     val firstRead = eventQueue.takeUninterruptibly() as Event.UploadRead
 
-    val cronetQueued = executor.submit {
+    val httpEngineQueued = executor.submit {
       assertThat(firstChunkComplete.await(5, SECONDS)).isTrue()
       assertThat(firstSink.waitForCallback()).isFalse()
       uploadDataProvider.read(secondSink, ByteBuffer.allocateDirect(8 * 1024))
@@ -783,7 +783,7 @@ class RequestBodyWriterTest {
     }
 
     assertThat(writer.handleUploadEvent(firstRead)).isEqualTo(earlyResponse)
-    cronetQueued.get()
+    httpEngineQueued.get()
     assertThat(secondSink.isDone()).isFalse()
 
     writer.onTerminalEvent()
@@ -1166,8 +1166,8 @@ class RequestBodyWriterTest {
         override fun writeTo(sink: BufferedSink) {
           sink.write(ByteArray(8192))
           sink.flush()
-          // Overflows contentLength on the second chunk while activeRead == null and Cronet never
-          // issues a second provider.read().
+          // Overflows contentLength on the second chunk while activeRead == null and HttpEngine
+          // never issues a second provider.read().
           sink.write(ByteArray(8192))
           sink.flush()
         }
@@ -1361,7 +1361,7 @@ class RequestBodyWriterTest {
   }
 
   private fun rewindAfterPartialRead(writer: RequestBodyWriter) {
-    val cronetFuture = executor.submit {
+    val httpEngineFuture = executor.submit {
       val readSink = TestUploadDataSink()
       uploadDataProvider.read(readSink, ByteBuffer.allocateDirect(8 * 1024))
       assertThat(readSink.waitForCallback()).isFalse()
@@ -1375,18 +1375,18 @@ class RequestBodyWriterTest {
     val abortEvent = writer.handleUploadEvent(firstRead)
     assertThat(abortEvent).isInstanceOf(Event.UploadRewind::class.java)
     assertThat(writer.handleUploadEvent(abortEvent as Event.UploadRewind)).isNull()
-    cronetFuture.get()
+    httpEngineFuture.get()
   }
 
   /**
-   * Simulates Cronet reading the entire body on [executor] while the calling thread drives
+   * Simulates HttpEngine reading the entire body on [executor] while the calling thread drives
    * [RequestBodyWriter.handleUploadEvent].
    */
   private fun readAll(writer: RequestBodyWriter): ByteArray {
     val canceled = CompletableFuture<Boolean>()
-    val cronetFuture =
+    val httpEngineFuture =
       executor.submit<ByteArray> {
-        val bytes = cronetReadLoop(uploadDataProvider, canceled)
+        val bytes = httpEngineReadLoop(uploadDataProvider, canceled)
         enqueueEvent(Event.Succeeded)
         bytes
       }
@@ -1410,7 +1410,7 @@ class RequestBodyWriterTest {
       // Mirrors execute() calling urlRequest.cancel() and draining on upload failure.
       canceled.completeExceptionally(CancellationException("Request canceled"))
       try {
-        cronetFuture.get()
+        httpEngineFuture.get()
       } catch (_: ExecutionException) {}
       while (true) {
         val queued = eventQueue.poll() ?: break
@@ -1420,7 +1420,7 @@ class RequestBodyWriterTest {
       throw t
     }
     return try {
-      cronetFuture.get()
+      httpEngineFuture.get()
     } catch (e: ExecutionException) {
       throw e.cause!!
     }
@@ -1530,7 +1530,7 @@ class RequestBodyWriterTest {
     private val dummyUrlRequest: UrlRequest = mock(UrlRequest::class.java)
 
     /** Reads the entire body from the given [UploadDataProvider] and returns it as a byte array. */
-    private fun cronetReadLoop(
+    private fun httpEngineReadLoop(
       uploadDataProvider: UploadDataProvider,
       canceled: CompletableFuture<Boolean>,
     ): ByteArray {

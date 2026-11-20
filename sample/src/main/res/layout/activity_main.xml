@@ -32,7 +32,7 @@
       android:id="@+id/initButton"
       android:layout_width="match_parent"
       android:layout_height="wrap_content"
-      android:text="@string/init_cronet_transport"
+      android:text="@string/init_httpengine_transport"
       android:textColor="#455A64"
       android:onClick="onInitButtonClicked"/>
   <Button

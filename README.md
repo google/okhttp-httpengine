@@ -1,11 +1,13 @@
-# Cronet Transport for OkHttp and Retrofit
+# HttpEngine (Cronet) Transport for OkHttp and Retrofit
 
 This package allows OkHttp and Retrofit users to use
-[Cronet](https://developer.android.com/guide/topics/connectivity/cronet) as
-their transport layer, benefiting from features like QUIC/HTTP3 support and
-connection migration.
+[HttpEngine](https://developer.android.com/reference/android/net/http/HttpEngine)
+as their transport layer, benefiting from features like QUIC/HTTP3 support and
+connection migration. (In standard Android devices, HttpEngine is in turn backed
+by [Cronet](https://developer.android.com/guide/topics/connectivity/cronet)
+internally.)
 
-**[API reference docs](https://developer.android.com/develop/connectivity/cronet/okhttp/reference/com/google/net/cronet/okhttptransport/package-summary)**
+**[API reference docs](https://developer.android.com/develop/connectivity/cronet/okhttp-httpengine/reference/com/google/net/okhttphttpengine/package-summary)**
 
 ## First steps
 
@@ -14,11 +16,11 @@ connection migration.
 The easiest way to import this library is to include it as a Gradle dependency
 in your app's `build.gradle` file. Simply add the following line and specify the
 desired version. The available VERSION can be found in the
-[Google Maven Repo](https://maven.google.com/web/index.html#com.google.net.cronet:cronet-okhttp)
+[Google Maven Repo](https://maven.google.com/web/index.html#com.google.net:okhttp-httpengine)
 eg `0.1.1`.
 
 ```
-implementation 'com.google.net.cronet:cronet-okhttp:VERSION'
+implementation 'com.google.net:okhttp-httpengine:VERSION'
 ```
 
 You'll also need to specify a dependency on OkHttp (which you likely already
@@ -26,21 +28,21 @@ have).
 
 ### Setting up the library
 
-To use this library, add the Cronet interceptor to your `OkHttpClient`.
+To use this library, add the HttpEngine interceptor to your `OkHttpClient`.
 
-> **Note**: Add the Cronet interceptor last, otherwise the subsequent
+> **Note**: Add the HttpEngine interceptor last, otherwise the subsequent
 > interceptors will be skipped.
 
 ```java
-CronetEngine engine = new CronetEngine.Builder(context).build();
+HttpEngine engine = new HttpEngine.Builder(context).build();
 
 OkHttpClient client = new OkHttpClient.Builder()
    .addInterceptor(HttpEngineInterceptor.newBuilder(engine).build())
    .build();
 ```
 
-And that's it! You can now benefit from the Cronet goodies while using OkHttp
-APIs as usual:
+And that's it! You can now benefit from the HttpEngine goodies while using
+OkHttp APIs as usual:
 
 ```java
 String run(String url) throws IOException {
@@ -67,34 +69,34 @@ Retrofit retrofit = new Retrofit.Builder()
 The transport library is configured in two ways. The builder for the interceptor
 provides configuration options which directly affect how the interop layer
 behaves. Most of the network configuration (certificate pinning, proxies etc.)
-should be done directly in the Cronet engine.
+should be done directly in the `HttpEngine`.
 
 We're open to providing convenience utilities which will simplify configuring
-the Cronet engine — please reach out and tell us more about your use case if
-this sounds interesting!
+the `HttpEngine` — please reach out and tell us more about your use case if this
+sounds interesting!
 
 ## Incompatibilities
 
 While our design principle is to implement the full set of OkHttp APIs on top of
-Cronet, it's not always possible due to limitations and/or fundamental
+HttpEngine, it's not always possible due to limitations and/or fundamental
 incompatibilities of the two layers. We are aware of the following list of
 limitations and features that are not provided by the bridge:
 
 -   The entirety of OkHttp core is bypassed. This includes caching, retries,
     authentication, and network interceptors. These features have to be enabled
-    directly on the Cronet engine or built on top of this library.
+    directly on the `HttpEngine` or built on top of this library.
 -   It's not possible to set multiple values for a single header key in outgoing
-    requests, Cronet uses the last value provided.
--   `Accept-Encoding` are automatically populated by Cronet based on the engine
-    configuration. Custom values are ignored.
+    requests, HttpEngine uses the last value provided.
+-   `Accept-Encoding` are automatically populated by HttpEngine based on the
+    engine configuration. Custom values are ignored.
 -   The `Response` object doesn't have the following fields set:
     -   `handshake`
     -   `networkResponse`
     -   `cacheResponse`
     -   `sentRequestAtMillis` / `receivedResponseAtMillis`
 -   The `Request` field under `Response` is set as seen by the outmost layer and
-    doesn't reflect internal Cronet transformations.
--   Response parsing logic is different at places. Generally, Cronet is more
+    doesn't reflect internal HttpEngine transformations.
+-   Response parsing logic is different at places. Generally, HttpEngine is more
     lenient and will silently drop headers/fall back to default values where
     OkHttp might throw an exception (for example, parsing status codes). This
     shouldn't be a concern for typical usage patterns.
@@ -106,14 +108,14 @@ limitations and features that are not provided by the bridge:
     [contentLength](https://square.github.io/okhttp/3.x/okhttp/okhttp3/RequestBody.html#contentLength--),
     missing and empty `Content-Type` headers are overridden to
     `application/octet-stream` (with a warning to Logcat). This is because
-    Cronet requires a non-empty `Content-Type` on upload.
--   The WebSocket protocol is not supported by Cronet, and therefore is not
+    HttpEngine requires a non-empty `Content-Type` on upload.
+-   The WebSocket protocol is not supported by HttpEngine, and therefore is not
     supported by this library either.
--   If the Cronet interceptor isn't the last application interceptor, the
+-   If the HttpEngine interceptor isn't the last application interceptor, the
     subsequent interceptors are bypassed.
 -   Most of the `OkHttpClient` network-related configuration which is handled by
     the core network logic is bypassed and has to be reconfigured directly on
-    your `CronetEngine` builder.
+    your `HttpEngine.Builder`.
 -   Intermediate `EventListener` stages are not being reported.
 
 ## For contributors

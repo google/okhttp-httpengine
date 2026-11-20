@@ -48,12 +48,12 @@ internal inline fun <T> ByteBuffer.withMaxRemaining(
 }
 
 /**
- * Drives a Cronet [UrlRequest] on the calling (user) thread by consuming [Event]s from
- * [eventQueue], translating Cronet's asynchronous callbacks into synchronous OkHttp execution:
+ * Drives an HttpEngine [UrlRequest] on the calling (user) thread by consuming [Event]s from
+ * [eventQueue], translating HttpEngine's asynchronous callbacks into synchronous OkHttp execution:
  * 1. [execute] streams any request body via [requestBodyWriter] and blocks until the
  *    [UrlResponseInfo] headers are available.
- * 2. [CronetBodySource] invokes [UrlRequest.read] and blocks on [eventQueue] for each response body
- *    chunk, assuming at most one `read()` request is in flight at a time.
+ * 2. [HttpEngineBodySource] invokes [UrlRequest.read] and blocks on [eventQueue] for each response
+ *    body chunk, assuming at most one `read()` request is in flight at a time.
  */
 internal class RequestRunner(
   private val urlRequest: UrlRequest,
@@ -82,7 +82,7 @@ internal class RequestRunner(
           is Event.Upload -> nextEvent = checkNotNull(requestBodyWriter).handleUploadEvent(event)
           is Event.ResponseStarted -> {
             responseStarted = true
-            return Pair(event.info, CronetBodySource())
+            return Pair(event.info, HttpEngineBodySource())
           }
           is Event.RedirectReceived -> {
             // We want to bypass the HttpEngine redirect logic and handle redirects ourselves in
@@ -129,10 +129,10 @@ internal class RequestRunner(
     }
   }
 
-  private inner class CronetBodySource : Source {
+  private inner class HttpEngineBodySource : Source {
 
     /** This buffer is used for reading data from the network and for writing it downstream. */
-    private var buffer: ByteBuffer? = ByteBuffer.allocateDirect(CRONET_BYTE_BUFFER_CAPACITY)
+    private var buffer: ByteBuffer? = ByteBuffer.allocateDirect(HTTP_ENGINE_BYTE_BUFFER_CAPACITY)
 
     /** Whether the close() method has been called. */
     @Volatile private var closed = false
@@ -198,12 +198,12 @@ internal class RequestRunner(
     /**
      * Reads data from the network to fill the buffer.
      *
-     * Note we always request Cronet to read up to the entire buffer capacity. This will normally be
-     * larger than the caller's sink buffer size, as (at the time of writing) OkIo only reads in
-     * hardcoded fixed 8 KiB "segments". This is a performance optimization - it would be simpler to
-     * read up to the caller's buffer size, but 8 KiB is too small for efficient Cronet operation
-     * due to large per-read overhead. Instead, we read larger buffers which are then split and
-     * handed off chunk by chunk to the caller. See
+     * Note we always request HttpEngine to read up to the entire buffer capacity. This will
+     * normally be larger than the caller's sink buffer size, as (at the time of writing) OkIo only
+     * reads in hardcoded fixed 8 KiB "segments". This is a performance optimization - it would be
+     * simpler to read up to the caller's buffer size, but 8 KiB is too small for efficient
+     * HttpEngine operation due to large per-read overhead. Instead, we read larger buffers which
+     * are then split and handed off chunk by chunk to the caller. See
      * https://github.com/google/cronet-transport-for-okhttp/issues/47.
      *
      * This method blocks until the read is completed or a timeout occurs.
@@ -268,10 +268,10 @@ internal class RequestRunner(
 
   companion object {
     /**
-     * The byte buffer capacity for reading Cronet response bodies. Each response body source will
-     * allocate its own buffer of this size once the response starts being processed.
+     * The byte buffer capacity for reading HttpEngine response bodies. Each response body source
+     * will allocate its own buffer of this size once the response starts being processed.
      */
     // If you change this value, make sure to reflect the change in ReadIntegrityTest.
-    private const val CRONET_BYTE_BUFFER_CAPACITY = 32 * 1024
+    private const val HTTP_ENGINE_BYTE_BUFFER_CAPACITY = 32 * 1024
   }
 }

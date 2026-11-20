@@ -172,7 +172,7 @@ class ResponseConverterTest {
           String.CASE_INSENSITIVE_ORDER,
           "cache-control" to mutableListOf("private, max-age=0"),
           "content-type" to mutableListOf("text/html; charset=UTF-8"),
-          "content-encoding" to mutableListOf("encoding-not-handled-by-cronet"),
+          "content-encoding" to mutableListOf("encoding-not-handled-by-httpengine"),
           "content-length" to mutableListOf(GOOGLE_COM_BODY.length.toString()),
           "x-random-header" to mutableListOf("FooBar"),
         )

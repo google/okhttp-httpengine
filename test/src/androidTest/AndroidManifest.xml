@@ -30,6 +30,6 @@
 
   <instrumentation
       android:name="androidx.test.runner.AndroidJUnitRunner"
-      android:targetPackage="com.google.net.cronet.testing.testapp" />
+      android:targetPackage="com.google.net.okhttphttpengine.testing.testapp" />
 
 </manifest>

@@ -17,7 +17,7 @@
 package com.google.net.okhttphttpengine
 
 import com.google.common.truth.Truth.assertThat
-import com.google.net.cronet.testing.CronetEngineTestAppRule
+import com.google.net.okhttphttpengine.testing.HttpEngineTestAppRule
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.mockwebserver.MockResponse
@@ -32,14 +32,14 @@ import org.junit.runners.Parameterized.Parameters
 
 /**
  * This test verifies that the bridge correctly reads various sizes of the response body from
- * Cronet, without any data corruption.
+ * HttpEngine, without any data corruption.
  */
 @RunWith(Parameterized::class)
 class ReadIntegrityTest {
 
   @get:Rule val server = MockWebServer()
 
-  @get:Rule val cronetEngineRule = CronetEngineTestAppRule()
+  @get:Rule val httpEngineRule = HttpEngineTestAppRule()
 
   /** The size of the response body to read. */
   @JvmField @Parameter(0) var responseSizeBytes: Int = 0
@@ -48,7 +48,7 @@ class ReadIntegrityTest {
   fun testReadIntegrity() {
     val callFactory =
       OkHttpClient.Builder()
-        .addInterceptor(HttpEngineInterceptor.newBuilder(cronetEngineRule.engine).build())
+        .addInterceptor(HttpEngineInterceptor.newBuilder(httpEngineRule.engine).build())
         .build()
 
     val expectedResponseBody = TestUtils.generateRandomBytes(responseSizeBytes)
@@ -73,8 +73,8 @@ class ReadIntegrityTest {
   }
 
   companion object {
-    /** See [RequestRunner.CRONET_BYTE_BUFFER_CAPACITY]. */
-    private const val CRONET_BYTE_BUFFER_CAPACITY = 32 * 1024
+    /** See [RequestRunner.HTTP_ENGINE_BYTE_BUFFER_CAPACITY]. */
+    private const val HTTP_ENGINE_BYTE_BUFFER_CAPACITY = 32 * 1024
 
     /**
      * This is the segment size defined by the internal okio.Segment.SIZE. This is the size OkIo
@@ -101,30 +101,30 @@ class ReadIntegrityTest {
         arrayOf(OKIO_SEGMENT_SIZE * 3 - 1),
         arrayOf(OKIO_SEGMENT_SIZE * 3),
         arrayOf(OKIO_SEGMENT_SIZE * 3 + 1),
-        arrayOf(CRONET_BYTE_BUFFER_CAPACITY - 1),
-        arrayOf(CRONET_BYTE_BUFFER_CAPACITY),
-        arrayOf(CRONET_BYTE_BUFFER_CAPACITY + 1),
-        arrayOf(CRONET_BYTE_BUFFER_CAPACITY + OKIO_SEGMENT_SIZE - 1),
-        arrayOf(CRONET_BYTE_BUFFER_CAPACITY + OKIO_SEGMENT_SIZE),
-        arrayOf(CRONET_BYTE_BUFFER_CAPACITY + OKIO_SEGMENT_SIZE + 1),
-        arrayOf(CRONET_BYTE_BUFFER_CAPACITY + OKIO_SEGMENT_SIZE * 2 - 1),
-        arrayOf(CRONET_BYTE_BUFFER_CAPACITY + OKIO_SEGMENT_SIZE * 2),
-        arrayOf(CRONET_BYTE_BUFFER_CAPACITY + OKIO_SEGMENT_SIZE * 2 + 1),
-        arrayOf(CRONET_BYTE_BUFFER_CAPACITY + OKIO_SEGMENT_SIZE * 3 - 1),
-        arrayOf(CRONET_BYTE_BUFFER_CAPACITY + OKIO_SEGMENT_SIZE * 3),
-        arrayOf(CRONET_BYTE_BUFFER_CAPACITY + OKIO_SEGMENT_SIZE * 3 + 1),
-        arrayOf(CRONET_BYTE_BUFFER_CAPACITY * 2 - 1),
-        arrayOf(CRONET_BYTE_BUFFER_CAPACITY * 2),
-        arrayOf(CRONET_BYTE_BUFFER_CAPACITY * 2 + 1),
-        arrayOf(CRONET_BYTE_BUFFER_CAPACITY * 2 + OKIO_SEGMENT_SIZE - 1),
-        arrayOf(CRONET_BYTE_BUFFER_CAPACITY * 2 + OKIO_SEGMENT_SIZE),
-        arrayOf(CRONET_BYTE_BUFFER_CAPACITY * 2 + OKIO_SEGMENT_SIZE + 1),
-        arrayOf(CRONET_BYTE_BUFFER_CAPACITY * 2 + OKIO_SEGMENT_SIZE * 2 - 1),
-        arrayOf(CRONET_BYTE_BUFFER_CAPACITY * 2 + OKIO_SEGMENT_SIZE * 2),
-        arrayOf(CRONET_BYTE_BUFFER_CAPACITY * 2 + OKIO_SEGMENT_SIZE * 2 + 1),
-        arrayOf(CRONET_BYTE_BUFFER_CAPACITY * 2 + OKIO_SEGMENT_SIZE * 3 - 1),
-        arrayOf(CRONET_BYTE_BUFFER_CAPACITY * 2 + OKIO_SEGMENT_SIZE * 3),
-        arrayOf(CRONET_BYTE_BUFFER_CAPACITY * 2 + OKIO_SEGMENT_SIZE * 3 + 1),
+        arrayOf(HTTP_ENGINE_BYTE_BUFFER_CAPACITY - 1),
+        arrayOf(HTTP_ENGINE_BYTE_BUFFER_CAPACITY),
+        arrayOf(HTTP_ENGINE_BYTE_BUFFER_CAPACITY + 1),
+        arrayOf(HTTP_ENGINE_BYTE_BUFFER_CAPACITY + OKIO_SEGMENT_SIZE - 1),
+        arrayOf(HTTP_ENGINE_BYTE_BUFFER_CAPACITY + OKIO_SEGMENT_SIZE),
+        arrayOf(HTTP_ENGINE_BYTE_BUFFER_CAPACITY + OKIO_SEGMENT_SIZE + 1),
+        arrayOf(HTTP_ENGINE_BYTE_BUFFER_CAPACITY + OKIO_SEGMENT_SIZE * 2 - 1),
+        arrayOf(HTTP_ENGINE_BYTE_BUFFER_CAPACITY + OKIO_SEGMENT_SIZE * 2),
+        arrayOf(HTTP_ENGINE_BYTE_BUFFER_CAPACITY + OKIO_SEGMENT_SIZE * 2 + 1),
+        arrayOf(HTTP_ENGINE_BYTE_BUFFER_CAPACITY + OKIO_SEGMENT_SIZE * 3 - 1),
+        arrayOf(HTTP_ENGINE_BYTE_BUFFER_CAPACITY + OKIO_SEGMENT_SIZE * 3),
+        arrayOf(HTTP_ENGINE_BYTE_BUFFER_CAPACITY + OKIO_SEGMENT_SIZE * 3 + 1),
+        arrayOf(HTTP_ENGINE_BYTE_BUFFER_CAPACITY * 2 - 1),
+        arrayOf(HTTP_ENGINE_BYTE_BUFFER_CAPACITY * 2),
+        arrayOf(HTTP_ENGINE_BYTE_BUFFER_CAPACITY * 2 + 1),
+        arrayOf(HTTP_ENGINE_BYTE_BUFFER_CAPACITY * 2 + OKIO_SEGMENT_SIZE - 1),
+        arrayOf(HTTP_ENGINE_BYTE_BUFFER_CAPACITY * 2 + OKIO_SEGMENT_SIZE),
+        arrayOf(HTTP_ENGINE_BYTE_BUFFER_CAPACITY * 2 + OKIO_SEGMENT_SIZE + 1),
+        arrayOf(HTTP_ENGINE_BYTE_BUFFER_CAPACITY * 2 + OKIO_SEGMENT_SIZE * 2 - 1),
+        arrayOf(HTTP_ENGINE_BYTE_BUFFER_CAPACITY * 2 + OKIO_SEGMENT_SIZE * 2),
+        arrayOf(HTTP_ENGINE_BYTE_BUFFER_CAPACITY * 2 + OKIO_SEGMENT_SIZE * 2 + 1),
+        arrayOf(HTTP_ENGINE_BYTE_BUFFER_CAPACITY * 2 + OKIO_SEGMENT_SIZE * 3 - 1),
+        arrayOf(HTTP_ENGINE_BYTE_BUFFER_CAPACITY * 2 + OKIO_SEGMENT_SIZE * 3),
+        arrayOf(HTTP_ENGINE_BYTE_BUFFER_CAPACITY * 2 + OKIO_SEGMENT_SIZE * 3 + 1),
       )
   }
 }

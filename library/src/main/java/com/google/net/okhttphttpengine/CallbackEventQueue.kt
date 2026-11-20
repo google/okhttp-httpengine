@@ -17,7 +17,7 @@
 package com.google.net.okhttphttpengine
 
 import android.net.http.HttpException
-import android.net.http.UploadDataProvider as CronetUploadDataProvider
+import android.net.http.UploadDataProvider as HttpEngineUploadDataProvider
 import android.net.http.UploadDataSink
 import android.net.http.UrlRequest
 import android.net.http.UrlResponseInfo
@@ -25,9 +25,9 @@ import java.nio.ByteBuffer
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit.MILLISECONDS
 
-/** Events posted from Cronet callbacks to the user thread. */
+/** Events posted from HttpEngine callbacks to the user thread. */
 internal sealed interface Event {
-  /** Terminal [UrlRequest.Callback] events after which Cronet emits no further callbacks. */
+  /** Terminal [UrlRequest.Callback] events after which HttpEngine emits no further callbacks. */
   sealed interface Terminal : Event
 
   /** [UploadDataProvider] callbacks that require a matching completion call on [sink]. */
@@ -53,22 +53,22 @@ internal sealed interface Event {
 }
 
 /**
- * Isolates all Cronet callbacks ([UrlRequest.Callback] and [UploadDataProvider]) and the [Event]
- * queue connecting the Cronet thread to the user thread:
- * 1. The [UrlRequest.Callback] and [UploadDataProvider] methods run on the Cronet thread (via a
+ * Isolates all HttpEngine callbacks ([UrlRequest.Callback] and [UploadDataProvider]) and the
+ * [Event] queue connecting the HttpEngine thread to the user thread:
+ * 1. The [UrlRequest.Callback] and [UploadDataProvider] methods run on the HttpEngine thread (via a
  *    direct executor), hold no mutable state, and only enqueue [Event]s onto [events].
  * 2. The dequeue methods ([takeUninterruptibly], [poll], [pollWithTimeout]) and state properties
  *    ([finished], [canceled]) are accessed exclusively on the user thread.
  */
 internal class CallbackEventQueue : UrlRequest.Callback {
   /**
-   * Events that Cronet reported through callbacks on the Cronet network thread, but have not yet
-   * been dequeued by the user thread.
+   * Events that HttpEngine reported through callbacks on the HttpEngine network thread, but have
+   * not yet been dequeued by the user thread.
    *
-   * In general, Cronet does not fire multiple callbacks in a row; the next callback can only fire
-   * if we asked Cronet to continue. For this reason, this queue is expected to contain at most one
-   * event at all times. The only exception is UploadRead events, which can be immediately followed
-   * by another event if the upload is interrupted.
+   * In general, HttpEngine does not fire multiple callbacks in a row; the next callback can only
+   * fire if we asked HttpEngine to continue. For this reason, this queue is expected to contain at
+   * most one event at all times. The only exception is UploadRead events, which can be immediately
+   * followed by another event if the upload is interrupted.
    */
   private val events = LinkedBlockingQueue<Event>()
 
@@ -103,9 +103,9 @@ internal class CallbackEventQueue : UrlRequest.Callback {
 
   /**
    * Dequeues the next [Event] using an OkHttp timeout (`0L` means no timeout), throwing
-   * [CronetTimeoutException] if the poll times out or the calling thread is interrupted.
+   * [HttpEngineTimeoutException] if the poll times out or the calling thread is interrupted.
    */
-  @Throws(CronetTimeoutException::class)
+  @Throws(HttpEngineTimeoutException::class)
   fun pollWithTimeout(timeoutMillis: Long): Event {
     val effectiveTimeoutMillis = if (timeoutMillis == 0L) Long.MAX_VALUE else timeoutMillis
     val event =
@@ -115,7 +115,7 @@ internal class CallbackEventQueue : UrlRequest.Callback {
         Thread.currentThread().interrupt()
         null
       }
-    return event ?: throw CronetTimeoutException()
+    return event ?: throw HttpEngineTimeoutException()
   }
 
   private fun onEventDequeued(event: Event) {
@@ -163,7 +163,7 @@ internal class CallbackEventQueue : UrlRequest.Callback {
     events.add(Event.Canceled)
   }
 
-  inner class UploadDataProvider(private val contentLength: Long) : CronetUploadDataProvider() {
+  inner class UploadDataProvider(private val contentLength: Long) : HttpEngineUploadDataProvider() {
     override fun getLength(): Long = contentLength
 
     override fun read(uploadDataSink: UploadDataSink, byteBuffer: ByteBuffer) {

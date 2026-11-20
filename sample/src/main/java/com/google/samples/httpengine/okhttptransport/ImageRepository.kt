@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-package com.google.samples.cronet.okhttptransport
+package com.google.samples.httpengine.okhttptransport
 
 internal object ImageRepository {
 

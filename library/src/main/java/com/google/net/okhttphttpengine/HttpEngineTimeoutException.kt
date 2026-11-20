@@ -14,26 +14,8 @@
  * limitations under the License.
  */
 
-package com.google.net.cronet.testing.testapp
+package com.google.net.okhttphttpengine
 
-import android.app.Activity
-import android.net.http.HttpEngine
-import android.os.Bundle
-import androidx.annotation.VisibleForTesting
+import java.io.IOException
 
-/** Entry point for the test application. */
-class MainActivity : Activity() {
-
-  @VisibleForTesting
-  lateinit var cronetEngine: HttpEngine
-    private set
-
-  override fun onCreate(savedInstanceState: Bundle?) {
-    super.onCreate(savedInstanceState)
-    initCronetEngine()
-  }
-
-  private fun initCronetEngine() {
-    cronetEngine = HttpEngine.Builder(this).setEnableBrotli(true).build()
-  }
-}
+class HttpEngineTimeoutException : IOException()

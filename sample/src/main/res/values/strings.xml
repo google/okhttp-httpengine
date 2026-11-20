@@ -16,18 +16,18 @@
   -->
 
 <resources xmlns:tools="http://schemas.android.com/tools">
-    <string name="app_name" translatable="false">Cronet-sample</string>
+    <string name="app_name" translatable="false">HttpEngine-sample</string>
 
     <string name="storage_permission_denied" translatable="false">Permission to access storage was denied</string>
     <string name="load_images" translatable="false">LOAD</string>
     <string name="stream" translatable="false">stream</string>
     <string name="images_activity" translatable="false">Loading Images</string>
-    <string name="welcome_activity" translatable="false">Cronet Demo Sample</string>
-    <string name="welcome_introduction_text" translatable="false">Welcome to the Cronet Demo Sample. Use this demo to find out how long it takes loading images with Cronet.</string>
-    <string name="cronet_load_images_text" translatable="false">Load Images with Cronet</string>
+    <string name="welcome_activity" translatable="false">HttpEngine Demo Sample</string>
+    <string name="welcome_introduction_text" translatable="false">Welcome to the HttpEngine Demo Sample. Use this demo to find out how long it takes loading images with HttpEngine.</string>
+    <string name="httpengine_load_images_text" translatable="false">Load Images with HttpEngine</string>
     <string name="toolbar_title" translatable="false">Loading Images</string>
-    <string name="images_loaded" translatable="false" tools:ignore="PluralsCandidate">Images loaded with Cronet in %1$d nanoseconds</string>
-    <string name="init_cronet_transport" translatable="false">Initialize Cronet transport</string>
+    <string name="images_loaded" translatable="false" tools:ignore="PluralsCandidate">Images loaded with HttpEngine in %1$d nanoseconds</string>
+    <string name="init_httpengine_transport" translatable="false">Initialize HttpEngine transport</string>
     <string name="send_requests" translatable="false">Send requests</string>
 
 </resources>

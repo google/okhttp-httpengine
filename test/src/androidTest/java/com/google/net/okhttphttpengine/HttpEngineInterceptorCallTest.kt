@@ -17,7 +17,7 @@
 package com.google.net.okhttphttpengine
 
 import androidx.test.ext.junit.runners.AndroidJUnit4
-import com.google.net.cronet.testing.CronetEngineTestAppRule
+import com.google.net.okhttphttpengine.testing.HttpEngineTestAppRule
 import java.util.concurrent.TimeUnit.MILLISECONDS
 import okhttp3.CallTest
 import okhttp3.OkHttpClient
@@ -27,7 +27,7 @@ import org.junit.runner.RunWith
 @RunWith(AndroidJUnit4::class)
 class HttpEngineInterceptorCallTest : CallTest() {
 
-  @get:Rule val engineRule = CronetEngineTestAppRule()
+  @get:Rule val engineRule = HttpEngineTestAppRule()
 
   override fun createUnderTest(): OkHttpClient =
     OkHttpClient.Builder()

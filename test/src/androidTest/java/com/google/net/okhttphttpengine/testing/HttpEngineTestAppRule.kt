@@ -14,19 +14,19 @@
  * limitations under the License.
  */
 
-package com.google.net.cronet.testing
+package com.google.net.okhttphttpengine.testing
 
 import android.net.http.HttpEngine
 import android.os.StrictMode
 import android.os.StrictMode.ThreadPolicy
 import androidx.test.core.app.ActivityScenario
 import androidx.test.core.app.ActivityScenario.ActivityAction
-import com.google.net.cronet.testing.testapp.MainActivity
+import com.google.net.okhttphttpengine.testing.testapp.MainActivity
 import org.junit.rules.TestRule
 import org.junit.runner.Description
 import org.junit.runners.model.Statement
 
-class CronetEngineTestAppRule : TestRule {
+class HttpEngineTestAppRule : TestRule {
 
   private var _engine: HttpEngine? = null
 
@@ -38,12 +38,12 @@ class CronetEngineTestAppRule : TestRule {
       override fun evaluate() {
         ActivityScenario.launch(MainActivity::class.java).use { activityScenario ->
           activityScenario.onActivity(
-            createCronetTestAppAction { engine ->
+            createHttpEngineTestAppAction { engine ->
               try {
-                this@CronetEngineTestAppRule._engine = engine
+                this@HttpEngineTestAppRule._engine = engine
                 base.evaluate()
               } finally {
-                this@CronetEngineTestAppRule._engine = null
+                this@HttpEngineTestAppRule._engine = null
               }
             }
           )
@@ -51,17 +51,17 @@ class CronetEngineTestAppRule : TestRule {
       }
     }
 
-  internal fun interface CronetEngineAction {
+  internal fun interface HttpEngineAction {
     fun perform(engine: HttpEngine)
   }
 
   companion object {
-    private fun createCronetTestAppAction(
-      cronetEngineAction: CronetEngineAction
+    private fun createHttpEngineTestAppAction(
+      httpEngineAction: HttpEngineAction
     ): ActivityAction<MainActivity> = ActivityAction { activity ->
       StrictMode.setThreadPolicy(ThreadPolicy.LAX)
       try {
-        cronetEngineAction.perform(activity.cronetEngine)
+        httpEngineAction.perform(activity.httpEngine)
       } catch (e: RuntimeException) {
         throw e
       } catch (e: Error) {

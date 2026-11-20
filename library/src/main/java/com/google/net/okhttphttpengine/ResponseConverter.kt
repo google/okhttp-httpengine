@@ -28,7 +28,7 @@ import okio.Source
 import okio.buffer
 
 /**
- * Converts Cronet's responses (or, more precisely, its chunks as they come from Cronet's
+ * Converts HttpEngine's responses (or, more precisely, its chunks as they come from HttpEngine's
  * [android.net.http.UrlRequest.Callback]), to OkHttp's [Response].
  */
 internal object ResponseConverter {
@@ -37,38 +37,35 @@ internal object ResponseConverter {
   private const val CONTENT_ENCODING_HEADER_NAME = "Content-Encoding"
 
   // https://source.chromium.org/search?q=symbol:FilterSourceStream::ParseEncodingType%20f:cc
-  private val ENCODINGS_HANDLED_BY_CRONET = setOf("br", "deflate", "gzip", "x-gzip")
+  private val ENCODINGS_HANDLED_BY_HTTP_ENGINE = setOf("br", "deflate", "gzip", "x-gzip")
 
   /**
-   * Creates an OkHttp's Response from the Cronet [UrlResponseInfo] and body [Source].
+   * Creates an OkHttp's Response from the HttpEngine [UrlResponseInfo] and body [Source].
    *
    * This method doesn't fetch the entire body response. As a result, subsequent calls to the
    * result's [Response.body] methods might block further.
    */
-  fun toResponse(
-    request: Request,
-    cronetResponseInfo: UrlResponseInfo,
-    bodySource: Source,
-  ): Response = createResponse(request, cronetResponseInfo, bodySource).build()
+  fun toResponse(request: Request, responseInfo: UrlResponseInfo, bodySource: Source): Response =
+    createResponse(request, responseInfo, bodySource).build()
 
   private fun createResponse(
     request: Request,
-    cronetResponseInfo: UrlResponseInfo,
+    responseInfo: UrlResponseInfo,
     bodySource: Source,
   ): Response.Builder {
     val responseBuilder = Response.Builder()
 
-    val contentType = getLastHeaderValue(CONTENT_TYPE_HEADER_NAME, cronetResponseInfo)
+    val contentType = getLastHeaderValue(CONTENT_TYPE_HEADER_NAME, responseInfo)
 
-    // If all content encodings are those known to Cronet natively, Cronet decodes the body
+    // If all content encodings are those known to HttpEngine natively, HttpEngine decodes the body
     // stream. Otherwise, it's sent to the callbacks verbatim. For consistency with OkHttp, we
-    // only leave the Content-Encoding headers if Cronet didn't decode the request. Similarly, for
-    // consistency, we strip the Content-Length header of decoded responses.
+    // only leave the Content-Encoding headers if HttpEngine didn't decode the request. Similarly,
+    // for consistency, we strip the Content-Length header of decoded responses.
 
     // Theoretically, the content encodings can be scattered across multiple comma separated
     // Content-Encoding headers. This list contains individual encodings.
     val contentEncodingItems =
-      cronetResponseInfo.headers.asMap[CONTENT_ENCODING_HEADER_NAME]
+      responseInfo.headers.asMap[CONTENT_ENCODING_HEADER_NAME]
         .orEmpty()
         .flatMap { it.split(',') }
         .map { it.trim() }
@@ -76,31 +73,31 @@ internal object ResponseConverter {
 
     val keepEncodingAffectedHeaders =
       contentEncodingItems.isEmpty() ||
-        !ENCODINGS_HANDLED_BY_CRONET.containsAll(contentEncodingItems)
+        !ENCODINGS_HANDLED_BY_HTTP_ENGINE.containsAll(contentEncodingItems)
 
     val contentLengthString =
       if (keepEncodingAffectedHeaders) {
-        getLastHeaderValue(CONTENT_LENGTH_HEADER_NAME, cronetResponseInfo)
+        getLastHeaderValue(CONTENT_LENGTH_HEADER_NAME, responseInfo)
       } else {
         null
       }
 
     responseBuilder
       .request(request)
-      .code(cronetResponseInfo.httpStatusCode)
-      .message(cronetResponseInfo.httpStatusText)
-      .protocol(convertProtocol(cronetResponseInfo.negotiatedProtocol))
+      .code(responseInfo.httpStatusCode)
+      .message(responseInfo.httpStatusText)
+      .protocol(convertProtocol(responseInfo.negotiatedProtocol))
       .body(
         createResponseBody(
           request,
-          cronetResponseInfo.httpStatusCode,
+          responseInfo.httpStatusCode,
           contentType,
           contentLengthString,
           bodySource,
         )
       )
 
-    for ((key, value) in cronetResponseInfo.headers.asList) {
+    for ((key, value) in responseInfo.headers.asList) {
       val copyHeader =
         keepEncodingAffectedHeaders ||
           (!key.equals(CONTENT_LENGTH_HEADER_NAME, ignoreCase = true) &&
@@ -114,7 +111,7 @@ internal object ResponseConverter {
   }
 
   /**
-   * Creates an OkHttp's ResponseBody from the OkHttp-Cronet bridging callback.
+   * Creates an OkHttp's ResponseBody from the OkHttp-HttpEngine bridging callback.
    *
    * As long as the callback's `UrlResponseInfo` is available this method is non-blocking. However,
    * this method doesn't fetch the entire body response. As a result, subsequent calls to
@@ -146,7 +143,7 @@ internal object ResponseConverter {
     return bodySource.buffer().asResponseBody(contentType?.toMediaTypeOrNull(), contentLength)
   }
 
-  /** Converts Cronet's negotiated protocol string to OkHttp's [Protocol]. */
+  /** Converts HttpEngine's negotiated protocol string to OkHttp's [Protocol]. */
   private fun convertProtocol(negotiatedProtocol: String): Protocol =
     // See
     // https://www.iana.org/assignments/tls-extensiontype-values/tls-extensiontype-values.xhtml#alpn-protocol-ids
