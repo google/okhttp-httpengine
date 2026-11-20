@@ -1,0 +1,31 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#      https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# ProGuard/R8 rules for the main test app APK (as opposed to the
+# instrumentation test APK).
+
+# Keep the entry point called by the instrumentation test APK so it is not
+# stripped or obfuscated, while still shrinking and obfuscating
+# okhttp-httpengine and its dependencies (OkHttp, Okio).
+-keep class com.google.net.okhttphttpengine.proguardtest.EntryPoint {
+  public *;
+}
+
+# The main APK and test APK share transitive dependencies (kotlin-stdlib, and
+# androidx.tracing via OkHttp's androidx.startup dependency and AndroidX Test).
+# Instrumentation test packaging deduplicates those classes into the main APK
+# and omits them from the test APK. Keep them in the main APK so they are not
+# stripped before the test APK and AndroidJUnitRunner use them at runtime.
+-keep class kotlin.** { *; }
+-keep class androidx.tracing.** { *; }
