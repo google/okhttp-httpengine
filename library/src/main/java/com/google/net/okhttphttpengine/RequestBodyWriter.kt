@@ -18,6 +18,7 @@ package com.google.net.okhttphttpengine
 
 import android.net.http.UploadDataSink
 import java.io.IOException
+import java.io.InterruptedIOException
 import okhttp3.RequestBody
 import okio.Buffer
 import okio.Sink
@@ -329,6 +330,9 @@ internal class RequestBodyWriter(
     }
 
     private fun obtainActiveRead(): Event.UploadRead {
+      if (Thread.currentThread().isInterrupted) {
+        throw InterruptedIOException("interrupted")
+      }
       val read =
         when (val current = activeUploadEvent) {
           null -> pollNextRead()

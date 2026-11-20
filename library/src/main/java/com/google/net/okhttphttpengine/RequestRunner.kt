@@ -19,6 +19,7 @@ package com.google.net.okhttphttpengine
 import android.net.http.UrlRequest
 import android.net.http.UrlResponseInfo
 import java.io.IOException
+import java.io.InterruptedIOException
 import java.nio.ByteBuffer
 import okio.Buffer
 import okio.Source
@@ -76,7 +77,7 @@ internal class RequestRunner(
     try {
       var nextEvent: Event? = null
       while (true) {
-        val event = nextEvent ?: eventQueue.takeUninterruptibly()
+        val event = nextEvent ?: eventQueue.take()
         nextEvent = null
         when (event) {
           is Event.Upload -> nextEvent = checkNotNull(requestBodyWriter).handleUploadEvent(event)
@@ -154,6 +155,12 @@ internal class RequestRunner(
       // reading 0 bytes doesn't make sense, but we'll still support this case.
       if (byteCount == 0L) {
         return 0
+      }
+
+      if (Thread.currentThread().isInterrupted) {
+        buffer = null
+        cancelAndDrain()
+        throw InterruptedIOException("interrupted")
       }
 
       val localBuffer = buffer!!

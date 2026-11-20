@@ -22,6 +22,7 @@ import com.google.common.truth.Truth.assertThat
 import com.google.net.okhttphttpengine.testing.HttpEngineTestAppRule
 import java.io.FileNotFoundException
 import java.io.IOException
+import java.io.InterruptedIOException
 import java.nio.charset.StandardCharsets.UTF_8
 import java.security.KeyFactory
 import java.security.KeyPair
@@ -53,6 +54,7 @@ import okhttp3.mockwebserver.RecordedRequest
 import okhttp3.mockwebserver.SocketPolicy
 import okhttp3.tls.HandshakeCertificates
 import okhttp3.tls.HeldCertificate
+import okio.Buffer
 import okio.BufferedSink
 import org.junit.Assert.assertThrows
 import org.junit.Before
@@ -561,6 +563,142 @@ class HttpEngineInterceptorEndToEndTest {
       assertThat(Thread.currentThread().isInterrupted).isFalse()
     } finally {
       releaseServer.countDown()
+    }
+  }
+
+  @Test
+  fun testInterrupt_whileWaitingForResponseHeaders_cancelsRequestAndThrowsInterruptedIOException() {
+    val releaseServer = CountDownLatch(1)
+    val callerThread = Thread.currentThread()
+    server.dispatcher =
+      object : Dispatcher() {
+        override fun dispatch(request: RecordedRequest): MockResponse {
+          callerThread.interrupt()
+          releaseServer.await(10, SECONDS)
+          return MockResponse().setResponseCode(200).setBody("Unexpected response")
+        }
+      }
+
+    val client = OkHttpClient.Builder().addInterceptor(underTest).build()
+    val request = Request.Builder().url(server.url("/slow-headers")).build()
+
+    try {
+      assertThrows(InterruptedIOException::class.java) { client.newCall(request).execute() }
+      assertThat(Thread.interrupted()).isTrue()
+    } finally {
+      Thread.interrupted()
+      releaseServer.countDown()
+    }
+  }
+
+  @Test
+  fun testInterrupt_whileUploadingRequestBody_cancelsRequestAndThrowsInterruptedIOException() {
+    val releaseServer = CountDownLatch(1)
+    val callerThread = Thread.currentThread()
+    server.dispatcher =
+      object : Dispatcher() {
+        override fun peek(): MockResponse =
+          MockResponse().setSocketPolicy(SocketPolicy.DO_NOT_READ_REQUEST_BODY)
+
+        override fun dispatch(request: RecordedRequest): MockResponse {
+          callerThread.interrupt()
+          releaseServer.await(10, SECONDS)
+          return MockResponse().setResponseCode(200)
+        }
+      }
+
+    val chunk = ByteArray(64 * 1024)
+    val totalBytes = 64L * 1024 * 1024
+    val requestBody =
+      object : RequestBody() {
+        override fun contentType(): MediaType = UTF_8_TEXT
+
+        override fun contentLength(): Long = totalBytes
+
+        override fun writeTo(sink: BufferedSink) {
+          var written = 0L
+          while (written < totalBytes) {
+            try {
+              sink.write(chunk)
+              sink.flush()
+              written += chunk.size
+            } catch (_: Throwable) {
+              break
+            }
+          }
+          try {
+            sink.close()
+          } catch (_: Throwable) {}
+        }
+      }
+
+    val client = OkHttpClient.Builder().writeTimeout(60, SECONDS).addInterceptor(underTest).build()
+    val request = Request.Builder().post(requestBody).url(server.url("/upload")).build()
+
+    try {
+      assertThrows(InterruptedIOException::class.java) { client.newCall(request).execute() }
+      assertThat(Thread.interrupted()).isTrue()
+    } finally {
+      Thread.interrupted()
+      releaseServer.countDown()
+    }
+  }
+
+  @Test
+  fun testInterrupt_whileReadingResponseBody_cancelsRequestAndThrowsInterruptedIOException() {
+    val releaseBody = CountDownLatch(1)
+    server.enqueue(
+      MockResponse().setResponseCode(200).setBody("Slow response body").setBodyDelay(10, SECONDS)
+    )
+
+    val client = OkHttpClient.Builder().readTimeout(60, SECONDS).addInterceptor(underTest).build()
+    val request = Request.Builder().url(server.url("/slow-body")).build()
+    val callerThread = Thread.currentThread()
+    val interrupter =
+      Thread {
+          try {
+            releaseBody.await(5, SECONDS)
+            Thread.sleep(50)
+            callerThread.interrupt()
+          } catch (_: InterruptedException) {}
+        }
+        .apply { start() }
+
+    try {
+      client.newCall(request).execute().use { response ->
+        assertThat(response.code).isEqualTo(200)
+        releaseBody.countDown()
+        assertThrows(InterruptedIOException::class.java) { response.body.string() }
+        assertThat(Thread.currentThread().isInterrupted).isTrue()
+      }
+      assertThat(Thread.interrupted()).isTrue()
+    } finally {
+      Thread.interrupted()
+      interrupter.join()
+    }
+  }
+
+  @Test
+  fun testInterrupt_whileReadingBufferedResponseBody_cancelsRequestAndThrowsInterruptedIOException() {
+    server.enqueue(MockResponse().setResponseCode(200).setBody(Buffer().write(BODY_CONTENT)))
+
+    val client = OkHttpClient.Builder().addInterceptor(underTest).build()
+    val request = Request.Builder().url(server.url("/large-body")).build()
+
+    try {
+      client.newCall(request).execute().use { response ->
+        assertThat(response.code).isEqualTo(200)
+        val source = response.body.source()
+        // Read the first 8 KiB segment so that HttpEngineBodySource's 32 KiB direct buffer still
+        // holds unread bytes.
+        assertThat(source.readByteArray(8 * 1024)).hasLength(8 * 1024)
+        Thread.currentThread().interrupt()
+        assertThrows(InterruptedIOException::class.java) { source.readByteArray() }
+        assertThat(Thread.currentThread().isInterrupted).isTrue()
+      }
+      assertThat(Thread.interrupted()).isTrue()
+    } finally {
+      Thread.interrupted()
     }
   }
 

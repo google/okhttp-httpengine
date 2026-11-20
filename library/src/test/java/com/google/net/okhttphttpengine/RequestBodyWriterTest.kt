@@ -26,6 +26,7 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.google.common.truth.Truth.assertThat
 import java.io.FileNotFoundException
 import java.io.IOException
+import java.io.InterruptedIOException
 import java.nio.ByteBuffer
 import java.util.concurrent.CancellationException
 import java.util.concurrent.CompletableFuture
@@ -503,7 +504,7 @@ class RequestBodyWriterTest {
   }
 
   @Test
-  fun testWriteBody_threadInterruptedWhileWaitingForRead_restoresInterruptFlagAndThrowsTimeout() {
+  fun testWriteBody_threadInterruptedWhileWaitingForRead_restoresInterruptFlagAndThrowsInterruptedIOException() {
     val firstChunkComplete = CountDownLatch(1)
     val callerThread = Thread.currentThread()
     val requestBody =
@@ -532,11 +533,43 @@ class RequestBodyWriterTest {
     }
 
     try {
-      assertThrows(HttpEngineTimeoutException::class.java) { writer.handleUploadEvent(firstRead) }
+      assertThrows(InterruptedIOException::class.java) { writer.handleUploadEvent(firstRead) }
       assertThat(Thread.interrupted()).isTrue()
     } finally {
       Thread.interrupted()
       interrupter.get()
+    }
+  }
+
+  @Test
+  fun testWriteBody_threadInterruptedWhileActiveReadHeld_doesNotCommitReadAndThrowsInterruptedIOException() {
+    val requestBody =
+      object : RequestBody() {
+        override fun contentType(): MediaType? = null
+
+        override fun contentLength(): Long = 8 * 1024L
+
+        override fun writeTo(sink: BufferedSink) {
+          Thread.currentThread().interrupt()
+          try {
+            sink.write(ByteArray(8 * 1024))
+            sink.flush()
+          } catch (_: IOException) {
+            // Even if writeTo() swallows InterruptedIOException, writeBody() must rethrow it.
+          }
+        }
+      }
+    val writer = createWriter(requestBody)
+    val firstSink = TestUploadDataSink()
+    uploadDataProvider.read(firstSink, ByteBuffer.allocateDirect(16 * 1024))
+    val firstRead = eventQueue.takeUninterruptibly() as Event.UploadRead
+
+    try {
+      assertThrows(InterruptedIOException::class.java) { writer.handleUploadEvent(firstRead) }
+      assertThat(Thread.interrupted()).isTrue()
+      assertThat(firstSink.isDone()).isFalse()
+    } finally {
+      Thread.interrupted()
     }
   }
 

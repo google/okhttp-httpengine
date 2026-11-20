@@ -21,6 +21,7 @@ import android.net.http.UploadDataProvider as HttpEngineUploadDataProvider
 import android.net.http.UploadDataSink
 import android.net.http.UrlRequest
 import android.net.http.UrlResponseInfo
+import java.io.InterruptedIOException
 import java.nio.ByteBuffer
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit.MILLISECONDS
@@ -57,8 +58,8 @@ internal sealed interface Event {
  * [Event] queue connecting the HttpEngine thread to the user thread:
  * 1. The [UrlRequest.Callback] and [UploadDataProvider] methods run on the HttpEngine thread (via a
  *    direct executor), hold no mutable state, and only enqueue [Event]s onto [events].
- * 2. The dequeue methods ([takeUninterruptibly], [poll], [pollWithTimeout]) and state properties
- *    ([finished], [canceled]) are accessed exclusively on the user thread.
+ * 2. The dequeue methods ([take], [takeUninterruptibly], [poll], [pollWithTimeout]) and state
+ *    properties ([finished], [canceled]) are accessed exclusively on the user thread.
  */
 internal class CallbackEventQueue : UrlRequest.Callback {
   /**
@@ -80,7 +81,19 @@ internal class CallbackEventQueue : UrlRequest.Callback {
   var canceled = false
     private set
 
-  /** Dequeues the next [Event], blocking uninterruptibly until one is available. */
+  /**
+   * Dequeues the next [Event], blocking until one is available or throwing [InterruptedIOException]
+   * if the calling thread is interrupted.
+   */
+  @Throws(InterruptedIOException::class)
+  fun take(): Event = runInterruptibly { events.take().also(::onEventDequeued) }
+
+  /**
+   * Dequeues the next [Event], blocking uninterruptibly until one is available.
+   *
+   * This should only be used during cancellation cleanup when we must wait for HttpEngine's
+   * terminal callback even if the calling thread is already interrupted.
+   */
   fun takeUninterruptibly(): Event {
     var interrupted = false
     try {
@@ -103,20 +116,25 @@ internal class CallbackEventQueue : UrlRequest.Callback {
 
   /**
    * Dequeues the next [Event] using an OkHttp timeout (`0L` means no timeout), throwing
-   * [HttpEngineTimeoutException] if the poll times out or the calling thread is interrupted.
+   * [HttpEngineTimeoutException] if the poll times out or [InterruptedIOException] if the calling
+   * thread is interrupted.
    */
-  @Throws(HttpEngineTimeoutException::class)
+  @Throws(HttpEngineTimeoutException::class, InterruptedIOException::class)
   fun pollWithTimeout(timeoutMillis: Long): Event {
-    val effectiveTimeoutMillis = if (timeoutMillis == 0L) Long.MAX_VALUE else timeoutMillis
-    val event =
-      try {
-        events.poll(effectiveTimeoutMillis, MILLISECONDS)?.also(::onEventDequeued)
-      } catch (_: InterruptedException) {
-        Thread.currentThread().interrupt()
-        null
-      }
-    return event ?: throw HttpEngineTimeoutException()
+    if (timeoutMillis == 0L) {
+      return take()
+    }
+    return runInterruptibly { events.poll(timeoutMillis, MILLISECONDS)?.also(::onEventDequeued) }
+      ?: throw HttpEngineTimeoutException()
   }
+
+  private inline fun <T> runInterruptibly(block: () -> T): T =
+    try {
+      block()
+    } catch (e: InterruptedException) {
+      Thread.currentThread().interrupt()
+      throw InterruptedIOException("interrupted").apply { initCause(e) }
+    }
 
   private fun onEventDequeued(event: Event) {
     if (event is Event.Terminal) {
