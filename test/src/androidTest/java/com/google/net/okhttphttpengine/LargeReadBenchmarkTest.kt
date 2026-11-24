@@ -21,7 +21,6 @@ import android.util.Log
 import androidx.test.filters.SdkSuppress
 import androidx.test.platform.app.InstrumentationRegistry
 import com.google.common.truth.Truth.assertThat
-import com.google.net.okhttphttpengine.testing.HttpEngineTestAppRule
 import java.security.KeyFactory
 import java.security.KeyPair
 import java.security.cert.CertificateFactory
@@ -81,8 +80,6 @@ class LargeReadBenchmarkTest {
 
   @get:Rule val server = MockWebServer()
 
-  @get:Rule val httpEngineRule = HttpEngineTestAppRule()
-
   @JvmField @Parameter(0) var iterationName: String = ""
 
   @JvmField @Parameter(1) var responseSizeMb: Int = 0
@@ -133,10 +130,7 @@ class LargeReadBenchmarkTest {
 
   @Test
   fun testHttpEngineInterceptor() {
-    val callFactory =
-      OkHttpClient.Builder()
-        .addInterceptor(HttpEngineInterceptor.newBuilder(httpEngineRule.engine).build())
-        .build()
+    val callFactory = OkHttpClient.Builder().addInterceptor(HttpEngineInterceptor()).build()
     runAndMeasure("HttpEngineInterceptor", callFactory)
   }
 

@@ -17,32 +17,26 @@
 package com.google.net.okhttphttpengine
 
 import androidx.test.ext.junit.runners.AndroidJUnit4
-import com.google.net.okhttphttpengine.testing.HttpEngineTestAppRule
 import java.util.concurrent.TimeUnit.MILLISECONDS
 import okhttp3.CallTest
 import okhttp3.OkHttpClient
-import org.junit.Rule
 import org.junit.runner.RunWith
 
 @RunWith(AndroidJUnit4::class)
 class HttpEngineInterceptorCallTest : CallTest() {
 
-  @get:Rule val engineRule = HttpEngineTestAppRule()
-
   override fun createUnderTest(): OkHttpClient =
-    OkHttpClient.Builder()
-      .addInterceptor(HttpEngineInterceptor.newBuilder(engineRule.engine).build())
-      .build()
+    OkHttpClient.Builder().addInterceptor(HttpEngineInterceptor()).build()
 
   override fun createUnderTestWithReadTimeout(timeoutMillis: Int): OkHttpClient =
     OkHttpClient.Builder()
       .readTimeout(timeoutMillis.toLong(), MILLISECONDS)
-      .addInterceptor(HttpEngineInterceptor.newBuilder(engineRule.engine).build())
+      .addInterceptor(HttpEngineInterceptor())
       .build()
 
   override fun createUnderTestWithCallTimeout(timeoutMillis: Int): OkHttpClient =
     OkHttpClient.Builder()
       .callTimeout(timeoutMillis.toLong(), MILLISECONDS)
-      .addInterceptor(HttpEngineInterceptor.newBuilder(engineRule.engine).build())
+      .addInterceptor(HttpEngineInterceptor())
       .build()
 }

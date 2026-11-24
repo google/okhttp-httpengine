@@ -16,8 +16,6 @@
 
 package com.google.net.okhttphttpengine.proguardtest
 
-import android.content.Context
-import android.net.http.HttpEngine
 import com.google.net.okhttphttpengine.HttpEngineInterceptor
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -27,11 +25,10 @@ import okhttp3.RequestBody.Companion.toRequestBody
 /** Entry point kept by ProGuard to exercise okhttp-httpengine in a ProGuarded app. */
 object EntryPoint {
   @JvmStatic
-  fun sendPostRequest(context: Context, url: String, requestBody: String): String {
-    val httpEngine = HttpEngine.Builder(context).build()
+  fun sendPostRequest(url: String, requestBody: String): String {
     val client =
       OkHttpClient.Builder()
-        .addInterceptor(HttpEngineInterceptor.newBuilder(httpEngine).build())
+        .addInterceptor(HttpEngineInterceptor())
         .addInterceptor {
           throw AssertionError("HttpEngineInterceptor should have intercepted the request")
         }

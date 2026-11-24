@@ -18,8 +18,6 @@ package com.google.samples.httpengine.okhttptransport
 
 import android.annotation.SuppressLint
 import android.app.Activity
-import android.content.Context
-import android.net.http.HttpEngine
 import android.os.Bundle
 import android.os.SystemClock
 import android.view.View
@@ -40,7 +38,7 @@ import okhttp3.Response
 
 class OkHttpActivity : Activity() {
 
-  private val okHttpClient: OkHttpClient by lazy { getOkHttpClient(applicationContext) }
+  private val okHttpClient: OkHttpClient by lazy { getOkHttpClient() }
 
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
@@ -114,15 +112,11 @@ class OkHttpActivity : Activity() {
     /**
      * Returns a configured OkHttpClient.
      *
-     * @param context The application context.
      * @return An OkHttpClient with the HttpEngine transport installed.
      */
-    fun getOkHttpClient(context: Context): OkHttpClient {
-      // Initialize the HttpEngine
-      val httpEngine = HttpEngine.Builder(context).build()
-
+    fun getOkHttpClient(): OkHttpClient {
       // Initialize the HttpEngine transport for OkHttp
-      val httpEngineInterceptor = HttpEngineInterceptor.newBuilder(httpEngine).build()
+      val httpEngineInterceptor = HttpEngineInterceptor()
 
       // Initialize the OkHttp client with the HttpEngine transport
       return OkHttpClient.Builder().addInterceptor(httpEngineInterceptor).build()

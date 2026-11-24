@@ -17,7 +17,6 @@
 package com.google.net.okhttphttpengine.proguardtest
 
 import androidx.test.ext.junit.runners.AndroidJUnit4
-import androidx.test.platform.app.InstrumentationRegistry
 import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
@@ -72,9 +71,8 @@ class ProguardTest {
         }
 
       try {
-        val context = InstrumentationRegistry.getInstrumentation().targetContext
         val url = "http://127.0.0.1:${serverSocket.localPort}/test"
-        val actualResponseBody = EntryPoint.sendPostRequest(context, url, expectedRequestBody)
+        val actualResponseBody = EntryPoint.sendPostRequest(url, expectedRequestBody)
         assertEquals(expectedResponseBody, actualResponseBody)
 
         val (requestLine, actualRequestBody) = serverFuture.get(10, TimeUnit.SECONDS)

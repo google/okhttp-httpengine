@@ -17,7 +17,6 @@
 package com.google.net.okhttphttpengine
 
 import com.google.common.truth.Truth.assertThat
-import com.google.net.okhttphttpengine.testing.HttpEngineTestAppRule
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.mockwebserver.MockResponse
@@ -39,17 +38,12 @@ class ReadIntegrityTest {
 
   @get:Rule val server = MockWebServer()
 
-  @get:Rule val httpEngineRule = HttpEngineTestAppRule()
-
   /** The size of the response body to read. */
   @JvmField @Parameter(0) var responseSizeBytes: Int = 0
 
   @Test
   fun testReadIntegrity() {
-    val callFactory =
-      OkHttpClient.Builder()
-        .addInterceptor(HttpEngineInterceptor.newBuilder(httpEngineRule.engine).build())
-        .build()
+    val callFactory = OkHttpClient.Builder().addInterceptor(HttpEngineInterceptor()).build()
 
     val expectedResponseBody = TestUtils.generateRandomBytes(responseSizeBytes)
 

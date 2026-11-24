@@ -33,13 +33,16 @@ To use this library, add the HttpEngine interceptor to your `OkHttpClient`.
 > **Note**: Add the HttpEngine interceptor last, otherwise the subsequent
 > interceptors will be skipped.
 
-```java
-HttpEngine engine = new HttpEngine.Builder(context).build();
+```kotlin
+Config.setContext(applicationContext)
 
-OkHttpClient client = new OkHttpClient.Builder()
-   .addInterceptor(HttpEngineInterceptor.newBuilder(engine).build())
-   .build();
+val client = OkHttpClient.Builder()
+    .addInterceptor(HttpEngineInterceptor())
+    .build()
 ```
+
+You must call `Config.setContext(applicationContext)` once before making
+requests.
 
 And that's it! You can now benefit from the HttpEngine goodies while using
 OkHttp APIs as usual:
@@ -66,14 +69,15 @@ Retrofit retrofit = new Retrofit.Builder()
 
 ## Configuration
 
-The transport library is configured in two ways. The builder for the interceptor
-provides configuration options which directly affect how the interop layer
-behaves. Most of the network configuration (certificate pinning, proxies etc.)
-should be done directly in the `HttpEngine`.
+`HttpEngineInterceptor` creates and manages an internal `HttpEngine` instance
+using default settings. Direct `HttpEngine` / `HttpEngine.Builder` configuration
+is not currently exposed.
 
-We're open to providing convenience utilities which will simplify configuring
-the `HttpEngine` — please reach out and tell us more about your use case if this
-sounds interesting!
+Instead, the library is configured through your `OkHttpClient` options
+(currently read and write timeouts, `followRedirects`, `followSslRedirects`, and
+`cookieJar`) and `HttpEngineInterceptor.Builder` (reserved for interop-layer
+options). Call `Config.setContext(applicationContext)` once before making
+requests.
 
 ## Incompatibilities
 
@@ -83,12 +87,12 @@ incompatibilities of the two layers. We are aware of the following list of
 limitations and features that are not provided by the bridge:
 
 -   The entirety of OkHttp core is bypassed. This includes caching, retries,
-    authentication, and network interceptors. These features have to be enabled
-    directly on the `HttpEngine` or built on top of this library.
+    authentication, and network interceptors. These features are not currently
+    supported by the bridge and must be built on top of this library.
 -   It's not possible to set multiple values for a single header key in outgoing
     requests, HttpEngine uses the last value provided.
--   `Accept-Encoding` are automatically populated by HttpEngine based on the
-    engine configuration. Custom values are ignored.
+-   `Accept-Encoding` is automatically populated by HttpEngine. Custom values
+    are ignored.
 -   The `Response` object doesn't have the following fields set:
     -   `handshake`
     -   `networkResponse`
@@ -113,9 +117,10 @@ limitations and features that are not provided by the bridge:
     supported by this library either.
 -   If the HttpEngine interceptor isn't the last application interceptor, the
     subsequent interceptors are bypassed.
--   Most of the `OkHttpClient` network-related configuration which is handled by
-    the core network logic is bypassed and has to be reconfigured directly on
-    your `HttpEngine.Builder`.
+-   Most `OkHttpClient` network-related configuration handled by OkHttp's core
+    network logic (such as certificate pinning, proxies, custom DNS, socket
+    factories, and caching) is currently bypassed. Direct `HttpEngine`
+    configuration is not currently exposed.
 -   Intermediate `EventListener` stages are not being reported.
 
 ## For contributors

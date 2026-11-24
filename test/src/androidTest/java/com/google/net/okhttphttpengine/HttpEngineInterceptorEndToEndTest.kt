@@ -19,7 +19,6 @@ package com.google.net.okhttphttpengine
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.google.common.truth.Truth.assertThat
-import com.google.net.okhttphttpengine.testing.HttpEngineTestAppRule
 import java.io.FileNotFoundException
 import java.io.IOException
 import java.io.InterruptedIOException
@@ -66,13 +65,23 @@ import org.junit.runner.RunWith
 class HttpEngineInterceptorEndToEndTest {
 
   @get:Rule val server = MockWebServer()
-  @get:Rule val engineRule = HttpEngineTestAppRule()
 
   private lateinit var underTest: HttpEngineInterceptor
 
   @Before
   fun setUp() {
-    underTest = HttpEngineInterceptor.newBuilder(engineRule.engine).build()
+    underTest = HttpEngineInterceptor()
+  }
+
+  @Test
+  fun testBuilder_worksEndToEnd() {
+    server.dispatcher = ECHO_RESPONSE_DISPATCHER
+
+    assertEchoRequest(
+      Request.Builder().get().url(server.url("/google")).build(),
+      ByteArray(0),
+      HttpEngineInterceptor.Builder().build(),
+    )
   }
 
   @Test

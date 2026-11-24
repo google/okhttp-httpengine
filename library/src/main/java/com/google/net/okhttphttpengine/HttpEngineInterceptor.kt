@@ -35,30 +35,33 @@ import okhttp3.Response
  * 2. Some response fields are not being populated due to mismatches between HttpEngine's and
  *    OkHttp's architecture.
  */
-class HttpEngineInterceptor private constructor(private val converter: RequestResponseConverter) :
-  Interceptor {
+class HttpEngineInterceptor internal constructor(builder: Builder) : Interceptor {
+  /** Creates an [HttpEngineInterceptor] with default options. */
+  constructor() : this(Builder())
 
   @Throws(IOException::class)
   override fun intercept(chain: Interceptor.Chain): Response =
     RedirectHandler.execute(chain) { request ->
       CookieHandler.execute(request, chain.cookieJar) { requestWithCookies ->
-        converter.convert(
-          requestWithCookies,
-          chain.readTimeoutMillis(),
-          chain.writeTimeoutMillis(),
-          chain.call(),
-        )
+        RequestResponseConverter(globalHttpEngine)
+          .convert(
+            requestWithCookies,
+            chain.readTimeoutMillis(),
+            chain.writeTimeoutMillis(),
+            chain.call(),
+          )
       }
     }
 
   /** A builder for [HttpEngineInterceptor]. */
-  class Builder internal constructor(private val httpEngine: HttpEngine) {
+  class Builder() {
     /** Builds the interceptor. The same builder can be used to build multiple interceptors. */
-    fun build(): HttpEngineInterceptor = HttpEngineInterceptor(RequestResponseConverter(httpEngine))
+    fun build(): HttpEngineInterceptor = HttpEngineInterceptor(this)
   }
 
-  companion object {
-    /** Creates a [HttpEngineInterceptor] builder. */
-    fun newBuilder(httpEngine: HttpEngine): Builder = Builder(httpEngine)
+  private companion object {
+    private val globalHttpEngine: HttpEngine by lazy {
+      HttpEngine.Builder(Config.getContext()).build()
+    }
   }
 }
