@@ -1095,6 +1095,253 @@ class HttpEngineInterceptorEndToEndTest {
     assertThat(server.takeRequest().getHeader("Cookie")).isEqualTo("jar=2")
   }
 
+  @Test
+  fun testOnIntercept_receivesChainAndDefaultUseHttpEngine() {
+    val httpEngineAvailable = TestUtils.isHttpEngineAvailable()
+    server.enqueue(MockResponse().setBody("ok"))
+
+    val seenUseHttpEngine = mutableListOf<Boolean>()
+    val seenUpstreamHeader = AtomicReference<String>()
+    val seenReadTimeout = AtomicInteger()
+    val seenCall = AtomicReference<Call>()
+    val interceptor =
+      HttpEngineInterceptor.Builder()
+        .setOnIntercept { interception ->
+          seenUseHttpEngine.add(interception.useHttpEngine)
+          seenUpstreamHeader.set(interception.chain.request().header("X-Upstream"))
+          seenReadTimeout.set(interception.chain.readTimeoutMillis())
+          seenCall.set(interception.chain.call())
+        }
+        .build()
+
+    val client =
+      OkHttpClient.Builder()
+        .readTimeout(12_345, MILLISECONDS)
+        .addInterceptor { chain ->
+          chain.proceed(chain.request().newBuilder().header("X-Upstream", "from-upstream").build())
+        }
+        .addInterceptor(interceptor)
+        .build()
+
+    val call = client.newCall(Request.Builder().url(server.url("/inspect")).build())
+    call.execute().use { response ->
+      assertThat(response.code).isEqualTo(200)
+      assertThat(response.body.string()).isEqualTo("ok")
+    }
+
+    assertThat(seenUseHttpEngine).containsExactly(httpEngineAvailable)
+    assertThat(seenUpstreamHeader.get()).isEqualTo("from-upstream")
+    assertThat(seenReadTimeout.get()).isEqualTo(12_345)
+    assertThat(seenCall.get()).isSameInstanceAs(call)
+
+    val recordedRequest = server.takeRequest()
+    if (httpEngineAvailable) {
+      assertThat(recordedRequest.getHeader("User-Agent")).containsMatch("Cronet/.*")
+    } else {
+      assertThat(recordedRequest.getHeader("User-Agent")).containsMatch("okhttp/.*")
+    }
+  }
+
+  @Test
+  fun testOnIntercept_overrideUseHttpEngineFalse_fallsBackToOkHttp() {
+    val httpEngineAvailable = TestUtils.isHttpEngineAvailable()
+    server.enqueue(MockResponse().setBody("fallback-ok"))
+
+    val observedInitial = AtomicReference<Boolean>()
+    val downstreamCalls = AtomicInteger()
+    val networkCalls = AtomicInteger()
+    val interceptor =
+      HttpEngineInterceptor.Builder()
+        .setOnIntercept { interception ->
+          observedInitial.set(interception.useHttpEngine)
+          interception.useHttpEngine = false
+        }
+        .build()
+
+    val client =
+      OkHttpClient.Builder()
+        .addInterceptor(interceptor)
+        .addInterceptor { chain ->
+          downstreamCalls.incrementAndGet()
+          chain.proceed(chain.request())
+        }
+        .addNetworkInterceptor { chain ->
+          networkCalls.incrementAndGet()
+          chain.proceed(chain.request())
+        }
+        .build()
+
+    client.newCall(Request.Builder().url(server.url("/fallback")).build()).execute().use { response
+      ->
+      assertThat(response.code).isEqualTo(200)
+      assertThat(response.body.string()).isEqualTo("fallback-ok")
+      assertThat(response.networkResponse).isNotNull()
+    }
+
+    assertThat(observedInitial.get()).isEqualTo(httpEngineAvailable)
+    assertThat(downstreamCalls.get()).isEqualTo(1)
+    assertThat(networkCalls.get()).isEqualTo(1)
+    assertThat(server.takeRequest().getHeader("User-Agent")).containsMatch("okhttp/.*")
+  }
+
+  @Test
+  fun testOnIntercept_selectivePerCallOverride() {
+    val httpEngineAvailable = TestUtils.isHttpEngineAvailable()
+    server.enqueue(MockResponse().setBody("default-response"))
+    server.enqueue(MockResponse().setBody("okhttp-response"))
+
+    val interceptor =
+      HttpEngineInterceptor.Builder()
+        .setOnIntercept { interception ->
+          if (interception.chain.request().url.encodedPath == "/force-okhttp") {
+            interception.useHttpEngine = false
+          }
+        }
+        .build()
+
+    val client = OkHttpClient.Builder().addInterceptor(interceptor).build()
+
+    client.newCall(Request.Builder().url(server.url("/default")).build()).execute().use { response
+      ->
+      assertThat(response.body.string()).isEqualTo("default-response")
+    }
+    val defaultReq = server.takeRequest()
+    if (httpEngineAvailable) {
+      assertThat(defaultReq.getHeader("User-Agent")).containsMatch("Cronet/.*")
+    } else {
+      assertThat(defaultReq.getHeader("User-Agent")).containsMatch("okhttp/.*")
+    }
+
+    client.newCall(Request.Builder().url(server.url("/force-okhttp")).build()).execute().use {
+      response ->
+      assertThat(response.body.string()).isEqualTo("okhttp-response")
+      assertThat(response.networkResponse).isNotNull()
+    }
+    assertThat(server.takeRequest().getHeader("User-Agent")).containsMatch("okhttp/.*")
+  }
+
+  @Test
+  fun testOnIntercept_overrideUseHttpEngineTrue_respectsDeviceAvailability() {
+    val httpEngineAvailable = TestUtils.isHttpEngineAvailable()
+    val downstreamCalls = AtomicInteger()
+    val interceptor =
+      HttpEngineInterceptor.Builder()
+        .setOnIntercept { interception -> interception.useHttpEngine = true }
+        .build()
+    val client =
+      OkHttpClient.Builder()
+        .addInterceptor(interceptor)
+        .addInterceptor { chain ->
+          downstreamCalls.incrementAndGet()
+          chain.proceed(chain.request())
+        }
+        .build()
+
+    if (httpEngineAvailable) {
+      server.enqueue(MockResponse().setBody("httpengine-ok"))
+      client.newCall(Request.Builder().url(server.url("/forced")).build()).execute().use { response
+        ->
+        assertThat(response.code).isEqualTo(200)
+        assertThat(response.body.string()).isEqualTo("httpengine-ok")
+        assertThat(response.networkResponse).isNull()
+      }
+      assertThat(server.takeRequest().getHeader("User-Agent")).containsMatch("Cronet/.*")
+      assertThat(downstreamCalls.get()).isEqualTo(0)
+    } else {
+      val thrown =
+        assertThrows(UnsupportedOperationException::class.java) {
+          client.newCall(Request.Builder().url(server.url("/forced")).build()).execute()
+        }
+      assertThat(thrown).hasMessageThat().contains("HttpEngine")
+      assertThat(downstreamCalls.get()).isEqualTo(0)
+      assertThat(server.requestCount).isEqualTo(0)
+    }
+  }
+
+  @Test
+  fun testOnIntercept_calledOnceAcrossRedirects() {
+    server.enqueue(MockResponse().setResponseCode(302).addHeader("Location", "/b"))
+    server.enqueue(MockResponse().setResponseCode(200).setBody("done"))
+
+    val seenPaths = mutableListOf<String>()
+    val interceptor =
+      HttpEngineInterceptor.Builder()
+        .setOnIntercept { interception ->
+          seenPaths.add(interception.chain.request().url.encodedPath)
+        }
+        .build()
+    val client = OkHttpClient.Builder().addInterceptor(interceptor).build()
+
+    client.newCall(Request.Builder().url(server.url("/a")).build()).execute().use { response ->
+      assertThat(response.code).isEqualTo(200)
+      assertThat(response.body.string()).isEqualTo("done")
+    }
+
+    assertThat(seenPaths).containsExactly("/a")
+    assertThat(server.requestCount).isEqualTo(2)
+  }
+
+  @Test
+  fun testOnIntercept_exceptionPropagatesFromExecute() {
+    val expected = IOException("blocked by callback")
+    val downstreamCalls = AtomicInteger()
+    val interceptor = HttpEngineInterceptor.Builder().setOnIntercept { throw expected }.build()
+    val client =
+      OkHttpClient.Builder()
+        .addInterceptor(interceptor)
+        .addInterceptor { chain ->
+          downstreamCalls.incrementAndGet()
+          chain.proceed(chain.request())
+        }
+        .build()
+
+    val thrown =
+      assertThrows(IOException::class.java) {
+        client.newCall(Request.Builder().url(server.url("/fail")).build()).execute()
+      }
+
+    assertThat(thrown).isSameInstanceAs(expected)
+    assertThat(downstreamCalls.get()).isEqualTo(0)
+    assertThat(server.requestCount).isEqualTo(0)
+  }
+
+  @Test
+  fun testOnIntercept_builderReuseAndReset() {
+    server.enqueue(MockResponse().setBody("first"))
+    server.enqueue(MockResponse().setBody("second"))
+    server.enqueue(MockResponse().setBody("third"))
+
+    val builder = HttpEngineInterceptor.Builder()
+    val firstCalls = AtomicInteger()
+    val secondCalls = AtomicInteger()
+
+    val first = builder.setOnIntercept { firstCalls.incrementAndGet() }.build()
+    val second = builder.setOnIntercept { secondCalls.incrementAndGet() }.build()
+    val reset = builder.setOnIntercept().build()
+
+    OkHttpClient.Builder()
+      .addInterceptor(first)
+      .build()
+      .newCall(Request.Builder().url(server.url("/1")).build())
+      .execute()
+      .use { assertThat(it.body.string()).isEqualTo("first") }
+    OkHttpClient.Builder()
+      .addInterceptor(second)
+      .build()
+      .newCall(Request.Builder().url(server.url("/2")).build())
+      .execute()
+      .use { assertThat(it.body.string()).isEqualTo("second") }
+    OkHttpClient.Builder()
+      .addInterceptor(reset)
+      .build()
+      .newCall(Request.Builder().url(server.url("/3")).build())
+      .execute()
+      .use { assertThat(it.body.string()).isEqualTo("third") }
+
+    assertThat(firstCalls.get()).isEqualTo(1)
+    assertThat(secondCalls.get()).isEqualTo(1)
+  }
+
   private fun enableProtocol(protocol: Protocol) {
     val context = InstrumentationRegistry.getInstrumentation().context
     val certificate =

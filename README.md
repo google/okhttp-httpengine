@@ -80,9 +80,22 @@ is not currently exposed.
 
 Instead, the library is configured through your `OkHttpClient` options
 (currently read and write timeouts, `followRedirects`, `followSslRedirects`, and
-`cookieJar`) and `HttpEngineInterceptor.Builder` (reserved for interop-layer
-options). Call `Config.setContext(applicationContext)` once before making
-requests.
+`cookieJar`) and `HttpEngineInterceptor.Builder`. Call
+`Config.setContext(applicationContext)` once before making requests.
+
+To observe or override whether `HttpEngine` is used on a per-call basis, pass a
+callback to `HttpEngineInterceptor.Builder.setOnIntercept`:
+
+```kotlin
+val interceptor = HttpEngineInterceptor.Builder()
+    .setOnIntercept { interception ->
+        // Observe the request via interception.chain (do not call proceed()).
+        if (interception.chain.request().url.host == "fallback.example") {
+            interception.useHttpEngine = false
+        }
+    }
+    .build()
+```
 
 ## Incompatibilities
 

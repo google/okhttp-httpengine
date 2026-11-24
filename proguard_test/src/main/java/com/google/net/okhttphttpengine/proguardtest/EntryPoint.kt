@@ -46,4 +46,44 @@ object EntryPoint {
       return response.body.string()
     }
   }
+
+  @JvmStatic
+  fun sendPostRequestWithFallbackOverride(
+    url: String,
+    requestBody: String,
+    expectedInitialUseHttpEngine: Boolean,
+  ): String {
+    val interceptor =
+      HttpEngineInterceptor.Builder()
+        .setOnIntercept { error("Callback should have been cleared by setOnIntercept()") }
+        .setOnIntercept()
+        .setOnIntercept { interception ->
+          check(interception.chain.request().url.toString() == url) {
+            "Unexpected URL in Interception.chain: ${interception.chain.request().url}"
+          }
+          check(interception.useHttpEngine == expectedInitialUseHttpEngine) {
+            "Expected initial useHttpEngine=$expectedInitialUseHttpEngine, got" +
+              " ${interception.useHttpEngine}"
+          }
+          interception.useHttpEngine = false
+        }
+        .build()
+    val client =
+      OkHttpClient.Builder()
+        .addInterceptor(interceptor)
+        .addInterceptor { chain ->
+          // Reached because onIntercept overrides useHttpEngine to false.
+          chain.proceed(chain.request().newBuilder().header(FALLBACK_HEADER_NAME, "true").build())
+        }
+        .build()
+    val request =
+      Request.Builder()
+        .url(url)
+        .post(requestBody.toRequestBody("text/plain; charset=utf-8".toMediaType()))
+        .build()
+    client.newCall(request).execute().use { response ->
+      check(response.code == 200) { "Unexpected response code: ${response.code}" }
+      return response.body.string()
+    }
+  }
 }

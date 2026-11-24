@@ -44,8 +44,39 @@ class ProguardTest {
   fun sendPostRequest_roundTripsWithLocalServer() {
     val expectedRequestBody = "Hello from okhttp-httpengine!"
     val expectedResponseBody = "Hello from test server!"
-    val executor = Executors.newSingleThreadExecutor()
+    val recorded =
+      runWithLocalServer(expectedResponseBody) { url ->
+        assertEquals(expectedResponseBody, EntryPoint.sendPostRequest(url, expectedRequestBody))
+      }
+    assertEquals("POST /test HTTP/1.1", recorded.requestLine)
+    assertEquals(expectedRequestBody, recorded.body)
+    assertEquals(!isHttpEngineAvailable(), recorded.sawFallbackHeader)
+  }
 
+  @Test
+  fun sendPostRequestWithFallbackOverride_roundTripsViaOkHttpFallback() {
+    val expectedRequestBody = "Hello from onIntercept fallback!"
+    val expectedResponseBody = "Hello from test server!"
+    val recorded =
+      runWithLocalServer(expectedResponseBody) { url ->
+        val actualResponseBody =
+          EntryPoint.sendPostRequestWithFallbackOverride(
+            url,
+            expectedRequestBody,
+            expectedInitialUseHttpEngine = isHttpEngineAvailable(),
+          )
+        assertEquals(expectedResponseBody, actualResponseBody)
+      }
+    assertEquals("POST /test HTTP/1.1", recorded.requestLine)
+    assertEquals(expectedRequestBody, recorded.body)
+    assertEquals(true, recorded.sawFallbackHeader)
+  }
+
+  private fun runWithLocalServer(
+    expectedResponseBody: String,
+    block: (url: String) -> Unit,
+  ): RecordedHttpRequest {
+    val executor = Executors.newSingleThreadExecutor()
     ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { serverSocket ->
       serverSocket.soTimeout = 10_000
       val serverFuture =
@@ -85,14 +116,8 @@ class ProguardTest {
         }
 
       try {
-        val url = "http://127.0.0.1:${serverSocket.localPort}/test"
-        val actualResponseBody = EntryPoint.sendPostRequest(url, expectedRequestBody)
-        assertEquals(expectedResponseBody, actualResponseBody)
-
-        val recorded = serverFuture.get(10, TimeUnit.SECONDS)
-        assertEquals("POST /test HTTP/1.1", recorded.requestLine)
-        assertEquals(expectedRequestBody, recorded.body)
-        assertEquals(!isHttpEngineAvailable(), recorded.sawFallbackHeader)
+        block("http://127.0.0.1:${serverSocket.localPort}/test")
+        return serverFuture.get(10, TimeUnit.SECONDS)
       } finally {
         executor.shutdownNow()
       }
