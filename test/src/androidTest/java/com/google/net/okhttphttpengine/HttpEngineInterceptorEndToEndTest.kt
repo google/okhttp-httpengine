@@ -264,7 +264,7 @@ class HttpEngineInterceptorEndToEndTest {
         .build()
 
     client.newCall(request).execute().use { response ->
-      assertThat(response.protocol).isEqualTo(expectedCleartextProtocol())
+      assertThat(response.protocol).isEqualTo(Protocol.HTTP_1_1)
       assertThat(response.code).isEqualTo(303)
 
       assertThat(response.headers.toMultimap())
@@ -335,7 +335,7 @@ class HttpEngineInterceptorEndToEndTest {
         .build()
 
     client.newCall(request).execute().use { response ->
-      assertThat(response.protocol).isEqualTo(expectedCleartextProtocol())
+      assertThat(response.protocol).isEqualTo(Protocol.HTTP_1_1)
       assertThat(response.code).isEqualTo(200)
 
       assertThat(response.headers.toMultimap())
@@ -1648,11 +1648,6 @@ class HttpEngineInterceptorEndToEndTest {
         }
       }
 
-    private fun expectedCleartextProtocol(): Protocol =
-      // HttpEngine reports an empty negotiatedProtocol for cleartext HTTP/1.1, which
-      // ResponseConverter maps to HTTP_1_0; standard OkHttp reports HTTP_1_1.
-      if (TestUtils.isHttpEngineAvailable()) Protocol.HTTP_1_0 else Protocol.HTTP_1_1
-
     private fun assertEchoRequest(
       request: Request,
       expectedBody: ByteArray,
@@ -1660,7 +1655,7 @@ class HttpEngineInterceptorEndToEndTest {
     ) {
       val client = OkHttpClient.Builder().addInterceptor(interceptorUnderTest).build()
       client.newCall(request).execute().use { response ->
-        assertThat(response.protocol).isEqualTo(expectedCleartextProtocol())
+        assertThat(response.protocol).isEqualTo(Protocol.HTTP_1_1)
         assertThat(response.code).isEqualTo(200)
 
         for (requestHeaderName in request.headers.names()) {

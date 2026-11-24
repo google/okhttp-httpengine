@@ -148,14 +148,25 @@ internal object ResponseConverter {
 
   /** Converts HttpEngine's negotiated protocol string to OkHttp's [Protocol]. */
   private fun convertProtocol(negotiatedProtocol: String): Protocol =
-    // See
-    // https://www.iana.org/assignments/tls-extensiontype-values/tls-extensiontype-values.xhtml#alpn-protocol-ids
+    // See Chromium's net/http/http_connection_info.cc and net/socket/next_proto.cc for the
+    // strings emitted by HttpEngine's UrlResponseInfo.getNegotiatedProtocol(), and
+    // https://www.iana.org/assignments/tls-extensiontype-values/tls-extensiontype-values.xhtml#alpn-protocol-ids.
     when {
-      // TODO: Should be h3 for newer OkHttp
-      "quic" in negotiatedProtocol || "h3" in negotiatedProtocol -> Protocol.QUIC
-      "spdy" in negotiatedProtocol || "h2" in negotiatedProtocol -> Protocol.HTTP_2
-      "http/1.1" in negotiatedProtocol -> Protocol.HTTP_1_1
-      else -> Protocol.HTTP_1_0
+      // Check "h3" before "quic" because Chromium reports IETF QUIC v2 (RFC 9369) HTTP/3 as
+      // "h3/quic2draft08". Matches OkHttp's Protocol.get() prefix matching for "h3" drafts.
+      negotiatedProtocol.startsWith("h3") -> Protocol.HTTP_3
+      // Check "quic" before "spdy" because legacy Cronet strings like "quic/1+spdy/3" contain
+      // both, and gQUIC strings like "http/2+quic/46" do not start with "quic".
+      "quic" in negotiatedProtocol -> Protocol.QUIC
+      negotiatedProtocol.startsWith("h2") || negotiatedProtocol.startsWith("spdy") ->
+        Protocol.HTTP_2
+      negotiatedProtocol == "http/1.0" -> Protocol.HTTP_1_0
+      // Includes "http/1.1", as well as "unknown" (from NextProtoToString(kProtoUnknown)) and ""
+      // (per UrlResponseInfo.getNegotiatedProtocol() docs / non-ALPN cache entries), which
+      // HttpEngine reports whenever ALPN was not negotiated (all cleartext HTTP/1.x and HTTPS
+      // without ALPN). HttpEngine does not expose the response status-line HTTP version, so
+      // default to HTTP_1_1 to match OkHttp's behavior when ALPN is absent.
+      else -> Protocol.HTTP_1_1
     }
 
   /** Returns the last header value for the given name, or null if the header isn't present. */

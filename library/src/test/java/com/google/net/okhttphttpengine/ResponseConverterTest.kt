@@ -20,6 +20,7 @@ import android.net.http.HeaderBlock
 import android.net.http.UrlResponseInfo
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.google.common.truth.Truth.assertThat
+import com.google.common.truth.Truth.assertWithMessage
 import java.nio.charset.StandardCharsets.UTF_8
 import java.util.AbstractMap
 import okhttp3.MediaType.Companion.toMediaType
@@ -137,16 +138,65 @@ class ResponseConverterTest {
   }
 
   @Test
-  fun testNegotiatedProtocol_unknownValue_fallsBackToHttp1() {
+  fun testNegotiatedProtocol_http3() {
+    for (negotiatedProtocol in
+      listOf("h3", "h3-29", "h3-Q050", "h3-T051", "h3/quic2draft08", "h3/quic2draft01")) {
+      assertConvertedProtocol(negotiatedProtocol, Protocol.HTTP_3)
+    }
+  }
+
+  @Test
+  fun testNegotiatedProtocol_quic() {
+    for (negotiatedProtocol in
+      listOf(
+        "quic",
+        "http/2+quic",
+        "http/2+quic/43",
+        "http/2+quic/46",
+        "http2+quic/999",
+        "quic/1+spdy/3",
+      )) {
+      assertConvertedProtocol(negotiatedProtocol, Protocol.QUIC)
+    }
+  }
+
+  @Test
+  fun testNegotiatedProtocol_http2() {
+    for (negotiatedProtocol in listOf("h2", "h2c", "spdy/3", "spdy/3.1")) {
+      assertConvertedProtocol(negotiatedProtocol, Protocol.HTTP_2)
+    }
+  }
+
+  @Test
+  fun testNegotiatedProtocol_http1_1() {
+    assertConvertedProtocol("http/1.1", Protocol.HTTP_1_1)
+  }
+
+  @Test
+  fun testNegotiatedProtocol_http1_0() {
+    assertConvertedProtocol("http/1.0", Protocol.HTTP_1_0)
+  }
+
+  @Test
+  fun testNegotiatedProtocol_emptyOrUnknown_fallsBackToHttp1_1() {
+    for (negotiatedProtocol in listOf("", "unknown", "CoolCustomProtocol", "oauth2", "auth3")) {
+      assertConvertedProtocol(negotiatedProtocol, Protocol.HTTP_1_1)
+    }
+  }
+
+  private fun assertConvertedProtocol(negotiatedProtocol: String, expectedProtocol: Protocol) {
     val responseInfo =
       object : GoogleComResponseInfo() {
-        override fun getNegotiatedProtocol(): String = "CoolCustomProtocol"
+        override fun getNegotiatedProtocol(): String = negotiatedProtocol
       }
 
-    val actualResponse =
-      ResponseConverter.toResponse(GOOGLE_COM_REQUEST, responseInfo, createGoogleComBodySource())
-    assertThat(actualResponse.protocol).isEqualTo(Protocol.HTTP_1_0)
-    assertThat(actualResponse.body.string()).isEqualTo(GOOGLE_COM_BODY)
+    ResponseConverter.toResponse(GOOGLE_COM_REQUEST, responseInfo, createGoogleComBodySource())
+      .use { actualResponse ->
+        assertWithMessage("negotiatedProtocol=%s", negotiatedProtocol)
+          .that(actualResponse.protocol)
+          .isEqualTo(expectedProtocol)
+        assertThat(actualResponse.body.string()).isEqualTo(GOOGLE_COM_BODY)
+      }
   }
 
   private open class GoogleComResponseInfo : UrlResponseInfo() {
