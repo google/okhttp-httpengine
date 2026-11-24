@@ -77,6 +77,28 @@ Retrofit retrofit = new Retrofit.Builder()
     .build();
 ```
 
+### Verifying that requests use HttpEngine
+
+Because `HttpEngineInterceptor` transparently falls back to standard OkHttp when
+`HttpEngine` is unavailable or when a call uses an unsupported feature, we
+recommend temporarily passing `InterceptionLogger::logToLogcat` to
+`setOnIntercept` during early experimentation to confirm your traffic is
+actually going through `HttpEngine` and not falling back unexpectedly:
+
+```kotlin
+val interceptor = HttpEngineInterceptor.Builder()
+    .setOnIntercept(InterceptionLogger::logToLogcat)
+    .build()
+```
+
+This writes an `INFO` line to logcat (tag `HttpEngineTransportForOkHttp`) when a
+call is about to go through HttpEngine, or a `WARNING` line listing the reasons
+when it falls back.
+
+> **Warning**: **Do not use `InterceptionLogger.logToLogcat` in production.** It
+> spams **every** intercepted request's full URL (which may include sensitive
+> query parameters or tokens) and a full stack trace to logcat.
+
 ## Configuration
 
 `HttpEngineInterceptor` creates and manages an internal `HttpEngine` instance
@@ -104,6 +126,11 @@ val interceptor = HttpEngineInterceptor.Builder()
     }
     .build()
 ```
+
+For a ready-made debugging helper during early experimentation, see
+[Verifying that requests use HttpEngine](#verifying-that-requests-use-httpengine)
+(remember to remove `InterceptionLogger.logToLogcat` before shipping to
+production).
 
 ## Incompatibilities
 

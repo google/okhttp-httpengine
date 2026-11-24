@@ -17,6 +17,7 @@
 package com.google.net.okhttphttpengine.proguardtest
 
 import com.google.net.okhttphttpengine.HttpEngineInterceptor
+import com.google.net.okhttphttpengine.InterceptionLogger
 import com.google.net.okhttphttpengine.UnsupportedReason
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -56,9 +57,11 @@ object EntryPoint {
   ): String {
     val interceptor =
       HttpEngineInterceptor.Builder()
+        .setOnIntercept(InterceptionLogger::logToLogcat)
         .setOnIntercept { error("Callback should have been cleared by setOnIntercept()") }
         .setOnIntercept()
         .setOnIntercept { interception ->
+          InterceptionLogger.logToLogcat(interception)
           check(interception.chain.request().url.toString() == url) {
             "Unexpected URL in Interception.chain: ${interception.chain.request().url}"
           }

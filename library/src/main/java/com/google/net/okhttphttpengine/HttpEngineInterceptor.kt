@@ -170,6 +170,11 @@ class HttpEngineInterceptor internal constructor(builder: Builder) : Interceptor
      * Calling this method multiple times replaces any previously registered callback. Calling the
      * zero-argument [setOnIntercept] overload resets the callback to a no-op.
      *
+     * During early experimentation and local debugging, consider passing
+     * [InterceptionLogger.logToLogcat] (`InterceptionLogger::logToLogcat`) to log whether each
+     * request uses `HttpEngine` or falls back to OkHttp. **Do not use `InterceptionLogger` in
+     * production** as it spams full URLs to logcat.
+     *
      * Exceptions thrown from the callback are propagated from [HttpEngineInterceptor.intercept].
      *
      * @param onIntercept callback invoked before executing each intercepted call

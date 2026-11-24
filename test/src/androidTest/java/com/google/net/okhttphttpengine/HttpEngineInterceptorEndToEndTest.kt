@@ -1593,6 +1593,38 @@ class HttpEngineInterceptorEndToEndTest {
     assertThat(server.takeRequest().getHeader("User-Agent")).containsMatch(expectedUserAgent)
   }
 
+  @Test
+  fun testOnIntercept_logToLogcat_executesNormallyForSupportedAndFallbackCalls() {
+    val httpEngineAvailable = TestUtils.isHttpEngineAvailable()
+    val expectedDefaultUserAgent = if (httpEngineAvailable) "Cronet/.*" else "okhttp/.*"
+    val interceptor =
+      HttpEngineInterceptor.Builder().setOnIntercept(InterceptionLogger::logToLogcat).build()
+
+    server.enqueue(MockResponse().setBody("supported-ok"))
+    val supportedClient = OkHttpClient.Builder().addInterceptor(interceptor).build()
+    supportedClient
+      .newCall(Request.Builder().url(server.url("/logged?foo=bar")).build())
+      .execute()
+      .use { response ->
+        assertThat(response.code).isEqualTo(200)
+        assertThat(response.body.string()).isEqualTo("supported-ok")
+      }
+    assertThat(server.takeRequest().getHeader("User-Agent")).containsMatch(expectedDefaultUserAgent)
+
+    server.enqueue(MockResponse().setBody("fallback-ok"))
+    val fallbackClient =
+      OkHttpClient.Builder().retryOnConnectionFailure(false).addInterceptor(interceptor).build()
+    fallbackClient
+      .newCall(Request.Builder().url(server.url("/fallback?baz=qux")).build())
+      .execute()
+      .use { response ->
+        assertThat(response.code).isEqualTo(200)
+        assertThat(response.body.string()).isEqualTo("fallback-ok")
+        assertThat(response.networkResponse).isNotNull()
+      }
+    assertThat(server.takeRequest().getHeader("User-Agent")).containsMatch("okhttp/.*")
+  }
+
   private fun expectedUnsupportedReasonClasses(
     vararg featureClasses: Class<out UnsupportedReason>
   ): Set<Class<out UnsupportedReason>> = buildSet {
