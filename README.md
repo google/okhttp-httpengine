@@ -88,13 +88,16 @@ Instead, the library is configured through your `OkHttpClient` options
 `cookieJar`) and `HttpEngineInterceptor.Builder`. Call
 `Config.setContext(applicationContext)` once before making requests.
 
-To observe or override whether `HttpEngine` is used on a per-call basis, pass a
-callback to `HttpEngineInterceptor.Builder.setOnIntercept`:
+To observe why a call falls back or override whether `HttpEngine` is used on a
+per-call basis, pass a callback to
+`HttpEngineInterceptor.Builder.setOnIntercept`:
 
 ```kotlin
 val interceptor = HttpEngineInterceptor.Builder()
     .setOnIntercept { interception ->
         // Observe the request via interception.chain (do not call proceed()).
+        // Inspect interception.unsupportedReasons for any detected reasons why
+        // HttpEngine cannot be used by default (e.g. UnsupportedReason.CustomDns).
         if (interception.chain.request().url.host == "fallback.example") {
             interception.useHttpEngine = false
         }

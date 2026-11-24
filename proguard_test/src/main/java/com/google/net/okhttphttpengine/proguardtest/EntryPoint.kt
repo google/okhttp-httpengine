@@ -17,6 +17,7 @@
 package com.google.net.okhttphttpengine.proguardtest
 
 import com.google.net.okhttphttpengine.HttpEngineInterceptor
+import com.google.net.okhttphttpengine.UnsupportedReason
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -64,6 +65,18 @@ object EntryPoint {
           check(interception.useHttpEngine == expectedInitialUseHttpEngine) {
             "Expected initial useHttpEngine=$expectedInitialUseHttpEngine, got" +
               " ${interception.useHttpEngine}"
+          }
+          val reasons = interception.unsupportedReasons
+          if (expectedInitialUseHttpEngine) {
+            check(reasons.isEmpty()) { "Expected empty unsupportedReasons, got $reasons" }
+          } else {
+            val reason = reasons.single()
+            check(reason is UnsupportedReason.HttpEngineUnavailable) {
+              "Expected HttpEngineUnavailable, got $reason"
+            }
+            check(reason.toString() == "HttpEngineUnavailable") {
+              "Unexpected toString() under R8/ProGuard: $reason"
+            }
           }
           interception.useHttpEngine = false
         }

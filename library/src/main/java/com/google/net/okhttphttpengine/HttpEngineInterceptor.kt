@@ -20,6 +20,7 @@ import androidx.annotation.VisibleForTesting
 import java.io.IOException
 import java.net.Proxy
 import java.net.ProxySelector
+import java.util.Collections
 import javax.net.SocketFactory
 import javax.net.ssl.HostnameVerifier
 import okhttp3.Authenticator
@@ -64,7 +65,8 @@ class HttpEngineInterceptor internal constructor(builder: Builder) : Interceptor
    * Information and per-call configuration for a single intercepted [okhttp3.Call], passed to the
    * callback registered with [Builder.setOnIntercept].
    */
-  class Interception internal constructor(chain: Interceptor.Chain, useHttpEngine: Boolean) {
+  class Interception
+  internal constructor(chain: Interceptor.Chain, unsupportedReasons: Set<UnsupportedReason>) {
     /**
      * The [Interceptor.Chain] for the specific [okhttp3.Call] being intercepted.
      *
@@ -74,25 +76,36 @@ class HttpEngineInterceptor internal constructor(builder: Builder) : Interceptor
     val chain: Interceptor.Chain = chain
 
     /**
+     * An unmodifiable set of reasons why the interceptor does not support executing this
+     * [okhttp3.Call] via `HttpEngine`, or empty if no unsupported conditions were detected.
+     *
+     * All detectable reasons are collected for every call, including when Android's platform
+     * `android.net.http.HttpEngine` API itself is not available
+     * ([UnsupportedReason.HttpEngineUnavailable]). This reflects the interceptor's initial
+     * assessment and is not affected by modifying [useHttpEngine].
+     *
+     * Note that some unsupported OkHttp features cannot currently be detected via
+     * [Interceptor.Chain] and will not appear in this set. Iteration order is unspecified and may
+     * change between versions.
+     */
+    val unsupportedReasons: Set<UnsupportedReason> = Collections.unmodifiableSet(unsupportedReasons)
+
+    /**
      * Whether HttpEngine will be used for this [okhttp3.Call].
      *
      * If `false`, HttpEngine will not be used for this call and this interceptor turns into a
      * no-op, falling back to standard OkHttp (`chain.proceed(chain.request())`).
      *
-     * The initial value is `false` if Android's platform `android.net.http.HttpEngine` API is not
-     * available on this device, or if the interceptor detects that the call uses an unsupported
-     * OkHttp feature (such as custom DNS, socket factory, hostname verifier, certificate pinning,
-     * authentication, caching, proxy configuration, call or connect timeout, disabled retry on
-     * connection failure, explicit `Accept-Encoding` header, `only-if-cached` request directive, or
-     * a duplex request body). Otherwise, the initial value is `true`.
+     * Initially `true` if and only if [unsupportedReasons] is empty.
      *
      * Callbacks may change this property to override the interceptor's decision. Overriding it to
      * `true` when `HttpEngine` is available forces execution through `HttpEngine` even if an
      * unsupported OkHttp feature is configured (at the caller's own risk). However, setting it to
-     * `true` when `HttpEngine` is not available on the device causes
-     * [HttpEngineInterceptor.intercept] to throw [UnsupportedOperationException].
+     * `true` when `HttpEngine` is not available on the device
+     * ([UnsupportedReason.HttpEngineUnavailable]) causes [HttpEngineInterceptor.intercept] to throw
+     * [UnsupportedOperationException].
      */
-    var useHttpEngine: Boolean = useHttpEngine
+    var useHttpEngine: Boolean = unsupportedReasons.isEmpty()
   }
 
   @Throws(IOException::class)
@@ -122,9 +135,9 @@ class HttpEngineInterceptor internal constructor(builder: Builder) : Interceptor
     httpEngineAvailable: Boolean,
     getDefaultProxySelector: () -> ProxySelector? = ProxySelector::getDefault,
   ): Boolean {
-    val useHttpEngineByDefault =
-      httpEngineAvailable && isCallSupported(chain, getDefaultProxySelector)
-    val interception = Interception(chain, useHttpEngineByDefault)
+    val unsupportedReasons =
+      collectUnsupportedReasons(chain, httpEngineAvailable, getDefaultProxySelector)
+    val interception = Interception(chain, unsupportedReasons)
     onIntercept(interception)
     if (!interception.useHttpEngine) {
       return false
@@ -152,7 +165,7 @@ class HttpEngineInterceptor internal constructor(builder: Builder) : Interceptor
      *
      * If `HttpEngine` is not available on the device, or if the call uses an unsupported OkHttp
      * feature, the callback is still invoked with [Interception.useHttpEngine] initially set to
-     * `false`.
+     * `false` and [Interception.unsupportedReasons] populated with all detected reasons.
      *
      * Calling this method multiple times replaces any previously registered callback. Calling the
      * zero-argument [setOnIntercept] overload resets the callback to a no-op.
@@ -184,13 +197,15 @@ private class DefaultOkHttpClientValues(
   val hostnameVerifier: HostnameVerifier,
   val connectTimeoutMillis: Int,
   val socketFactory: SocketFactory,
+  val nullProxySelector: ProxySelector,
 )
 
 private val defaultOkHttpClientValues: DefaultOkHttpClientValues by lazy {
   // Pass Proxy.NO_PROXY and ConnectionSpec.CLEARTEXT so building this reference client avoids
   // calling ProxySelector.getDefault() (which may change at runtime or throw SecurityException)
   // and avoids initializing the platform TLS stack (which triggers StrictMode slow-call notices
-  // on Android).
+  // on Android). Passing Proxy.NO_PROXY also causes OkHttp to populate `proxySelector` with its
+  // internal `NullProxySelector` singleton.
   val defaultClient =
     OkHttpClient.Builder()
       .proxy(Proxy.NO_PROXY)
@@ -200,20 +215,25 @@ private val defaultOkHttpClientValues: DefaultOkHttpClientValues by lazy {
     hostnameVerifier = defaultClient.hostnameVerifier,
     connectTimeoutMillis = defaultClient.connectTimeoutMillis,
     socketFactory = defaultClient.socketFactory,
+    nullProxySelector = defaultClient.proxySelector,
   )
 }
 
 /**
- * Returns `true` if the current [HttpEngineInterceptor] implementation supports executing [chain]
- * via `HttpEngine`, or `false` if the call uses an unsupported feature and should fall back to
- * standard OkHttp.
+ * Collects all detectable [UnsupportedReason]s for executing [chain] via `HttpEngine`, or returns
+ * an empty set if the call is supported.
  */
-private fun isCallSupported(
+private fun collectUnsupportedReasons(
   chain: Interceptor.Chain,
+  httpEngineAvailable: Boolean,
   getDefaultProxySelector: () -> ProxySelector?,
-): Boolean {
+): Set<UnsupportedReason> = buildSet {
   val request = chain.request()
   val defaults = defaultOkHttpClientValues
+
+  if (!httpEngineAvailable) {
+    add(UnsupportedReason.HttpEngineUnavailable())
+  }
 
   // Application interceptors: upstream interceptors have already executed before us.
   // TODO: Detect and fall back if any application interceptors are configured after
@@ -222,19 +242,19 @@ private fun isCallSupported(
 
   // Custom DNS: not supported by HttpEngine.
   if (chain.dns !== Dns.SYSTEM) {
-    return false
+    add(UnsupportedReason.CustomDns())
   }
 
   // Custom SocketFactory: not supported by HttpEngine.
   if (chain.socketFactory !== defaults.socketFactory) {
-    return false
+    add(UnsupportedReason.CustomSocketFactory())
   }
 
   // SSL SocketFactory / TrustManager (and cleartext-only connection specs):
   // If TLS has been disabled (e.g. ConnectionSpec.CLEARTEXT only) or cleared via
   // chain.withSslSocketFactory(null, null), fall back so OkHttp enforces the restriction.
   if (chain.sslSocketFactoryOrNull == null || chain.x509TrustManagerOrNull == null) {
-    return false
+    add(UnsupportedReason.TlsDisabled())
   }
   // TODO: Detect and fall back (or support) custom non-null SSLSocketFactory / X509TrustManager
   // once OkHttp makes it possible to distinguish them from the default platform instances
@@ -243,7 +263,7 @@ private fun isCallSupported(
   // SSL HostnameVerifier: not yet supported.
   // TODO: Remove this fallback once custom HostnameVerifier support is implemented.
   if (chain.hostnameVerifier !== defaults.hostnameVerifier) {
-    return false
+    add(UnsupportedReason.CustomHostnameVerifier())
   }
 
   // SSL Certificate pinning: not yet supported.
@@ -255,7 +275,7 @@ private fun isCallSupported(
   // TODO: Pass pins through to HttpEngine.Builder.addPublicKeyPins (falling back only for
   // unsupported options like single-wildcard `*.` patterns or SHA-1 pins).
   if (chain.certificatePinner.pins.isNotEmpty()) {
-    return false
+    add(UnsupportedReason.CertificatePinning())
   }
 
   // SSL Connection specs: cleartext-only clients are detected via sslSocketFactoryOrNull == null
@@ -283,14 +303,14 @@ private fun isCallSupported(
   // TODO: Remove this fallback once callTimeout is fully enforced through response body reading.
   val callTimeout = chain.call().timeout()
   if (callTimeout.timeoutNanos() != 0L || callTimeout.hasDeadline()) {
-    return false
+    add(UnsupportedReason.CallTimeout())
   }
 
   // Connect timeout: not yet implemented.
   // TODO: Remove this fallback once connectTimeout is implemented. Note that OkHttp does not
   // distinguish leaving connectTimeout unset from explicitly setting it to the default (10s).
   if (chain.connectTimeoutMillis() != defaults.connectTimeoutMillis) {
-    return false
+    add(UnsupportedReason.CustomConnectTimeout())
   }
 
   // Read / write timeouts: partially supported via RequestRunner and RequestBodyWriter.
@@ -298,7 +318,7 @@ private fun isCallSupported(
   // Request authentication: not supported (HttpEngineInterceptor does not handle 401 challenges).
   // TODO: revisit - we may need to at least partially support this for e.g. OAuth workflows.
   if (chain.authenticator !== Authenticator.NONE) {
-    return false
+    add(UnsupportedReason.CustomAuthenticator())
   }
 
   // Redirects (followRedirects / followSslRedirects): supported via RedirectHandler.
@@ -309,7 +329,7 @@ private fun isCallSupported(
   // implemented; with retryOnConnectionFailure == true (the default), we cannot distinguish callers
   // that rely on OkHttp's retry behavior from default clients.
   if (!chain.retryOnConnectionFailure) {
-    return false
+    add(UnsupportedReason.RetryOnConnectionFailureDisabled())
   }
 
   // Auto-added headers / cookies (cookieJar): supported via CookieHandler and
@@ -319,14 +339,17 @@ private fun isCallSupported(
   // transparently decodes encodings it supports, so fall back when Accept-Encoding is explicitly
   // set on the request.
   if (request.header("Accept-Encoding") != null) {
-    return false
+    add(UnsupportedReason.ExplicitAcceptEncodingHeader())
   }
 
   // Caching: not yet implemented. Also handle Cache-Control: only-if-cached, where standard OkHttp
   // returns a synthetic 504 response without hitting the network even when cache is null.
-  // TODO: Remove this fallback once caching is implemented.
-  if (chain.cache != null || request.cacheControl.onlyIfCached) {
-    return false
+  // TODO: Remove these fallbacks once caching is implemented.
+  if (chain.cache != null) {
+    add(UnsupportedReason.CacheConfigured())
+  }
+  if (request.cacheControl.onlyIfCached) {
+    add(UnsupportedReason.OnlyIfCachedRequest())
   }
 
   // Network interceptors (including Android Studio Network Inspector):
@@ -337,7 +360,7 @@ private fun isCallSupported(
   // bypasses the system proxy (whereas HttpEngine uses the system proxy by default).
   // TODO: Implement proxy support via HttpEngine.Builder.setProxyOptions where possible.
   if (chain.proxy != null) {
-    return false
+    add(UnsupportedReason.ExplicitProxy())
   }
   val defaultProxySelector =
     try {
@@ -345,14 +368,19 @@ private fun isCallSupported(
     } catch (_: SecurityException) {
       null
     }
+  // When OkHttpClient.Builder is configured with an explicit proxy, OkHttp automatically assigns
+  // its internal NullProxySelector to proxySelector. Avoid reporting a spurious
+  // CustomProxySelector alongside ExplicitProxy in that case.
+  val isImplicitNullProxySelector =
+    chain.proxy != null && chain.proxySelector === defaults.nullProxySelector
   // TODO: It is not possible to detect whether ProxySelector.setDefault(...) was called globally
   // with a custom selector before the OkHttpClient was built, because ProxySelector exposes no API
   // to distinguish the platform default from a custom global default.
-  if (chain.proxySelector !== defaultProxySelector) {
-    return false
+  if (!isImplicitNullProxySelector && chain.proxySelector !== defaultProxySelector) {
+    add(UnsupportedReason.CustomProxySelector())
   }
   if (chain.proxyAuthenticator !== Authenticator.NONE) {
-    return false
+    add(UnsupportedReason.CustomProxyAuthenticator())
   }
 
   // Event listeners: intentionally do NOT fall back when an EventListener is installed. Even
@@ -367,7 +395,7 @@ private fun isCallSupported(
 
   // Duplex request bodies (bidirectional streaming): not supported via UrlRequest.
   if (request.body?.isDuplex() == true) {
-    return false
+    add(UnsupportedReason.DuplexRequestBody())
   }
 
   // HTTP/2 pings (pingIntervalMillis):
@@ -375,6 +403,4 @@ private fun isCallSupported(
 
   // Fast fallback (Happy Eyeballs):
   // TODO: Detect non-default fastFallback once OkHttp exposes it on Interceptor.Chain.
-
-  return true
 }

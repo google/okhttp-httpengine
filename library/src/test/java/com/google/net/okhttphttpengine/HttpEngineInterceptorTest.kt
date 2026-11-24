@@ -102,24 +102,28 @@ class HttpEngineInterceptorTest {
   }
 
   private fun assertFallsBackToOkHttp(
+    vararg expectedReasons: UnsupportedReason,
     request: Request = defaultRequest,
+    httpEngineAvailable: Boolean = true,
     configureClient: OkHttpClient.Builder.() -> Unit = {},
     configureCall: (Call) -> Unit = {},
     upstreamInterceptor: ((Interceptor.Chain) -> Response)? = null,
     getDefaultProxySelector: () -> ProxySelector? = ProxySelector::getDefault,
   ) {
     var observedInitialUseHttpEngine: Boolean? = null
+    var observedReasons: Set<UnsupportedReason>? = null
     val interceptor =
       HttpEngineInterceptor.Builder()
         .setOnIntercept { interception ->
           observedInitialUseHttpEngine = interception.useHttpEngine
+          observedReasons = interception.unsupportedReasons
         }
         .build()
 
     val (useHttpEngine, _) =
       evaluateShouldUseHttpEngine(
         interceptor,
-        httpEngineAvailable = true,
+        httpEngineAvailable = httpEngineAvailable,
         request = request,
         configureClient = configureClient,
         configureCall = configureCall,
@@ -128,6 +132,7 @@ class HttpEngineInterceptorTest {
       )
 
     assertThat(observedInitialUseHttpEngine).isFalse()
+    assertThat(observedReasons).containsExactlyElementsIn(expectedReasons)
     assertThat(useHttpEngine).isFalse()
   }
 
@@ -139,10 +144,12 @@ class HttpEngineInterceptorTest {
     getDefaultProxySelector: () -> ProxySelector? = ProxySelector::getDefault,
   ) {
     var observedInitialUseHttpEngine: Boolean? = null
+    var observedReasons: Set<UnsupportedReason>? = null
     val interceptor =
       HttpEngineInterceptor.Builder()
         .setOnIntercept { interception ->
           observedInitialUseHttpEngine = interception.useHttpEngine
+          observedReasons = interception.unsupportedReasons
         }
         .build()
 
@@ -158,6 +165,7 @@ class HttpEngineInterceptorTest {
       )
 
     assertThat(observedInitialUseHttpEngine).isTrue()
+    assertThat(observedReasons).isEmpty()
     assertThat(useHttpEngine).isTrue()
   }
 
@@ -181,6 +189,7 @@ class HttpEngineInterceptorTest {
   fun testShouldUseHttpEngine_onIntercept_httpEngineAvailable_defaultsToTrue() {
     var callbackCalls = 0
     var observedInitialUseHttpEngine: Boolean? = null
+    var observedReasons: Set<UnsupportedReason>? = null
     var observedChain: Interceptor.Chain? = null
     var observedThread: Thread? = null
 
@@ -189,6 +198,7 @@ class HttpEngineInterceptorTest {
         .setOnIntercept { interception ->
           callbackCalls++
           observedInitialUseHttpEngine = interception.useHttpEngine
+          observedReasons = interception.unsupportedReasons
           observedChain = interception.chain
           observedThread = Thread.currentThread()
         }
@@ -200,6 +210,7 @@ class HttpEngineInterceptorTest {
     assertThat(useHttpEngine).isTrue()
     assertThat(callbackCalls).isEqualTo(1)
     assertThat(observedInitialUseHttpEngine).isTrue()
+    assertThat(observedReasons).isEmpty()
     assertThat(observedChain).isSameInstanceAs(expectedChain)
     assertThat(observedThread).isSameInstanceAs(Thread.currentThread())
   }
@@ -240,6 +251,7 @@ class HttpEngineInterceptorTest {
   fun testShouldUseHttpEngine_onIntercept_httpEngineUnavailable_defaultsToFalse() {
     var callbackCalls = 0
     var observedInitialUseHttpEngine: Boolean? = null
+    var observedReasons: Set<UnsupportedReason>? = null
     var observedChain: Interceptor.Chain? = null
 
     val interceptor =
@@ -247,6 +259,7 @@ class HttpEngineInterceptorTest {
         .setOnIntercept { interception ->
           callbackCalls++
           observedInitialUseHttpEngine = interception.useHttpEngine
+          observedReasons = interception.unsupportedReasons
           observedChain = interception.chain
         }
         .build()
@@ -257,6 +270,7 @@ class HttpEngineInterceptorTest {
     assertThat(useHttpEngine).isFalse()
     assertThat(callbackCalls).isEqualTo(1)
     assertThat(observedInitialUseHttpEngine).isFalse()
+    assertThat(observedReasons).containsExactly(UnsupportedReason.HttpEngineUnavailable())
     assertThat(observedChain).isSameInstanceAs(expectedChain)
   }
 
@@ -450,14 +464,15 @@ class HttpEngineInterceptorTest {
   @Test
   fun testFallback_customDns_clientBuilder_fallsBackToOkHttp() {
     val customDns = Dns { listOf(InetAddress.getLoopbackAddress()) }
-    assertFallsBackToOkHttp(configureClient = { dns(customDns) })
+    assertFallsBackToOkHttp(UnsupportedReason.CustomDns(), configureClient = { dns(customDns) })
   }
 
   @Test
   fun testFallback_customDns_chainOverride_fallsBackToOkHttp() {
     val customDns = Dns { listOf(InetAddress.getLoopbackAddress()) }
     assertFallsBackToOkHttp(
-      upstreamInterceptor = { chain -> chain.withDns(customDns).proceed(chain.request()) }
+      UnsupportedReason.CustomDns(),
+      upstreamInterceptor = { chain -> chain.withDns(customDns).proceed(chain.request()) },
     )
   }
 
@@ -473,16 +488,20 @@ class HttpEngineInterceptorTest {
 
   @Test
   fun testFallback_customSocketFactory_clientBuilder_fallsBackToOkHttp() {
-    assertFallsBackToOkHttp(configureClient = { socketFactory(stubSocketFactory()) })
+    assertFallsBackToOkHttp(
+      UnsupportedReason.CustomSocketFactory(),
+      configureClient = { socketFactory(stubSocketFactory()) },
+    )
   }
 
   @Test
   fun testFallback_customSocketFactory_chainOverride_fallsBackToOkHttp() {
     val customFactory = stubSocketFactory()
     assertFallsBackToOkHttp(
+      UnsupportedReason.CustomSocketFactory(),
       upstreamInterceptor = { chain ->
         chain.withSocketFactory(customFactory).proceed(chain.request())
-      }
+      },
     )
   }
 
@@ -502,6 +521,7 @@ class HttpEngineInterceptorTest {
   fun testFallback_cleartextOnlyConnectionSpecs_fallsBackToOkHttp() {
     val cleartextRequest = Request.Builder().url("http://example.test/path").build()
     assertFallsBackToOkHttp(
+      UnsupportedReason.TlsDisabled(),
       request = cleartextRequest,
       configureClient = { connectionSpecs(listOf(ConnectionSpec.CLEARTEXT)) },
     )
@@ -510,15 +530,16 @@ class HttpEngineInterceptorTest {
   @Test
   fun testFallback_nullSslSocketFactoryViaChain_fallsBackToOkHttp() {
     assertFallsBackToOkHttp(
+      UnsupportedReason.TlsDisabled(),
       upstreamInterceptor = { chain ->
         chain.withSslSocketFactory(null, null).proceed(chain.request())
-      }
+      },
     )
   }
 
   @Test
   fun testFallback_nullSslSocketFactoryOnly_fallsBackToOkHttp() {
-    assertFallsBackWithWrappedChain { delegate ->
+    assertFallsBackWithWrappedChain(UnsupportedReason.TlsDisabled()) { delegate ->
       object : Interceptor.Chain by delegate {
         override val sslSocketFactoryOrNull: SSLSocketFactory? = null
       }
@@ -527,7 +548,7 @@ class HttpEngineInterceptorTest {
 
   @Test
   fun testFallback_nullX509TrustManagerOnly_fallsBackToOkHttp() {
-    assertFallsBackWithWrappedChain { delegate ->
+    assertFallsBackWithWrappedChain(UnsupportedReason.TlsDisabled()) { delegate ->
       object : Interceptor.Chain by delegate {
         override val x509TrustManagerOrNull: X509TrustManager? = null
       }
@@ -537,16 +558,20 @@ class HttpEngineInterceptorTest {
   @Test
   fun testFallback_customHostnameVerifier_clientBuilder_fallsBackToOkHttp() {
     val customVerifier = HostnameVerifier { _, _ -> true }
-    assertFallsBackToOkHttp(configureClient = { hostnameVerifier(customVerifier) })
+    assertFallsBackToOkHttp(
+      UnsupportedReason.CustomHostnameVerifier(),
+      configureClient = { hostnameVerifier(customVerifier) },
+    )
   }
 
   @Test
   fun testFallback_customHostnameVerifier_chainOverride_fallsBackToOkHttp() {
     val customVerifier = HostnameVerifier { _, _ -> true }
     assertFallsBackToOkHttp(
+      UnsupportedReason.CustomHostnameVerifier(),
       upstreamInterceptor = { chain ->
         chain.withHostnameVerifier(customVerifier).proceed(chain.request())
-      }
+      },
     )
   }
 
@@ -574,7 +599,10 @@ class HttpEngineInterceptorTest {
       CertificatePinner.Builder()
         .add("example.test", "sha256/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
         .build()
-    assertFallsBackToOkHttp(configureClient = { certificatePinner(pinner) })
+    assertFallsBackToOkHttp(
+      UnsupportedReason.CertificatePinning(),
+      configureClient = { certificatePinner(pinner) },
+    )
   }
 
   @Test
@@ -585,7 +613,10 @@ class HttpEngineInterceptorTest {
       CertificatePinner.Builder()
         .add("other.example", "sha256/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
         .build()
-    assertFallsBackToOkHttp(configureClient = { certificatePinner(pinner) })
+    assertFallsBackToOkHttp(
+      UnsupportedReason.CertificatePinning(),
+      configureClient = { certificatePinner(pinner) },
+    )
   }
 
   @Test
@@ -595,9 +626,10 @@ class HttpEngineInterceptorTest {
         .add("**.example.test", "sha256/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
         .build()
     assertFallsBackToOkHttp(
+      UnsupportedReason.CertificatePinning(),
       upstreamInterceptor = { chain ->
         chain.withCertificatePinner(pinner).proceed(chain.request())
-      }
+      },
     )
   }
 
@@ -621,17 +653,26 @@ class HttpEngineInterceptorTest {
 
   @Test
   fun testFallback_callTimeout_clientBuilder_fallsBackToOkHttp() {
-    assertFallsBackToOkHttp(configureClient = { callTimeout(5, TimeUnit.SECONDS) })
+    assertFallsBackToOkHttp(
+      UnsupportedReason.CallTimeout(),
+      configureClient = { callTimeout(5, TimeUnit.SECONDS) },
+    )
   }
 
   @Test
   fun testFallback_callTimeout_perCallTimeout_fallsBackToOkHttp() {
-    assertFallsBackToOkHttp(configureCall = { it.timeout().timeout(5, TimeUnit.SECONDS) })
+    assertFallsBackToOkHttp(
+      UnsupportedReason.CallTimeout(),
+      configureCall = { it.timeout().timeout(5, TimeUnit.SECONDS) },
+    )
   }
 
   @Test
   fun testFallback_callTimeout_perCallDeadline_fallsBackToOkHttp() {
-    assertFallsBackToOkHttp(configureCall = { it.timeout().deadline(5, TimeUnit.SECONDS) })
+    assertFallsBackToOkHttp(
+      UnsupportedReason.CallTimeout(),
+      configureCall = { it.timeout().deadline(5, TimeUnit.SECONDS) },
+    )
   }
 
   @Test
@@ -651,17 +692,27 @@ class HttpEngineInterceptorTest {
 
   @Test
   fun testFallback_connectTimeout_nonDefault_fallsBackToOkHttp() {
-    assertFallsBackToOkHttp(configureClient = { connectTimeout(5, TimeUnit.SECONDS) })
-    assertFallsBackToOkHttp(configureClient = { connectTimeout(0, TimeUnit.MILLISECONDS) })
-    assertFallsBackToOkHttp(configureClient = { connectTimeout(30, TimeUnit.SECONDS) })
+    assertFallsBackToOkHttp(
+      UnsupportedReason.CustomConnectTimeout(),
+      configureClient = { connectTimeout(5, TimeUnit.SECONDS) },
+    )
+    assertFallsBackToOkHttp(
+      UnsupportedReason.CustomConnectTimeout(),
+      configureClient = { connectTimeout(0, TimeUnit.MILLISECONDS) },
+    )
+    assertFallsBackToOkHttp(
+      UnsupportedReason.CustomConnectTimeout(),
+      configureClient = { connectTimeout(30, TimeUnit.SECONDS) },
+    )
   }
 
   @Test
   fun testFallback_connectTimeout_chainOverride_fallsBackToOkHttp() {
     assertFallsBackToOkHttp(
+      UnsupportedReason.CustomConnectTimeout(),
       upstreamInterceptor = { chain ->
         chain.withConnectTimeout(5, TimeUnit.SECONDS).proceed(chain.request())
-      }
+      },
     )
   }
 
@@ -716,16 +767,20 @@ class HttpEngineInterceptorTest {
   @Test
   fun testFallback_customAuthenticator_clientBuilder_fallsBackToOkHttp() {
     val authenticator = Authenticator { _, _ -> null }
-    assertFallsBackToOkHttp(configureClient = { authenticator(authenticator) })
+    assertFallsBackToOkHttp(
+      UnsupportedReason.CustomAuthenticator(),
+      configureClient = { authenticator(authenticator) },
+    )
   }
 
   @Test
   fun testFallback_customAuthenticator_chainOverride_fallsBackToOkHttp() {
     val authenticator = Authenticator { _, _ -> null }
     assertFallsBackToOkHttp(
+      UnsupportedReason.CustomAuthenticator(),
       upstreamInterceptor = { chain ->
         chain.withAuthenticator(authenticator).proceed(chain.request())
-      }
+      },
     )
   }
 
@@ -743,15 +798,19 @@ class HttpEngineInterceptorTest {
 
   @Test
   fun testFallback_retryOnConnectionFailureFalse_clientBuilder_fallsBackToOkHttp() {
-    assertFallsBackToOkHttp(configureClient = { retryOnConnectionFailure(false) })
+    assertFallsBackToOkHttp(
+      UnsupportedReason.RetryOnConnectionFailureDisabled(),
+      configureClient = { retryOnConnectionFailure(false) },
+    )
   }
 
   @Test
   fun testFallback_retryOnConnectionFailureFalse_chainOverride_fallsBackToOkHttp() {
     assertFallsBackToOkHttp(
+      UnsupportedReason.RetryOnConnectionFailureDisabled(),
       upstreamInterceptor = { chain ->
         chain.withRetryOnConnectionFailure(false).proceed(chain.request())
-      }
+      },
     )
   }
 
@@ -769,18 +828,22 @@ class HttpEngineInterceptorTest {
   @Test
   fun testFallback_acceptEncodingHeader_fallsBackToOkHttp() {
     assertFallsBackToOkHttp(
-      request = defaultRequest.newBuilder().header("Accept-Encoding", "gzip").build()
+      UnsupportedReason.ExplicitAcceptEncodingHeader(),
+      request = defaultRequest.newBuilder().header("Accept-Encoding", "gzip").build(),
     )
     assertFallsBackToOkHttp(
-      request = defaultRequest.newBuilder().header("accept-encoding", "identity").build()
+      UnsupportedReason.ExplicitAcceptEncodingHeader(),
+      request = defaultRequest.newBuilder().header("accept-encoding", "identity").build(),
     )
     assertFallsBackToOkHttp(
-      request = defaultRequest.newBuilder().header("Accept-Encoding", "").build()
+      UnsupportedReason.ExplicitAcceptEncodingHeader(),
+      request = defaultRequest.newBuilder().header("Accept-Encoding", "").build(),
     )
     assertFallsBackToOkHttp(
+      UnsupportedReason.ExplicitAcceptEncodingHeader(),
       upstreamInterceptor = { chain ->
         chain.proceed(chain.request().newBuilder().header("Accept-Encoding", "br").build())
-      }
+      },
     )
   }
 
@@ -797,14 +860,20 @@ class HttpEngineInterceptorTest {
 
   @Test
   fun testFallback_cache_clientBuilder_fallsBackToOkHttp() {
-    withTempCache { cache -> assertFallsBackToOkHttp(configureClient = { cache(cache) }) }
+    withTempCache { cache ->
+      assertFallsBackToOkHttp(
+        UnsupportedReason.CacheConfigured(),
+        configureClient = { cache(cache) },
+      )
+    }
   }
 
   @Test
   fun testFallback_cache_chainOverride_fallsBackToOkHttp() {
     withTempCache { cache ->
       assertFallsBackToOkHttp(
-        upstreamInterceptor = { chain -> chain.withCache(cache).proceed(chain.request()) }
+        UnsupportedReason.CacheConfigured(),
+        upstreamInterceptor = { chain -> chain.withCache(cache).proceed(chain.request()) },
       )
     }
   }
@@ -823,29 +892,78 @@ class HttpEngineInterceptorTest {
   @Test
   fun testFallback_onlyIfCached_fallsBackToOkHttp() {
     assertFallsBackToOkHttp(
-      request = defaultRequest.newBuilder().cacheControl(CacheControl.FORCE_CACHE).build()
+      UnsupportedReason.OnlyIfCachedRequest(),
+      request = defaultRequest.newBuilder().cacheControl(CacheControl.FORCE_CACHE).build(),
     )
     assertFallsBackToOkHttp(
+      UnsupportedReason.OnlyIfCachedRequest(),
       request =
-        defaultRequest.newBuilder().header("cache-control", "max-stale=60, only-if-cached").build()
+        defaultRequest.newBuilder().header("cache-control", "max-stale=60, only-if-cached").build(),
     )
     assertFallsBackToOkHttp(
+      UnsupportedReason.OnlyIfCachedRequest(),
       upstreamInterceptor = { chain ->
         chain.proceed(chain.request().newBuilder().cacheControl(CacheControl.FORCE_CACHE).build())
-      }
+      },
     )
+  }
+
+  @Test
+  fun testFallback_cacheAndOnlyIfCached_reportsBothReasons() {
+    withTempCache { cache ->
+      assertFallsBackToOkHttp(
+        UnsupportedReason.CacheConfigured(),
+        UnsupportedReason.OnlyIfCachedRequest(),
+        request = defaultRequest.newBuilder().cacheControl(CacheControl.FORCE_CACHE).build(),
+        configureClient = { cache(cache) },
+      )
+    }
   }
 
   @Test
   fun testFallback_explicitProxy_fallsBackToOkHttp() {
     val httpProxy = Proxy(Proxy.Type.HTTP, InetSocketAddress.createUnresolved("proxy.test", 8080))
-    assertFallsBackToOkHttp(configureClient = { proxy(httpProxy) })
-    assertFallsBackToOkHttp(configureClient = { proxy(Proxy.NO_PROXY) })
     assertFallsBackToOkHttp(
-      upstreamInterceptor = { chain -> chain.withProxy(httpProxy).proceed(chain.request()) }
+      UnsupportedReason.ExplicitProxy(),
+      configureClient = { proxy(httpProxy) },
     )
     assertFallsBackToOkHttp(
-      upstreamInterceptor = { chain -> chain.withProxy(Proxy.NO_PROXY).proceed(chain.request()) }
+      UnsupportedReason.ExplicitProxy(),
+      configureClient = { proxy(Proxy.NO_PROXY) },
+    )
+    assertFallsBackToOkHttp(
+      UnsupportedReason.ExplicitProxy(),
+      upstreamInterceptor = { chain -> chain.withProxy(httpProxy).proceed(chain.request()) },
+    )
+    assertFallsBackToOkHttp(
+      UnsupportedReason.ExplicitProxy(),
+      upstreamInterceptor = { chain -> chain.withProxy(Proxy.NO_PROXY).proceed(chain.request()) },
+    )
+    // OkHttp replaces proxySelector with NullProxySelector when proxy() is set; ensure we do not
+    // double-report CustomProxySelector even when default proxy selector is unavailable.
+    assertFallsBackToOkHttp(
+      UnsupportedReason.ExplicitProxy(),
+      configureClient = { proxy(httpProxy) },
+      getDefaultProxySelector = { null },
+    )
+  }
+
+  @Test
+  fun testFallback_explicitProxyAndCustomProxySelector_reportsBothReasons() {
+    val httpProxy = Proxy(Proxy.Type.HTTP, InetSocketAddress.createUnresolved("proxy.test", 8080))
+    assertFallsBackToOkHttp(
+      UnsupportedReason.ExplicitProxy(),
+      UnsupportedReason.CustomProxySelector(),
+      configureClient = { proxySelector(stubProxySelector()) },
+      upstreamInterceptor = { chain -> chain.withProxy(httpProxy).proceed(chain.request()) },
+    )
+    assertFallsBackToOkHttp(
+      UnsupportedReason.ExplicitProxy(),
+      UnsupportedReason.CustomProxySelector(),
+      configureClient = { proxy(httpProxy) },
+      upstreamInterceptor = { chain ->
+        chain.withProxySelector(stubProxySelector()).proceed(chain.request())
+      },
     )
   }
 
@@ -856,6 +974,7 @@ class HttpEngineInterceptorTest {
     // When OkHttpClient is built with an explicit proxy, it replaces proxySelector with
     // NullProxySelector; clearing proxy alone leaves NullProxySelector and must still fall back.
     assertFallsBackToOkHttp(
+      UnsupportedReason.CustomProxySelector(),
       configureClient = { proxy(Proxy.NO_PROXY) },
       upstreamInterceptor = { chain -> chain.withProxy(null).proceed(chain.request()) },
     )
@@ -869,16 +988,20 @@ class HttpEngineInterceptorTest {
 
   @Test
   fun testFallback_customProxySelector_clientBuilder_fallsBackToOkHttp() {
-    assertFallsBackToOkHttp(configureClient = { proxySelector(stubProxySelector()) })
+    assertFallsBackToOkHttp(
+      UnsupportedReason.CustomProxySelector(),
+      configureClient = { proxySelector(stubProxySelector()) },
+    )
   }
 
   @Test
   fun testFallback_customProxySelector_chainOverride_fallsBackToOkHttp() {
     val customSelector = stubProxySelector()
     assertFallsBackToOkHttp(
+      UnsupportedReason.CustomProxySelector(),
       upstreamInterceptor = { chain ->
         chain.withProxySelector(customSelector).proceed(chain.request())
-      }
+      },
     )
   }
 
@@ -896,27 +1019,37 @@ class HttpEngineInterceptorTest {
 
   @Test
   fun testFallback_nullDefaultProxySelector_fallsBackToOkHttp() {
-    assertFallsBackToOkHttp(getDefaultProxySelector = { null })
+    assertFallsBackToOkHttp(
+      UnsupportedReason.CustomProxySelector(),
+      getDefaultProxySelector = { null },
+    )
   }
 
   @Test
   fun testFallback_defaultProxySelectorThrowsSecurityException_fallsBackToOkHttp() {
-    assertFallsBackToOkHttp(getDefaultProxySelector = { throw SecurityException("denied") })
+    assertFallsBackToOkHttp(
+      UnsupportedReason.CustomProxySelector(),
+      getDefaultProxySelector = { throw SecurityException("denied") },
+    )
   }
 
   @Test
   fun testFallback_customProxyAuthenticator_clientBuilder_fallsBackToOkHttp() {
     val authenticator = Authenticator { _, _ -> null }
-    assertFallsBackToOkHttp(configureClient = { proxyAuthenticator(authenticator) })
+    assertFallsBackToOkHttp(
+      UnsupportedReason.CustomProxyAuthenticator(),
+      configureClient = { proxyAuthenticator(authenticator) },
+    )
   }
 
   @Test
   fun testFallback_customProxyAuthenticator_chainOverride_fallsBackToOkHttp() {
     val authenticator = Authenticator { _, _ -> null }
     assertFallsBackToOkHttp(
+      UnsupportedReason.CustomProxyAuthenticator(),
       upstreamInterceptor = { chain ->
         chain.withProxyAuthenticator(authenticator).proceed(chain.request())
-      }
+      },
     )
   }
 
@@ -959,22 +1092,173 @@ class HttpEngineInterceptorTest {
       }
     val duplexRequest =
       Request.Builder().url("https://example.test/duplex").post(duplexBody).build()
-    assertFallsBackToOkHttp(request = duplexRequest)
+    assertFallsBackToOkHttp(UnsupportedReason.DuplexRequestBody(), request = duplexRequest)
     assertFallsBackToOkHttp(
+      UnsupportedReason.DuplexRequestBody(),
       upstreamInterceptor = { chain ->
         chain.proceed(chain.request().newBuilder().post(duplexBody).build())
-      }
+      },
     )
+  }
+
+  @Test
+  fun testFallback_collectsAllReasonsIncludingWhenHttpEngineUnavailable() {
+    val customDns = Dns { listOf(InetAddress.getLoopbackAddress()) }
+    val customVerifier = HostnameVerifier { _, _ -> true }
+    val pinner =
+      CertificatePinner.Builder()
+        .add("example.test", "sha256/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
+        .build()
+    val authenticator = Authenticator { _, _ -> null }
+    val httpProxy = Proxy(Proxy.Type.HTTP, InetSocketAddress.createUnresolved("proxy.test", 8080))
+    val duplexBody =
+      object : RequestBody() {
+        override fun contentType(): MediaType = "text/plain".toMediaType()
+
+        override fun isDuplex(): Boolean = true
+
+        override fun writeTo(sink: BufferedSink) {}
+      }
+    val request =
+      Request.Builder()
+        .url("https://example.test/all")
+        .header("Accept-Encoding", "gzip")
+        .cacheControl(CacheControl.FORCE_CACHE)
+        .post(duplexBody)
+        .build()
+
+    withTempCache { cache ->
+      assertFallsBackToOkHttp(
+        UnsupportedReason.HttpEngineUnavailable(),
+        UnsupportedReason.CustomDns(),
+        UnsupportedReason.CustomSocketFactory(),
+        UnsupportedReason.TlsDisabled(),
+        UnsupportedReason.CustomHostnameVerifier(),
+        UnsupportedReason.CertificatePinning(),
+        UnsupportedReason.CallTimeout(),
+        UnsupportedReason.CustomConnectTimeout(),
+        UnsupportedReason.CustomAuthenticator(),
+        UnsupportedReason.RetryOnConnectionFailureDisabled(),
+        UnsupportedReason.ExplicitAcceptEncodingHeader(),
+        UnsupportedReason.CacheConfigured(),
+        UnsupportedReason.OnlyIfCachedRequest(),
+        UnsupportedReason.ExplicitProxy(),
+        UnsupportedReason.CustomProxySelector(),
+        UnsupportedReason.CustomProxyAuthenticator(),
+        UnsupportedReason.DuplexRequestBody(),
+        request = request,
+        httpEngineAvailable = false,
+        configureClient = {
+          dns(customDns)
+          socketFactory(stubSocketFactory())
+          hostnameVerifier(customVerifier)
+          certificatePinner(pinner)
+          callTimeout(5, TimeUnit.SECONDS)
+          connectTimeout(5, TimeUnit.SECONDS)
+          authenticator(authenticator)
+          retryOnConnectionFailure(false)
+          cache(cache)
+          proxySelector(stubProxySelector())
+          proxyAuthenticator(authenticator)
+          eventListener(object : EventListener() {})
+        },
+        upstreamInterceptor = { chain ->
+          chain.withSslSocketFactory(null, null).withProxy(httpProxy).proceed(chain.request())
+        },
+      )
+    }
+  }
+
+  @Test
+  fun testUnsupportedReasons_isUnmodifiableAndIndependentOfUseHttpEngineMutation() {
+    val customDns = Dns { listOf(InetAddress.getLoopbackAddress()) }
+    var unsupportedInterception: HttpEngineInterceptor.Interception? = null
+    val interceptor =
+      HttpEngineInterceptor.Builder()
+        .setOnIntercept { interception ->
+          unsupportedInterception = interception
+          val reasons = interception.unsupportedReasons
+          @Suppress("UNCHECKED_CAST")
+          assertThrows(UnsupportedOperationException::class.java) {
+            (reasons as MutableSet<UnsupportedReason>).add(UnsupportedReason.CallTimeout())
+          }
+          interception.useHttpEngine = true
+        }
+        .build()
+
+    val (useHttpEngine, _) =
+      evaluateShouldUseHttpEngine(
+        interceptor,
+        httpEngineAvailable = true,
+        configureClient = { dns(customDns) },
+      )
+    assertThat(useHttpEngine).isTrue()
+    assertThat(checkNotNull(unsupportedInterception).unsupportedReasons)
+      .containsExactly(UnsupportedReason.CustomDns())
+
+    var supportedInterception: HttpEngineInterceptor.Interception? = null
+    val fallbackInterceptor =
+      HttpEngineInterceptor.Builder()
+        .setOnIntercept { interception ->
+          supportedInterception = interception
+          interception.useHttpEngine = false
+        }
+        .build()
+
+    assertThat(evaluateShouldUseHttpEngine(fallbackInterceptor, httpEngineAvailable = true).first)
+      .isFalse()
+    assertThat(checkNotNull(supportedInterception).unsupportedReasons).isEmpty()
+  }
+
+  @Test
+  fun testFallback_selectiveAllowlistOverride_onlyOverridesWhenSafe() {
+    val interceptor =
+      HttpEngineInterceptor.Builder()
+        .setOnIntercept { interception ->
+          val reasons = interception.unsupportedReasons
+          if (
+            reasons.isNotEmpty() &&
+              reasons.all { it is UnsupportedReason.RetryOnConnectionFailureDisabled }
+          ) {
+            interception.useHttpEngine = true
+          }
+        }
+        .build()
+
+    // RetryOnConnectionFailureDisabled alone is overridden to use HttpEngine.
+    val (retryDisabledOnly, _) =
+      evaluateShouldUseHttpEngine(
+        interceptor,
+        httpEngineAvailable = true,
+        configureClient = { retryOnConnectionFailure(false) },
+      )
+    assertThat(retryDisabledOnly).isTrue()
+
+    // RetryOnConnectionFailureDisabled + CustomDns must NOT be overridden because all reasons are
+    // collected.
+    val customDns = Dns { listOf(InetAddress.getLoopbackAddress()) }
+    val (retryDisabledAndDns, _) =
+      evaluateShouldUseHttpEngine(
+        interceptor,
+        httpEngineAvailable = true,
+        configureClient = {
+          retryOnConnectionFailure(false)
+          dns(customDns)
+        },
+      )
+    assertThat(retryDisabledAndDns).isFalse()
   }
 
   @Test
   fun testFallback_unsupportedFeature_overrideToTrueWhenAvailable_forcesHttpEngine() {
     var observedInitialUseHttpEngine: Boolean? = null
+    var observedReasons: Set<UnsupportedReason>? = null
     val customDns = Dns { listOf(InetAddress.getLoopbackAddress()) }
     val interceptor =
       HttpEngineInterceptor.Builder()
         .setOnIntercept { interception ->
           observedInitialUseHttpEngine = interception.useHttpEngine
+          observedReasons = interception.unsupportedReasons
           interception.useHttpEngine = true
         }
         .build()
@@ -987,16 +1271,19 @@ class HttpEngineInterceptorTest {
       )
 
     assertThat(observedInitialUseHttpEngine).isFalse()
+    assertThat(observedReasons).containsExactly(UnsupportedReason.CustomDns())
     assertThat(useHttpEngine).isTrue()
   }
 
   @Test
   fun testFallback_unsupportedFeature_whenUnavailable_overrideToTrueThrows() {
-    val proxySelectorCalls = AtomicInteger()
+    val customDns = Dns { listOf(InetAddress.getLoopbackAddress()) }
+    var observedReasons: Set<UnsupportedReason>? = null
     val interceptor =
       HttpEngineInterceptor.Builder()
         .setOnIntercept { interception ->
           assertThat(interception.useHttpEngine).isFalse()
+          observedReasons = interception.unsupportedReasons
           interception.useHttpEngine = true
         }
         .build()
@@ -1007,23 +1294,72 @@ class HttpEngineInterceptorTest {
           evaluateShouldUseHttpEngine(
             interceptor,
             httpEngineAvailable = false,
-            getDefaultProxySelector = {
-              proxySelectorCalls.incrementAndGet()
-              ProxySelector.getDefault()
-            },
+            configureClient = { dns(customDns) },
           )
       }
 
+    assertThat(observedReasons)
+      .containsExactly(UnsupportedReason.HttpEngineUnavailable(), UnsupportedReason.CustomDns())
     assertThat(thrown).hasMessageThat().contains("HttpEngine")
-    assertThat(proxySelectorCalls.get()).isEqualTo(0)
   }
 
-  private fun assertFallsBackWithWrappedChain(wrap: (Interceptor.Chain) -> Interceptor.Chain) {
+  @Test
+  fun testUnsupportedReason_equalityHashCodeAndToString() {
+    val factories =
+      listOf<() -> UnsupportedReason>(
+        { UnsupportedReason.HttpEngineUnavailable() },
+        { UnsupportedReason.CustomDns() },
+        { UnsupportedReason.CustomSocketFactory() },
+        { UnsupportedReason.TlsDisabled() },
+        { UnsupportedReason.CustomHostnameVerifier() },
+        { UnsupportedReason.CertificatePinning() },
+        { UnsupportedReason.CallTimeout() },
+        { UnsupportedReason.CustomConnectTimeout() },
+        { UnsupportedReason.CustomAuthenticator() },
+        { UnsupportedReason.RetryOnConnectionFailureDisabled() },
+        { UnsupportedReason.ExplicitAcceptEncodingHeader() },
+        { UnsupportedReason.CacheConfigured() },
+        { UnsupportedReason.OnlyIfCachedRequest() },
+        { UnsupportedReason.ExplicitProxy() },
+        { UnsupportedReason.CustomProxySelector() },
+        { UnsupportedReason.CustomProxyAuthenticator() },
+        { UnsupportedReason.DuplexRequestBody() },
+      )
+
+    val firstInstances = factories.map { it() }
+    val secondInstances = factories.map { it() }
+
+    for (i in factories.indices) {
+      val a = firstInstances[i]
+      val b = secondInstances[i]
+      assertThat(a).isEqualTo(a)
+      assertThat(a).isEqualTo(b)
+      assertThat(a.hashCode()).isEqualTo(b.hashCode())
+      assertThat(a.equals(null)).isFalse()
+      assertThat(a.equals("not a reason")).isFalse()
+      assertThat(a.toString()).isEqualTo(a.javaClass.simpleName)
+      for (j in factories.indices) {
+        if (i != j) {
+          assertThat(a).isNotEqualTo(firstInstances[j])
+        }
+      }
+    }
+    assertThat(firstInstances.map { it.toString() }.toSet()).hasSize(factories.size)
+  }
+
+  private fun assertFallsBackWithWrappedChain(
+    vararg expectedReasons: UnsupportedReason,
+    wrap: (Interceptor.Chain) -> Interceptor.Chain,
+  ) {
     var observedInitialUseHttpEngine: Boolean? = null
+    var observedReasons: Set<UnsupportedReason>? = null
     var result: Boolean? = null
     val interceptor =
       HttpEngineInterceptor.Builder()
-        .setOnIntercept { observedInitialUseHttpEngine = it.useHttpEngine }
+        .setOnIntercept { interception ->
+          observedInitialUseHttpEngine = interception.useHttpEngine
+          observedReasons = interception.unsupportedReasons
+        }
         .build()
     val client =
       OkHttpClient.Builder()
@@ -1036,6 +1372,7 @@ class HttpEngineInterceptorTest {
     val response = client.newCall(defaultRequest).execute()
 
     assertThat(observedInitialUseHttpEngine).isFalse()
+    assertThat(observedReasons).containsExactlyElementsIn(expectedReasons)
     assertThat(result).isFalse()
     assertThat(response).isSameInstanceAs(okHttpResponse)
   }
