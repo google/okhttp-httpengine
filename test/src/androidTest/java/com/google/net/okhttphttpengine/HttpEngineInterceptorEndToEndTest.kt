@@ -20,10 +20,17 @@ import android.os.Build
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.google.common.truth.Truth.assertThat
+import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
+import java.io.Closeable
+import java.io.DataInputStream
+import java.io.DataOutputStream
 import java.io.File
 import java.io.FileNotFoundException
 import java.io.IOException
 import java.io.InterruptedIOException
+import java.net.InetAddress
+import java.nio.charset.StandardCharsets.US_ASCII
 import java.nio.charset.StandardCharsets.UTF_8
 import java.security.KeyFactory
 import java.security.KeyPair
@@ -34,8 +41,11 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeUnit.MILLISECONDS
 import java.util.concurrent.TimeUnit.SECONDS
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
+import javax.net.ssl.SSLServerSocket
+import javax.net.ssl.SSLSocket
 import okhttp3.Authenticator
 import okhttp3.Cache
 import okhttp3.CacheControl
@@ -574,77 +584,63 @@ class HttpEngineInterceptorEndToEndTest {
   @Test
   @RequiresHttpEngine("Tests HttpEngine UploadDataProvider abort exception")
   fun testEarlyResponseInMiddleOfUploadRead_responseCanStillBeRead() {
-    enableProtocol(Protocol.HTTP_2)
-
     val writeToEntered = CountDownLatch(1)
-    val uploadDispatched = CountDownLatch(1)
-    server.dispatcher =
-      object : Dispatcher() {
-        override fun peek(): MockResponse =
-          MockResponse().setSocketPolicy(SocketPolicy.DO_NOT_READ_REQUEST_BODY)
+    SingleThreadHttp2EarlyResponseServer(createLocalhostHandshakeCertificates(), writeToEntered)
+      .use { http2Server ->
+        val client = OkHttpClient.Builder().addInterceptor(underTest).build()
+        val abortException = AtomicReference<IOException>()
+        val requestBody =
+          object : RequestBody() {
+            override fun contentType(): MediaType = UTF_8_TEXT
 
-        override fun dispatch(request: RecordedRequest): MockResponse =
-          when (request.path) {
-            "/upload" -> {
-              assertThat(writeToEntered.await(5, SECONDS)).isTrue()
-              uploadDispatched.countDown()
-              MockResponse()
-                .setResponseCode(413)
-                .setBody("Payload too large")
-                .setSocketPolicy(SocketPolicy.DO_NOT_READ_REQUEST_BODY)
+            override fun contentLength(): Long = 64 * 1024L
+
+            override fun writeTo(sink: BufferedSink) {
+              // Entering writeTo() means HttpEngine has called the first UploadDataProvider.read()
+              // and activeRead is currently held open (uncommitted) waiting for bytes.
+              writeToEntered.countDown()
+              // Send a barrier request over the same HTTP/2 connection. Because the server handles
+              // frames sequentially on one thread, it cannot read or answer /barrier until after it
+              // has flushed the 413 HEADERS, DATA(END_STREAM), and RST_STREAM(NO_ERROR) for /upload
+              // onto the same socket. When /barrier completes, HttpEngine has therefore already
+              // processed /upload's RST_STREAM(NO_ERROR) and invoked onResponseStarted() while the
+              // first upload read is still active.
+              client
+                .newCall(Request.Builder().url(http2Server.url("/barrier")).build())
+                .execute()
+                .use {
+                  assertThat(it.protocol).isEqualTo(Protocol.HTTP_2)
+                  assertThat(it.code).isEqualTo(200)
+                  assertThat(it.body.string()).isEmpty()
+                }
+
+              // Because Event.ResponseStarted is already queued while the first UploadRead is still
+              // active, the very first write/flush must immediately throw
+              // InterruptedByHttpEngineException without completing the first UploadRead.
+              try {
+                sink.write(ByteArray(100))
+                sink.flush()
+              } catch (e: IOException) {
+                abortException.set(e)
+              }
+              try {
+                sink.close()
+              } catch (_: IOException) {}
             }
-            "/barrier" ->
-              MockResponse().setResponseCode(200).setBody("ok").setBodyDelay(50, MILLISECONDS)
-            else -> error("Unexpected path: ${request.path}")
-          }
-      }
-
-    val client = OkHttpClient.Builder().addInterceptor(underTest).build()
-    val abortException = AtomicReference<IOException>()
-    val requestBody =
-      object : RequestBody() {
-        override fun contentType(): MediaType = UTF_8_TEXT
-
-        override fun contentLength(): Long = 64 * 1024L
-
-        override fun writeTo(sink: BufferedSink) {
-          // Entering writeTo() means HttpEngine has called the first UploadDataProvider.read() and
-          // activeRead is currently held open (uncommitted) waiting for bytes.
-          writeToEntered.countDown()
-          assertThat(uploadDispatched.await(5, SECONDS)).isTrue()
-          // Send a barrier request over the same HTTP/2 connection so that when it completes,
-          // HttpEngine has already received the earlier 413 response frames for /upload and invoked
-          // onResponseStarted() while the first upload read is still active.
-          client.newCall(Request.Builder().url(server.url("/barrier")).build()).execute().use {
-            assertThat(it.code).isEqualTo(200)
           }
 
-          // Because Event.ResponseStarted is already queued while the first UploadRead is still
-          // active, the very first write/flush must immediately throw UploadAbortedException
-          // without completing the first UploadRead.
-          try {
-            sink.write(ByteArray(100))
-            sink.flush()
-          } catch (e: IOException) {
-            abortException.set(e)
-          }
-          try {
-            sink.close()
-          } catch (_: IOException) {}
+        val request = Request.Builder().post(requestBody).url(http2Server.url("/upload")).build()
+
+        client.newCall(request).execute().use { response ->
+          assertThat(response.protocol).isEqualTo(Protocol.HTTP_2)
+          assertThat(response.code).isEqualTo(413)
+          assertThat(response.body.string()).isEqualTo("Payload too large")
         }
+        assertThat(abortException.get())
+          .hasMessageThat()
+          .contains("Upload aborted because response started (HTTP 413)")
+        assertThat(Thread.currentThread().isInterrupted).isFalse()
       }
-
-    val request = Request.Builder().post(requestBody).url(server.url("/upload")).build()
-
-    client.newCall(request).execute().use { response ->
-      assertThat(response.protocol).isEqualTo(Protocol.HTTP_2)
-      assertThat(response.code).isEqualTo(413)
-      assertThat(response.body.string()).isEqualTo("Payload too large")
-    }
-    assertThat(abortException.get())
-      .hasMessageThat()
-      .contains("Upload aborted because response started (HTTP 413)")
-    assertThat(Thread.currentThread().isInterrupted).isFalse()
   }
 
   @Test
@@ -1606,7 +1602,7 @@ class HttpEngineInterceptorEndToEndTest {
     addAll(featureClasses)
   }
 
-  private fun enableProtocol(protocol: Protocol) {
+  private fun createLocalhostHandshakeCertificates(): HandshakeCertificates {
     val context = InstrumentationRegistry.getInstrumentation().context
     val certificate =
       context.resources.openRawResource(R.raw.localhost_cert).use { certIs ->
@@ -1618,14 +1614,226 @@ class HttpEngineInterceptorEndToEndTest {
         KeyFactory.getInstance("RSA").generatePrivate(keySpec)
       }
     val heldCertificate = HeldCertificate(KeyPair(certificate.publicKey, privateKey), certificate)
-    val handshakeCertificates =
-      HandshakeCertificates.Builder().heldCertificate(heldCertificate).build()
-    server.useHttps(handshakeCertificates.sslSocketFactory(), false)
+    return HandshakeCertificates.Builder().heldCertificate(heldCertificate).build()
+  }
+
+  private fun enableProtocol(protocol: Protocol) {
+    server.useHttps(createLocalhostHandshakeCertificates().sslSocketFactory(), false)
     server.protocols = listOf(protocol, Protocol.HTTP_1_1)
+  }
+
+  /**
+   * Minimal single-connection, single-threaded HTTP/2 server for
+   * [testEarlyResponseInMiddleOfUploadRead_responseCanStillBeRead].
+   *
+   * Unlike [MockWebServer], which dispatches each HTTP/2 stream on its own thread and provides no
+   * hook after `RST_STREAM(NO_ERROR)` is flushed, this server handles frames sequentially on one
+   * thread so `/upload`'s `413` headers, body, and `RST_STREAM(NO_ERROR)` are guaranteed to be
+   * flushed onto the wire strictly before `/barrier`'s `200` headers are written.
+   */
+  private class SingleThreadHttp2EarlyResponseServer(
+    handshakeCertificates: HandshakeCertificates,
+    private val writeToEntered: CountDownLatch,
+  ) : Closeable {
+    private val serverSocket: SSLServerSocket =
+      (handshakeCertificates
+          .sslContext()
+          .serverSocketFactory
+          .createServerSocket(0, 50, InetAddress.getByName("localhost")) as SSLServerSocket)
+        .also { socket ->
+          if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            error("HTTP/2 ALPN requires API 29+")
+          }
+          socket.sslParameters = socket.sslParameters.apply { applicationProtocols = arrayOf("h2") }
+        }
+
+    private val acceptedSocket = AtomicReference<SSLSocket?>()
+    private val closing = AtomicBoolean(false)
+    private val serverError = AtomicReference<Throwable?>()
+    private val thread = Thread(::serve, "SingleThreadHttp2EarlyResponseServer").apply { start() }
+
+    val port: Int
+      get() = serverSocket.localPort
+
+    fun url(path: String): String = "https://localhost:$port$path"
+
+    override fun close() {
+      closing.set(true)
+      try {
+        acceptedSocket.get()?.close()
+      } catch (_: IOException) {}
+      try {
+        serverSocket.close()
+      } catch (_: IOException) {}
+      thread.interrupt()
+      thread.join(SECONDS.toMillis(5))
+      check(!thread.isAlive) { "HTTP/2 test server thread did not terminate" }
+      serverError.get()?.let { throw AssertionError("HTTP/2 test server failed", it) }
+    }
+
+    private fun serve() {
+      try {
+        val rawSocket = serverSocket.accept() as SSLSocket
+        acceptedSocket.set(rawSocket)
+        if (closing.get()) {
+          rawSocket.close()
+          return
+        }
+        rawSocket.use { socket ->
+          if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            error("HTTP/2 ALPN requires API 29+")
+          }
+          socket.sslParameters = socket.sslParameters.apply { applicationProtocols = arrayOf("h2") }
+          socket.startHandshake()
+          check(socket.applicationProtocol == "h2") {
+            "Expected ALPN protocol h2, got ${socket.applicationProtocol}"
+          }
+
+          val input = DataInputStream(BufferedInputStream(socket.inputStream))
+          val output = DataOutputStream(BufferedOutputStream(socket.outputStream))
+
+          val preface = ByteArray(HTTP2_CLIENT_PREFACE.size)
+          input.readFully(preface)
+          check(preface.contentEquals(HTTP2_CLIENT_PREFACE)) { "Invalid HTTP/2 client preface" }
+
+          // Server connection preface: empty SETTINGS frame.
+          writeFrame(output, HTTP2_TYPE_SETTINGS, flags = 0, streamId = 0, payload = ByteArray(0))
+          output.flush()
+
+          var uploadStreamId = 0
+          val header = ByteArray(HTTP2_FRAME_HEADER_SIZE)
+          while (!closing.get()) {
+            val firstByte = input.read()
+            if (firstByte == -1) break
+            header[0] = firstByte.toByte()
+            input.readFully(header, 1, HTTP2_FRAME_HEADER_SIZE - 1)
+
+            val length =
+              ((header[0].toInt() and 0xff) shl 16) or
+                ((header[1].toInt() and 0xff) shl 8) or
+                (header[2].toInt() and 0xff)
+            val type = header[3].toInt() and 0xff
+            val flags = header[4].toInt() and 0xff
+            val streamId =
+              ((header[5].toInt() and 0x7f) shl 24) or
+                ((header[6].toInt() and 0xff) shl 16) or
+                ((header[7].toInt() and 0xff) shl 8) or
+                (header[8].toInt() and 0xff)
+            val payload = ByteArray(length)
+            input.readFully(payload)
+
+            when (type) {
+              HTTP2_TYPE_SETTINGS ->
+                if ((flags and HTTP2_FLAG_ACK) == 0) {
+                  writeFrame(
+                    output,
+                    HTTP2_TYPE_SETTINGS,
+                    HTTP2_FLAG_ACK,
+                    streamId = 0,
+                    payload = ByteArray(0),
+                  )
+                  output.flush()
+                }
+              HTTP2_TYPE_PING ->
+                if ((flags and HTTP2_FLAG_ACK) == 0) {
+                  writeFrame(
+                    output,
+                    HTTP2_TYPE_PING,
+                    HTTP2_FLAG_ACK,
+                    streamId = 0,
+                    payload = payload,
+                  )
+                  output.flush()
+                }
+              HTTP2_TYPE_GOAWAY -> break
+              HTTP2_TYPE_HEADERS,
+              HTTP2_TYPE_CONTINUATION ->
+                if ((flags and HTTP2_FLAG_END_HEADERS) != 0) {
+                  if (uploadStreamId == 0) {
+                    uploadStreamId = streamId
+                    check(writeToEntered.await(5, SECONDS)) { "Timed out waiting for writeTo()" }
+                    writeFrame(
+                      output,
+                      HTTP2_TYPE_HEADERS,
+                      HTTP2_FLAG_END_HEADERS,
+                      streamId = uploadStreamId,
+                      payload = HPACK_STATUS_413,
+                    )
+                    writeFrame(
+                      output,
+                      HTTP2_TYPE_DATA,
+                      HTTP2_FLAG_END_STREAM,
+                      streamId = uploadStreamId,
+                      payload = EARLY_RESPONSE_BODY,
+                    )
+                    writeFrame(
+                      output,
+                      HTTP2_TYPE_RST_STREAM,
+                      flags = 0,
+                      streamId = uploadStreamId,
+                      payload = HTTP2_RST_NO_ERROR,
+                    )
+                    output.flush()
+                  } else {
+                    writeFrame(
+                      output,
+                      HTTP2_TYPE_HEADERS,
+                      HTTP2_FLAG_END_HEADERS or HTTP2_FLAG_END_STREAM,
+                      streamId = streamId,
+                      payload = HPACK_STATUS_200,
+                    )
+                    output.flush()
+                  }
+                }
+            }
+          }
+        }
+      } catch (t: Throwable) {
+        if (!closing.get()) {
+          serverError.compareAndSet(null, t)
+        }
+      }
+    }
+
+    private fun writeFrame(
+      output: DataOutputStream,
+      type: Int,
+      flags: Int,
+      streamId: Int,
+      payload: ByteArray,
+    ) {
+      val length = payload.size
+      output.write((length ushr 16) and 0xff)
+      output.write((length ushr 8) and 0xff)
+      output.write(length and 0xff)
+      output.write(type and 0xff)
+      output.write(flags and 0xff)
+      output.writeInt(streamId and 0x7fffffff)
+      output.write(payload)
+    }
   }
 
   companion object {
     private val UTF_8_TEXT = "text/plain; charset=UTF-8".toMediaType()
+    private val HTTP2_CLIENT_PREFACE = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".toByteArray(US_ASCII)
+    private const val HTTP2_FRAME_HEADER_SIZE = 9
+    private const val HTTP2_TYPE_DATA = 0x00
+    private const val HTTP2_TYPE_HEADERS = 0x01
+    private const val HTTP2_TYPE_RST_STREAM = 0x03
+    private const val HTTP2_TYPE_SETTINGS = 0x04
+    private const val HTTP2_TYPE_PING = 0x06
+    private const val HTTP2_TYPE_GOAWAY = 0x07
+    private const val HTTP2_TYPE_CONTINUATION = 0x09
+    private const val HTTP2_FLAG_END_STREAM = 0x01
+    private const val HTTP2_FLAG_ACK = 0x01
+    private const val HTTP2_FLAG_END_HEADERS = 0x04
+    private val HTTP2_RST_NO_ERROR = byteArrayOf(0, 0, 0, 0)
+    // RFC 7541 §6.1: indexed header field, static table index 8 (`:status: 200`).
+    private val HPACK_STATUS_200 = byteArrayOf(0x88.toByte())
+    // RFC 7541 §6.2.2: literal without indexing, static name index 8 (`:status`), value "413".
+    private val HPACK_STATUS_413 =
+      byteArrayOf(0x08, 0x03, '4'.code.toByte(), '1'.code.toByte(), '3'.code.toByte())
+    private val EARLY_RESPONSE_BODY = "Payload too large".toByteArray(UTF_8)
 
     // 2 MiB
     private val BODY_CONTENT =
