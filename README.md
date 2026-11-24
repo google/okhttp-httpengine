@@ -46,8 +46,13 @@ requests.
 
 If `HttpEngine` is not available on the device (for example, on Android versions
 prior to Android 14 / API level 34 without Android 12 / S extension version 7),
-`HttpEngineInterceptor` acts as a no-op and transparently falls back to the
-standard OkHttp network stack.
+or if an intercepted call uses an OkHttp feature that this library can detect is
+not yet supported (such as custom DNS, `SocketFactory`, `HostnameVerifier`,
+certificate pinning, authentication, caching, `only-if-cached`, custom proxy
+configuration, `callTimeout`, non-default `connectTimeout`, disabled
+`retryOnConnectionFailure`, an explicit `Accept-Encoding` header, cleartext-only
+connection specs, or duplex request bodies), `HttpEngineInterceptor` acts as a
+no-op and transparently falls back to the standard OkHttp network stack.
 
 And that's it! You can now benefit from the HttpEngine goodies while using
 OkHttp APIs as usual:
@@ -104,13 +109,20 @@ HttpEngine, it's not always possible due to limitations and/or fundamental
 incompatibilities of the two layers. We are aware of the following list of
 limitations and features that are not provided by the bridge:
 
--   The entirety of OkHttp core is bypassed. This includes caching, retries,
-    authentication, and network interceptors. These features are not currently
-    supported by the bridge and must be built on top of this library.
+-   When a call runs via `HttpEngine` (including when forced via
+    `setOnIntercept`), the entirety of OkHttp core is bypassed. Supported
+    detectable features that are not yet implemented trigger automatic fallback
+    to standard OkHttp; however, features that cannot currently be inspected via
+    `Interceptor.Chain` (such as network interceptors, downstream application
+    interceptors, custom non-null `SSLSocketFactory` / `X509TrustManager`,
+    custom TLS `connectionSpecs`, `protocols`, `pingInterval`, and custom
+    `ConnectionPool` settings) are bypassed instead of triggering fallback.
 -   It's not possible to set multiple values for a single header key in outgoing
     requests, HttpEngine uses the last value provided.
--   `Accept-Encoding` is automatically populated by HttpEngine. Custom values
-    are ignored.
+-   `Accept-Encoding` is automatically populated by HttpEngine. Requests that
+    explicitly specify `Accept-Encoding` automatically fall back to standard
+    OkHttp (if forced to use `HttpEngine` via `setOnIntercept`, custom values
+    are ignored).
 -   The `Response` object doesn't have the following fields set:
     -   `handshake`
     -   `networkResponse`
@@ -136,9 +148,12 @@ limitations and features that are not provided by the bridge:
 -   If the HttpEngine interceptor isn't the last application interceptor, the
     subsequent interceptors are bypassed.
 -   Most `OkHttpClient` network-related configuration handled by OkHttp's core
-    network logic (such as certificate pinning, proxies, custom DNS, socket
-    factories, and caching) is currently bypassed. Direct `HttpEngine`
-    configuration is not currently exposed.
+    network logic (such as custom DNS, `SocketFactory`, `HostnameVerifier`,
+    certificate pinning, authentication, caching, proxies, `callTimeout`,
+    non-default `connectTimeout`, and disabled `retryOnConnectionFailure`)
+    triggers automatic fallback to standard OkHttp unless forced via
+    `setOnIntercept`. Direct `HttpEngine` configuration is not currently
+    exposed.
 -   Intermediate `EventListener` stages are not being reported.
 
 ## For contributors
