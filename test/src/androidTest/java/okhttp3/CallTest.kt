@@ -21,6 +21,8 @@ import com.google.common.collect.Range
 import com.google.common.io.ByteStreams
 import com.google.common.truth.Truth.assertThat
 import com.google.net.okhttphttpengine.R
+import com.google.net.okhttphttpengine.RequiresHttpEngine
+import com.google.net.okhttphttpengine.RequiresHttpEngineRule
 import java.io.FileNotFoundException
 import java.io.IOException
 import java.net.CookieManager
@@ -71,6 +73,7 @@ import org.junit.rules.TestRule
 import org.junit.rules.Timeout
 
 abstract class CallTest {
+  @get:Rule val requiresHttpEngine = RequiresHttpEngineRule()
   @get:Rule val timeout: TestRule = Timeout.seconds(30)
 
   @JvmField val server = MockWebServer()
@@ -305,6 +308,9 @@ abstract class CallTest {
   }
 
   @Test
+  @RequiresHttpEngine(
+    "HttpEngine bridge overrides missing Content-Type to application/octet-stream"
+  )
   fun postWithoutContentType() {
     server.enqueue(MockResponse(body = "test_response_body"))
     val request =
@@ -318,6 +324,7 @@ abstract class CallTest {
   }
 
   @Test
+  @RequiresHttpEngine("HttpEngine bridge overrides empty Content-Type to application/octet-stream")
   fun postWithEmptyContentType() {
     server.enqueue(MockResponse(body = "test_response_body"))
     val request =
@@ -335,6 +342,7 @@ abstract class CallTest {
   }
 
   @Test
+  @RequiresHttpEngine("HttpEngine bridge overrides blank Content-Type to application/octet-stream")
   fun postWithBlankContentType() {
     server.enqueue(MockResponse(body = "test_response_body"))
     val request =
@@ -742,6 +750,7 @@ abstract class CallTest {
   }
 
   @Test
+  @RequiresHttpEngine("HttpEngine bridge does not retry 503 Retry-After responses")
   fun cannotRetryRequestBody() {
     server.enqueue(
       MockResponse(code = 503, headers = headersOf("Retry-After", "0"), body = "please retry")
@@ -1076,7 +1085,8 @@ abstract class CallTest {
         .body("I'm not even supposed to be here today.")
         .build()
     )
-    executeSynchronously("/").assertFailureMatches(".*ERR_RESPONSE_HEADERS_TOO_BIG.*")
+    executeSynchronously("/")
+      .assertFailureMatches(".*ERR_RESPONSE_HEADERS_TOO_BIG.*", "unexpected end of stream on .*")
   }
 
   @Test
@@ -1125,6 +1135,7 @@ abstract class CallTest {
   }
 
   @Test
+  @RequiresHttpEngine("Relies on HttpEngine flushing headers and aborting the socket on cancel")
   fun cancelBeforePostRequestBodyIsSent() {
     server.enqueue(MockResponse())
     val requestBody = "def".toRequestBody("text/plain".toMediaType())
@@ -1210,7 +1221,14 @@ abstract class CallTest {
       }
     call.enqueue(callback)
     assertThat(server.takeRequest().url.encodedPath).isEqualTo("/a")
-    callback.await(requestA.url).assertFailureMatches(".*canceled.*", ".*Canceled.*")
+    callback
+      .await(requestA.url)
+      .assertFailureMatches(
+        ".*canceled.*",
+        ".*Canceled.*",
+        "Socket closed",
+        "stream was reset: CANCEL",
+      )
   }
 
   @Test
@@ -1294,6 +1312,7 @@ abstract class CallTest {
   }
 
   @Test
+  @RequiresHttpEngine("Standard OkHttp does not transparently decompress deflate responses")
   fun deflate() {
     server.enqueue(
       MockResponse.Builder()
@@ -1387,6 +1406,7 @@ abstract class CallTest {
   }
 
   @Test
+  @RequiresHttpEngine("Asserts HttpEngine's default Cronet/* User-Agent header")
   fun userAgentIsIncludedByDefault() {
     server.enqueue(MockResponse())
     executeSynchronously("/")
@@ -1399,14 +1419,27 @@ abstract class CallTest {
     server.enqueue(MockResponse(code = 302, headers = headersOf("Location", "/b"), body = "A"))
     server.enqueue(MockResponse(body = "B"))
     client = client.newBuilder().followRedirects(false).build()
-    val response = client.newCall(Request(server.url("/a"))).execute()
-    assertThat(response.code).isEqualTo(302)
-    // HttpEngine doesn't allow reading the body of a redirect response
-    assertFailsWith<IllegalStateException> { response.body.string() }
-      .also { expected ->
-        assertThat(expected.message!!)
-          .contains("HttpEngine does not provide bodies of redirect responses")
-      }
+    client.newCall(Request(server.url("/a"))).execute().use { response ->
+      assertThat(response.code).isEqualTo(302)
+      assertThat(response.header("Location")).isEqualTo("/b")
+    }
+  }
+
+  @Test
+  @RequiresHttpEngine("HttpEngine does not provide bodies of redirect responses")
+  fun setFollowRedirectsFalse_bodyNotReadable() {
+    server.enqueue(MockResponse(code = 302, headers = headersOf("Location", "/b"), body = "A"))
+    server.enqueue(MockResponse(body = "B"))
+    client = client.newBuilder().followRedirects(false).build()
+    client.newCall(Request(server.url("/a"))).execute().use { response ->
+      assertThat(response.code).isEqualTo(302)
+      // HttpEngine doesn't allow reading the body of a redirect response
+      assertFailsWith<IllegalStateException> { response.body.string() }
+        .also { expected ->
+          assertThat(expected.message!!)
+            .contains("HttpEngine does not provide bodies of redirect responses")
+        }
+    }
   }
 
   @Test
@@ -1558,7 +1591,11 @@ abstract class CallTest {
   @Test
   fun serverSendsInvalidResponseHeaders() {
     server.enqueue(MockResponse.Builder().status("HTP/1.1 200 OK").build())
-    executeSynchronously("/").assertFailureMatches(".*ERR_INVALID_HTTP_RESPONSE.*")
+    executeSynchronously("/")
+      .assertFailureMatches(
+        ".*ERR_INVALID_HTTP_RESPONSE.*",
+        "Unexpected status line: HTP/1.1 200 OK",
+      )
   }
 
   @Test
@@ -1753,7 +1790,9 @@ abstract class CallTest {
     assertFailsWith<IllegalStateException> { response.priorResponse?.body?.string() }
       .also { expected ->
         assertThat(expected.message!!)
-          .contains("HttpEngine does not provide bodies of redirect responses")
+          .containsMatch(
+            "HttpEngine does not provide bodies of redirect responses|Unreadable ResponseBody!"
+          )
       }
   }
 

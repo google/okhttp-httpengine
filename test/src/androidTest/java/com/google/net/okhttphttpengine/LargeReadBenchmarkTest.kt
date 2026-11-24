@@ -76,7 +76,10 @@ import org.junit.runners.Parameterized.Parameters
 // This test suite relies on the Network Security Config to trust the test certificates for HTTPS
 // operation. Network Security Config is only supported on Android API 24+.
 @SdkSuppress(minSdkVersion = Build.VERSION_CODES.N)
+@RequiresHttpEngine("Benchmark compares HttpEngine against OkHttp")
 class LargeReadBenchmarkTest {
+
+  @get:Rule val requiresHttpEngine = RequiresHttpEngineRule()
 
   @get:Rule val server = MockWebServer()
 

@@ -32,6 +32,7 @@ import java.util.concurrent.CancellationException
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ExecutionException
+import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit.SECONDS
 import java.util.concurrent.atomic.AtomicBoolean
@@ -42,6 +43,7 @@ import okio.Buffer
 import okio.BufferedSink
 import org.junit.After
 import org.junit.Assert.assertThrows
+import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.Timeout
@@ -49,17 +51,29 @@ import org.junit.runner.RunWith
 import org.mockito.Mockito.mock
 
 @RunWith(AndroidJUnit4::class)
+@RequiresHttpEngine("Directly uses android.net.http.HttpEngine upload APIs")
 class RequestBodyWriterTest {
+
+  @get:Rule val requiresHttpEngine = RequiresHttpEngineRule()
 
   @get:Rule val globalTimeout = Timeout.seconds(5)
 
-  private val executor = Executors.newSingleThreadExecutor()
-  private val eventQueue = CallbackEventQueue()
-  private var uploadDataProvider = eventQueue.UploadDataProvider(-1)
+  private lateinit var executor: ExecutorService
+  private lateinit var eventQueue: CallbackEventQueue
+  private lateinit var uploadDataProvider: CallbackEventQueue.UploadDataProvider
+
+  @Before
+  fun setUp() {
+    executor = Executors.newSingleThreadExecutor()
+    eventQueue = CallbackEventQueue()
+    uploadDataProvider = eventQueue.UploadDataProvider(-1)
+  }
 
   @After
   fun tearDown() {
-    executor.shutdownNow()
+    if (::executor.isInitialized) {
+      executor.shutdownNow()
+    }
   }
 
   @Test
@@ -1560,7 +1574,9 @@ class RequestBodyWriterTest {
     private const val KB_56 = 56 * 1024
     private const val NO_TIMEOUT = 0L
 
-    private val dummyUrlRequest: UrlRequest = mock(UrlRequest::class.java)
+    // Lazy so loading RequestBodyWriterTest on devices without HttpEngine does not initialize
+    // android.net.http.UrlRequest before RequiresHttpEngineRule skips the test.
+    private val dummyUrlRequest: UrlRequest by lazy { mock(UrlRequest::class.java) }
 
     /** Reads the entire body from the given [UploadDataProvider] and returns it as a byte array. */
     private fun httpEngineReadLoop(

@@ -18,6 +18,8 @@ package com.google.net.okhttphttpengine
 
 import android.net.http.UrlRequest
 import android.net.http.UrlResponseInfo
+import android.os.Build
+import androidx.annotation.RequiresExtension
 import java.io.IOException
 import java.io.InterruptedIOException
 import java.nio.ByteBuffer
@@ -56,6 +58,7 @@ internal inline fun <T> ByteBuffer.withMaxRemaining(
  * 2. [HttpEngineBodySource] invokes [UrlRequest.read] and blocks on [eventQueue] for each response
  *    body chunk, assuming at most one `read()` request is in flight at a time.
  */
+@RequiresExtension(extension = Build.VERSION_CODES.S, version = 7)
 internal class RequestRunner(
   private val urlRequest: UrlRequest,
   private val readTimeoutMillis: Long,

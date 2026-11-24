@@ -16,12 +16,44 @@
 
 package com.google.net.okhttphttpengine
 
+import android.os.Build
+import android.os.ext.SdkExtensions
+import androidx.annotation.RequiresApi
 import com.google.common.truth.Truth.assertThat
 import kotlin.math.min
 import kotlin.random.Random
 import okio.Buffer
 
 object TestUtils {
+  private const val MIN_S_EXTENSION_VERSION = 7
+
+  /**
+   * Returns the S SDK extension version on Android 11 (API level 30) and above, or `0` on older
+   * versions.
+   */
+  fun getSExtensionVersion(): Int =
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+      Api30Impl.getSExtensionVersion()
+    } else {
+      0
+    }
+
+  /**
+   * Returns `true` if Android's platform `android.net.http.HttpEngine` API is available on this
+   * device, i.e. Android 14 (API level 34) or higher, or Android 12–13 (API levels 31–33) with S
+   * extension version 7 or higher.
+   */
+  fun isHttpEngineAvailable(): Boolean =
+    Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE ||
+      (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+        getSExtensionVersion() >= MIN_S_EXTENSION_VERSION)
+
+  // Isolate the SdkExtensions call in a separate class so ART on API levels < 30 does not need to
+  // resolve android.os.ext.SdkExtensions while verifying TestUtils.
+  @RequiresApi(Build.VERSION_CODES.R)
+  private object Api30Impl {
+    fun getSExtensionVersion(): Int = SdkExtensions.getExtensionVersion(Build.VERSION_CODES.S)
+  }
 
   /**
    * Generates a buffer with random bytes.

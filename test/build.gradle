@@ -20,7 +20,7 @@ android {
   compileSdk 37
 
   defaultConfig {
-    minSdk 34
+    minSdk 24
     targetSdk 37
   }
 
@@ -31,6 +31,7 @@ android {
 
 dependencies {
   implementation project(':library')
+  androidTestCompileOnly 'androidx.annotation:annotation:1.9.1'
   androidTestImplementation 'com.google.truth:truth:1.1.3'
   androidTestImplementation 'androidx.test:core:1.7.0'
   androidTestImplementation 'androidx.test:runner:1.7.0'

@@ -17,6 +17,8 @@
 package com.google.net.okhttphttpengine
 
 import android.net.http.UploadDataSink
+import android.os.Build
+import androidx.annotation.RequiresExtension
 import java.io.IOException
 import java.io.InterruptedIOException
 import okhttp3.RequestBody
@@ -34,6 +36,7 @@ import okio.buffer
  *    `UrlRequest`, while non-read [Event]s (such as early HTTP responses) abort [writeBody] and
  *    return the [Event] without cancelling `UrlRequest`.
  */
+@RequiresExtension(extension = Build.VERSION_CODES.S, version = 7)
 internal class RequestBodyWriter(
   private val okHttpRequestBody: RequestBody,
   private val contentLength: Long,

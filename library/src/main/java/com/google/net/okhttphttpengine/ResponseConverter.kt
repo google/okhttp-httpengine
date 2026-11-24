@@ -17,6 +17,8 @@
 package com.google.net.okhttphttpengine
 
 import android.net.http.UrlResponseInfo
+import android.os.Build
+import androidx.annotation.RequiresExtension
 import java.net.ProtocolException
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.Protocol
@@ -31,6 +33,7 @@ import okio.buffer
  * Converts HttpEngine's responses (or, more precisely, its chunks as they come from HttpEngine's
  * [android.net.http.UrlRequest.Callback]), to OkHttp's [Response].
  */
+@RequiresExtension(extension = Build.VERSION_CODES.S, version = 7)
 internal object ResponseConverter {
   private const val CONTENT_LENGTH_HEADER_NAME = "Content-Length"
   private const val CONTENT_TYPE_HEADER_NAME = "Content-Type"

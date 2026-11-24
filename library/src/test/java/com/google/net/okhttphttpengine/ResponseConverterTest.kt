@@ -27,11 +27,15 @@ import okhttp3.Protocol
 import okhttp3.Request
 import okio.Buffer
 import okio.Source
+import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 
 @RunWith(AndroidJUnit4::class)
+@RequiresHttpEngine("Directly uses android.net.http.UrlResponseInfo and HeaderBlock")
 class ResponseConverterTest {
+
+  @get:Rule val requiresHttpEngine = RequiresHttpEngineRule()
 
   @Test
   fun testAllFields_success() {

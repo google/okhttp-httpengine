@@ -16,6 +16,7 @@
 
 package com.google.net.okhttphttpengine
 
+import android.os.Build
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.google.common.truth.Truth.assertThat
@@ -32,6 +33,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeUnit.MILLISECONDS
 import java.util.concurrent.TimeUnit.SECONDS
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import okhttp3.Call
 import okhttp3.Callback
@@ -46,6 +48,7 @@ import okhttp3.Request
 import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
 import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
@@ -63,6 +66,8 @@ import org.junit.runner.RunWith
 
 @RunWith(AndroidJUnit4::class)
 class HttpEngineInterceptorEndToEndTest {
+
+  @get:Rule val requiresHttpEngine = RequiresHttpEngineRule()
 
   @get:Rule val server = MockWebServer()
 
@@ -82,6 +87,94 @@ class HttpEngineInterceptorEndToEndTest {
       ByteArray(0),
       HttpEngineInterceptor.Builder().build(),
     )
+  }
+
+  @Test
+  fun testIntercept_usesExpectedTransportForDeviceSdk() {
+    val httpEngineAvailable = TestUtils.isHttpEngineAvailable()
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+      assertThat(httpEngineAvailable).isTrue()
+    } else if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
+      assertThat(httpEngineAvailable).isFalse()
+    }
+
+    val downstreamInterceptorCalls = AtomicInteger()
+    val networkInterceptorCalls = AtomicInteger()
+    val client =
+      OkHttpClient.Builder()
+        .addInterceptor(underTest)
+        .addInterceptor { chain ->
+          downstreamInterceptorCalls.incrementAndGet()
+          chain.proceed(chain.request())
+        }
+        .addNetworkInterceptor { chain ->
+          networkInterceptorCalls.incrementAndGet()
+          chain.proceed(chain.request())
+        }
+        .build()
+
+    repeat(2) { i ->
+      server.enqueue(MockResponse().setBody("response-$i"))
+      client.newCall(Request.Builder().url(server.url("/path-$i")).build()).execute().use { response
+        ->
+        assertThat(response.code).isEqualTo(200)
+        assertThat(response.body.string()).isEqualTo("response-$i")
+        if (httpEngineAvailable) {
+          assertThat(response.networkResponse).isNull()
+        } else {
+          assertThat(response.networkResponse).isNotNull()
+        }
+      }
+      val recordedRequest = server.takeRequest()
+      if (httpEngineAvailable) {
+        assertThat(recordedRequest.getHeader("User-Agent")).containsMatch("Cronet/.*")
+      } else {
+        assertThat(recordedRequest.getHeader("User-Agent")).containsMatch("okhttp/.*")
+      }
+    }
+
+    if (httpEngineAvailable) {
+      assertThat(downstreamInterceptorCalls.get()).isEqualTo(0)
+      assertThat(networkInterceptorCalls.get()).isEqualTo(0)
+    } else {
+      assertThat(downstreamInterceptorCalls.get()).isEqualTo(2)
+      assertThat(networkInterceptorCalls.get()).isEqualTo(2)
+    }
+  }
+
+  @Test
+  fun testIntercept_fallbackReturnsDownstreamInterceptorResponseVerbatim() {
+    val httpEngineAvailable = TestUtils.isHttpEngineAvailable()
+    val downstreamCalls = AtomicInteger()
+    server.enqueue(MockResponse().setBody("server-body"))
+
+    val client =
+      OkHttpClient.Builder()
+        .addInterceptor(HttpEngineInterceptor.Builder().build())
+        .addInterceptor { chain ->
+          downstreamCalls.incrementAndGet()
+          Response.Builder()
+            .request(chain.request())
+            .protocol(Protocol.HTTP_1_1)
+            .code(299)
+            .message("From downstream")
+            .body("downstream-body".toResponseBody(UTF_8_TEXT))
+            .build()
+        }
+        .build()
+
+    client.newCall(Request.Builder().url(server.url("/test")).build()).execute().use { response ->
+      if (httpEngineAvailable) {
+        assertThat(response.code).isEqualTo(200)
+        assertThat(response.body.string()).isEqualTo("server-body")
+        assertThat(downstreamCalls.get()).isEqualTo(0)
+      } else {
+        assertThat(response.code).isEqualTo(299)
+        assertThat(response.body.string()).isEqualTo("downstream-body")
+        assertThat(downstreamCalls.get()).isEqualTo(1)
+        assertThat(server.requestCount).isEqualTo(0)
+      }
+    }
   }
 
   @Test
@@ -166,7 +259,7 @@ class HttpEngineInterceptorEndToEndTest {
         .build()
 
     client.newCall(request).execute().use { response ->
-      assertThat(response.protocol).isEqualTo(Protocol.HTTP_1_0)
+      assertThat(response.protocol).isEqualTo(expectedCleartextProtocol())
       assertThat(response.code).isEqualTo(303)
 
       assertThat(response.headers.toMultimap())
@@ -178,7 +271,29 @@ class HttpEngineInterceptorEndToEndTest {
           "location",
           listOf("/greatplace"),
         )
+    }
+  }
 
+  @Test
+  @RequiresHttpEngine("HttpEngine does not provide bodies of redirect responses")
+  fun testRedirect_noRedirects_bodyNotReadable() {
+    server.enqueue(
+      MockResponse()
+        .setResponseCode(303)
+        .addHeader("foo", "bar")
+        .addHeader("Location", "/greatplace")
+    )
+
+    val client = OkHttpClient.Builder().followRedirects(false).addInterceptor(underTest).build()
+
+    val request =
+      Request.Builder()
+        .post(BODY_CONTENT.toRequestBody(UTF_8_TEXT))
+        .url(server.url("/google"))
+        .build()
+
+    client.newCall(request).execute().use { response ->
+      assertThat(response.code).isEqualTo(303)
       val e = assertThrows(IllegalStateException::class.java) { response.body.string() }
       assertThat(e)
         .hasMessageThat()
@@ -215,7 +330,7 @@ class HttpEngineInterceptorEndToEndTest {
         .build()
 
     client.newCall(request).execute().use { response ->
-      assertThat(response.protocol).isEqualTo(Protocol.HTTP_1_0)
+      assertThat(response.protocol).isEqualTo(expectedCleartextProtocol())
       assertThat(response.code).isEqualTo(200)
 
       assertThat(response.headers.toMultimap())
@@ -334,7 +449,8 @@ class HttpEngineInterceptorEndToEndTest {
 
     assertThat(contentTypeThreads).isNotEmpty()
     assertThat(contentTypeThreads.distinct()).containsExactly(callerThread)
-    assertThat(contentLengthThreads).containsExactly(callerThread, callerThread)
+    assertThat(contentLengthThreads).isNotEmpty()
+    assertThat(contentLengthThreads.distinct()).containsExactly(callerThread)
     assertThat(isOneShotThreads).containsExactly(callerThread)
     assertThat(writeToThreads).containsExactly(callerThread, callerThread)
     assertThat(callerThread.isInterrupted).isFalse()
@@ -385,6 +501,7 @@ class HttpEngineInterceptorEndToEndTest {
   }
 
   @Test
+  @RequiresHttpEngine("Tests HttpEngine UploadDataProvider flow control and abort exception")
   fun testEarlyResponseBetweenUploadReads_responseCanStillBeRead() {
     enableProtocol(Protocol.HTTP_2)
 
@@ -450,6 +567,7 @@ class HttpEngineInterceptorEndToEndTest {
   }
 
   @Test
+  @RequiresHttpEngine("Tests HttpEngine UploadDataProvider abort exception")
   fun testEarlyResponseInMiddleOfUploadRead_responseCanStillBeRead() {
     enableProtocol(Protocol.HTTP_2)
 
@@ -525,6 +643,7 @@ class HttpEngineInterceptorEndToEndTest {
   }
 
   @Test
+  @RequiresHttpEngine("Asserts HttpEngineTimeoutException on stalled upload")
   fun testWriteTimeout_stalledUploadFailsEvenIfWriteToSwallowsExceptions() {
     val releaseServer = CountDownLatch(1)
     server.dispatcher =
@@ -576,6 +695,7 @@ class HttpEngineInterceptorEndToEndTest {
   }
 
   @Test
+  @RequiresHttpEngine("Standard OkHttp blocking socket I/O is not reliably interruptible")
   fun testInterrupt_whileWaitingForResponseHeaders_cancelsRequestAndThrowsInterruptedIOException() {
     val releaseServer = CountDownLatch(1)
     val callerThread = Thread.currentThread()
@@ -601,6 +721,7 @@ class HttpEngineInterceptorEndToEndTest {
   }
 
   @Test
+  @RequiresHttpEngine("Standard OkHttp blocking socket I/O is not reliably interruptible")
   fun testInterrupt_whileUploadingRequestBody_cancelsRequestAndThrowsInterruptedIOException() {
     val releaseServer = CountDownLatch(1)
     val callerThread = Thread.currentThread()
@@ -654,6 +775,7 @@ class HttpEngineInterceptorEndToEndTest {
   }
 
   @Test
+  @RequiresHttpEngine("Standard OkHttp blocking socket I/O is not reliably interruptible")
   fun testInterrupt_whileReadingResponseBody_cancelsRequestAndThrowsInterruptedIOException() {
     val releaseBody = CountDownLatch(1)
     server.enqueue(
@@ -688,6 +810,7 @@ class HttpEngineInterceptorEndToEndTest {
   }
 
   @Test
+  @RequiresHttpEngine("Tests HttpEngineBodySource interrupt handling on buffered reads")
   fun testInterrupt_whileReadingBufferedResponseBody_cancelsRequestAndThrowsInterruptedIOException() {
     server.enqueue(MockResponse().setResponseCode(200).setBody(Buffer().write(BODY_CONTENT)))
 
@@ -758,6 +881,9 @@ class HttpEngineInterceptorEndToEndTest {
   }
 
   @Test
+  @RequiresHttpEngine(
+    "Asserts HttpEngine bridge length-mismatch error when sink close is swallowed"
+  )
   fun testRequestBodySwallowsLengthMismatchException_stillFailsCall() {
     server.enqueue(MockResponse().setResponseCode(200).setBody("Unexpected success"))
 
@@ -1011,6 +1137,11 @@ class HttpEngineInterceptorEndToEndTest {
         }
       }
 
+    private fun expectedCleartextProtocol(): Protocol =
+      // HttpEngine reports an empty negotiatedProtocol for cleartext HTTP/1.1, which
+      // ResponseConverter maps to HTTP_1_0; standard OkHttp reports HTTP_1_1.
+      if (TestUtils.isHttpEngineAvailable()) Protocol.HTTP_1_0 else Protocol.HTTP_1_1
+
     private fun assertEchoRequest(
       request: Request,
       expectedBody: ByteArray,
@@ -1018,7 +1149,7 @@ class HttpEngineInterceptorEndToEndTest {
     ) {
       val client = OkHttpClient.Builder().addInterceptor(interceptorUnderTest).build()
       client.newCall(request).execute().use { response ->
-        assertThat(response.protocol).isEqualTo(Protocol.HTTP_1_0)
+        assertThat(response.protocol).isEqualTo(expectedCleartextProtocol())
         assertThat(response.code).isEqualTo(200)
 
         for (requestHeaderName in request.headers.names()) {

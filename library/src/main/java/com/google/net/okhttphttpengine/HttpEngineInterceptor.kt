@@ -16,7 +16,6 @@
 
 package com.google.net.okhttphttpengine
 
-import android.net.http.HttpEngine
 import java.io.IOException
 import okhttp3.Interceptor
 import okhttp3.Response
@@ -28,8 +27,12 @@ import okhttp3.Response
  * The interceptor should be used as the last application interceptor to ensure that all other
  * interceptors are visited before sending the request on wire and after a response is returned.
  *
- * The interceptor is a plug-and-play replacement for the OkHttp stack for the most part, however,
- * there are some caveats to keep in mind:
+ * If Android's platform `android.net.http.HttpEngine` API is not available on the device (for
+ * example, on Android versions before API level 34 without S extension version 7), this interceptor
+ * acts as a no-op and transparently falls back to the standard OkHttp stack.
+ *
+ * When HttpEngine is used, the interceptor is a plug-and-play replacement for the OkHttp stack for
+ * the most part, however, there are some caveats to keep in mind:
  * 1. The entirety of OkHttp core is bypassed. This includes caching configuration and network
  *    interceptors.
  * 2. Some response fields are not being populated due to mismatches between HttpEngine's and
@@ -40,28 +43,26 @@ class HttpEngineInterceptor internal constructor(builder: Builder) : Interceptor
   constructor() : this(Builder())
 
   @Throws(IOException::class)
-  override fun intercept(chain: Interceptor.Chain): Response =
-    RedirectHandler.execute(chain) { request ->
+  override fun intercept(chain: Interceptor.Chain): Response {
+    if (!HttpEngineAvailability.isAvailable()) {
+      // If HttpEngine is not available, transparently fall back to the standard OkHttp stack.
+      return chain.proceed(chain.request())
+    }
+    return RedirectHandler.execute(chain) { request ->
       CookieHandler.execute(request, chain.cookieJar) { requestWithCookies ->
-        RequestResponseConverter(globalHttpEngine)
-          .convert(
-            requestWithCookies,
-            chain.readTimeoutMillis(),
-            chain.writeTimeoutMillis(),
-            chain.call(),
-          )
+        RequestResponseConverter.execute(
+          requestWithCookies,
+          chain.readTimeoutMillis(),
+          chain.writeTimeoutMillis(),
+          chain.call(),
+        )
       }
     }
+  }
 
   /** A builder for [HttpEngineInterceptor]. */
   class Builder() {
     /** Builds the interceptor. The same builder can be used to build multiple interceptors. */
     fun build(): HttpEngineInterceptor = HttpEngineInterceptor(this)
-  }
-
-  private companion object {
-    private val globalHttpEngine: HttpEngine by lazy {
-      HttpEngine.Builder(Config.getContext()).build()
-    }
   }
 }

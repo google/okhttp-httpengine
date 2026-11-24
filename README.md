@@ -44,6 +44,11 @@ val client = OkHttpClient.Builder()
 You must call `Config.setContext(applicationContext)` once before making
 requests.
 
+If `HttpEngine` is not available on the device (for example, on Android versions
+prior to Android 14 / API level 34 without Android 12 / S extension version 7),
+`HttpEngineInterceptor` acts as a no-op and transparently falls back to the
+standard OkHttp network stack.
+
 And that's it! You can now benefit from the HttpEngine goodies while using
 OkHttp APIs as usual:
 

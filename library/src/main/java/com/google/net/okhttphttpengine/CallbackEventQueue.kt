@@ -21,12 +21,15 @@ import android.net.http.UploadDataProvider as HttpEngineUploadDataProvider
 import android.net.http.UploadDataSink
 import android.net.http.UrlRequest
 import android.net.http.UrlResponseInfo
+import android.os.Build
+import androidx.annotation.RequiresExtension
 import java.io.InterruptedIOException
 import java.nio.ByteBuffer
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit.MILLISECONDS
 
 /** Events posted from HttpEngine callbacks to the user thread. */
+@RequiresExtension(extension = Build.VERSION_CODES.S, version = 7)
 internal sealed interface Event {
   /** Terminal [UrlRequest.Callback] events after which HttpEngine emits no further callbacks. */
   sealed interface Terminal : Event
@@ -61,6 +64,7 @@ internal sealed interface Event {
  * 2. The dequeue methods ([take], [takeUninterruptibly], [poll], [pollWithTimeout]) and state
  *    properties ([finished], [canceled]) are accessed exclusively on the user thread.
  */
+@RequiresExtension(extension = Build.VERSION_CODES.S, version = 7)
 internal class CallbackEventQueue : UrlRequest.Callback {
   /**
    * Events that HttpEngine reported through callbacks on the HttpEngine network thread, but have

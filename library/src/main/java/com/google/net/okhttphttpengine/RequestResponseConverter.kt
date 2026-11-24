@@ -17,7 +17,9 @@
 package com.google.net.okhttphttpengine
 
 import android.net.http.HttpEngine
+import android.os.Build
 import android.util.Log
+import androidx.annotation.RequiresExtension
 import java.io.IOException
 import java.util.concurrent.Executor
 import okhttp3.Call
@@ -26,6 +28,7 @@ import okhttp3.Request
 import okhttp3.Response
 
 /** Converts OkHttp requests to HttpEngine requests and executes them. */
+@RequiresExtension(extension = Build.VERSION_CODES.S, version = 7)
 internal class RequestResponseConverter(private val httpEngine: HttpEngine) {
   /**
    * Converts OkHttp's [Request] to a corresponding HttpEngine `UrlRequest`, starts it on [call],
@@ -125,11 +128,24 @@ internal class RequestResponseConverter(private val httpEngine: HttpEngine) {
     return ResponseConverter.toResponse(okHttpRequest, responseInfo, bodySource)
   }
 
-  private companion object {
+  companion object {
+    private val globalHttpEngine: HttpEngine by lazy {
+      HttpEngine.Builder(Config.getContext()).build()
+    }
     private val DIRECT_EXECUTOR = Executor(Runnable::run)
     private const val CONTENT_LENGTH_HEADER_NAME = "Content-Length"
     private const val CONTENT_TYPE_HEADER_NAME = "Content-Type"
     private const val CONTENT_TYPE_HEADER_DEFAULT_VALUE = "application/octet-stream"
     private const val TAG = "HttpEngineTransportForOkHttp"
+
+    @Throws(IOException::class)
+    fun execute(
+      okHttpRequest: Request,
+      readTimeoutMillis: Int,
+      writeTimeoutMillis: Int,
+      call: Call,
+    ): Response =
+      RequestResponseConverter(globalHttpEngine)
+        .convert(okHttpRequest, readTimeoutMillis, writeTimeoutMillis, call)
   }
 }
