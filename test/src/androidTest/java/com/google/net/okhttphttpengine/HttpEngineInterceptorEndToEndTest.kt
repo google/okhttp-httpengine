@@ -28,6 +28,7 @@ import java.io.FileNotFoundException
 import java.io.IOException
 import java.io.InterruptedIOException
 import java.net.InetAddress
+import java.net.SocketTimeoutException
 import java.nio.charset.StandardCharsets.US_ASCII
 import java.nio.charset.StandardCharsets.UTF_8
 import java.security.KeyFactory
@@ -674,7 +675,9 @@ class HttpEngineInterceptorEndToEndTest(private val transportMode: TransportMode
   }
 
   @Test
-  @RequiresHttpEngine("Asserts HttpEngineTimeoutException on stalled upload")
+  @RequiresHttpEngine(
+    "Standard OkHttp does not rethrow write timeout when RequestBody.writeTo swallows sink exceptions"
+  )
   fun testWriteTimeout_stalledUploadFailsEvenIfWriteToSwallowsExceptions() {
     val releaseServer = CountDownLatch(1)
     server.dispatcher =
@@ -718,10 +721,32 @@ class HttpEngineInterceptorEndToEndTest(private val transportMode: TransportMode
     val request = Request.Builder().post(requestBody).url(server.url("/upload")).build()
 
     try {
-      assertThrows(HttpEngineTimeoutException::class.java) { client.newCall(request).execute() }
+      val thrown =
+        assertThrows(SocketTimeoutException::class.java) { client.newCall(request).execute() }
+      assertThat(thrown).hasMessageThat().isEqualTo("timeout")
       assertThat(Thread.currentThread().isInterrupted).isFalse()
     } finally {
       releaseServer.countDown()
+    }
+  }
+
+  @Test
+  fun testReadTimeout_whileReadingResponseBody_throwsSocketTimeoutException() {
+    server.enqueue(
+      MockResponse().setResponseCode(200).setBody("Slow response body").setBodyDelay(10, SECONDS)
+    )
+
+    val client =
+      OkHttpClient.Builder().readTimeout(200, MILLISECONDS).addInterceptor(underTest).build()
+    val request = Request.Builder().url(server.url("/slow-body")).build()
+
+    client.newCall(request).execute().use { response ->
+      assertThat(response.code).isEqualTo(200)
+      val thrown = assertThrows(SocketTimeoutException::class.java) { response.body.string() }
+      if (transportMode.usesHttpEngine) {
+        assertThat(thrown).hasMessageThat().isEqualTo("timeout")
+      }
+      assertThat(Thread.currentThread().isInterrupted).isFalse()
     }
   }
 

@@ -64,7 +64,7 @@ internal class RequestBodyWriter(
    * @throws IOException if a client-side upload failure occurs during [Event.UploadRead] —
    *   specifically, if [RequestBody.writeTo] throws an [IOException], writes fewer or more bytes
    *   than [contentLength], or waiting for HttpEngine's next read times out
-   *   ([HttpEngineTimeoutException]) — even if [RequestBody.writeTo] catches and swallows the
+   *   ([java.net.SocketTimeoutException]) — even if [RequestBody.writeTo] catches and swallows the
    *   sink's exception. Any other [Throwable] thrown by [RequestBody.writeTo],
    *   [RequestBody.isOneShot], or the sink also propagates directly (even if swallowed by
    *   [RequestBody.writeTo]).
@@ -247,7 +247,7 @@ internal class RequestBodyWriter(
     /**
      * Client-side upload error: entered when a [Sink] method throws any [Throwable] (other than
      * [InterruptedByHttpEngineException]), writes fewer or more bytes than [contentLength], or
-     * times out waiting for HttpEngine's next read ([HttpEngineTimeoutException]).
+     * times out waiting for HttpEngine's next read ([java.net.SocketTimeoutException]).
      *
      * Client-side failures are not recoverable: if we report a read error to HttpEngine, it will
      * immediately fail the entire request. Therefore, [writeBody] rethrows [cause] (even if

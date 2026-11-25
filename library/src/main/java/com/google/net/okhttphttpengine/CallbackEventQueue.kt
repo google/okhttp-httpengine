@@ -24,6 +24,7 @@ import android.net.http.UrlResponseInfo
 import android.os.Build
 import androidx.annotation.RequiresExtension
 import java.io.InterruptedIOException
+import java.net.SocketTimeoutException
 import java.nio.ByteBuffer
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit.MILLISECONDS
@@ -120,16 +121,16 @@ internal class CallbackEventQueue : UrlRequest.Callback {
 
   /**
    * Dequeues the next [Event] using an OkHttp timeout (`0L` means no timeout), throwing
-   * [HttpEngineTimeoutException] if the poll times out or [InterruptedIOException] if the calling
+   * [SocketTimeoutException] if the poll times out or [InterruptedIOException] if the calling
    * thread is interrupted.
    */
-  @Throws(HttpEngineTimeoutException::class, InterruptedIOException::class)
+  @Throws(SocketTimeoutException::class, InterruptedIOException::class)
   fun pollWithTimeout(timeoutMillis: Long): Event {
     if (timeoutMillis == 0L) {
       return take()
     }
     return runInterruptibly { events.poll(timeoutMillis, MILLISECONDS)?.also(::onEventDequeued) }
-      ?: throw HttpEngineTimeoutException()
+      ?: throw SocketTimeoutException("timeout")
   }
 
   private inline fun <T> runInterruptibly(block: () -> T): T =

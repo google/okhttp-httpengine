@@ -27,6 +27,7 @@ import com.google.common.truth.Truth.assertThat
 import java.io.FileNotFoundException
 import java.io.IOException
 import java.io.InterruptedIOException
+import java.net.SocketTimeoutException
 import java.nio.ByteBuffer
 import java.util.concurrent.CancellationException
 import java.util.concurrent.CompletableFuture
@@ -415,7 +416,8 @@ class RequestBodyWriterTest {
     // First 8 KiB chunk succeeds, then writeBody() times out waiting for HttpEngine to request the
     // second 8 KiB chunk.
     val thrown =
-      assertThrows(HttpEngineTimeoutException::class.java) { writer.handleUploadEvent(firstRead) }
+      assertThrows(SocketTimeoutException::class.java) { writer.handleUploadEvent(firstRead) }
+    assertThat(thrown).hasMessageThat().isEqualTo("timeout")
     assertThat(thrown.suppressed).isEmpty()
     assertThat(firstSink.waitForCallback()).isFalse()
     assertThat(Thread.currentThread().isInterrupted).isFalse()
@@ -446,12 +448,14 @@ class RequestBodyWriterTest {
     uploadDataProvider.read(firstSink, ByteBuffer.allocateDirect(8 * 1024))
     val firstRead = eventQueue.takeUninterruptibly() as Event.UploadRead
 
-    assertThrows(HttpEngineTimeoutException::class.java) { writer.handleUploadEvent(firstRead) }
+    val thrown =
+      assertThrows(SocketTimeoutException::class.java) { writer.handleUploadEvent(firstRead) }
+    assertThat(thrown).hasMessageThat().isEqualTo("timeout")
     assertThat(firstSink.waitForCallback()).isFalse()
   }
 
   @Test
-  fun testWriteTimeout_writeToSwallowsWriteExceptionWithoutClosing_rethrowsHttpEngineTimeoutException() {
+  fun testWriteTimeout_writeToSwallowsWriteExceptionWithoutClosing_rethrowsSocketTimeoutException() {
     var capturedBufferedSink: BufferedSink? = null
     val requestBody =
       object : RequestBody() {
@@ -467,7 +471,7 @@ class RequestBodyWriterTest {
             sink.write(ByteArray(8 * 1024))
             sink.flush()
           } catch (_: Throwable) {
-            // Swallow HttpEngineTimeoutException without calling sink.close(); bufferedSink remains
+            // Swallow SocketTimeoutException without calling sink.close(); bufferedSink remains
             // open with 8 KiB buffered.
           }
         }
@@ -477,7 +481,9 @@ class RequestBodyWriterTest {
     uploadDataProvider.read(firstSink, ByteBuffer.allocateDirect(8 * 1024))
     val firstRead = eventQueue.takeUninterruptibly() as Event.UploadRead
 
-    assertThrows(HttpEngineTimeoutException::class.java) { writer.handleUploadEvent(firstRead) }
+    val thrown =
+      assertThrows(SocketTimeoutException::class.java) { writer.handleUploadEvent(firstRead) }
+    assertThat(thrown).hasMessageThat().isEqualTo("timeout")
     assertThat(firstSink.waitForCallback()).isFalse()
     assertThat(capturedBufferedSink!!.isOpen).isFalse()
   }
@@ -501,7 +507,7 @@ class RequestBodyWriterTest {
               sink.close()
             } catch (_: IOException) {
               // Standard closeQuietly pattern in finally: ignores IOException from close() so the
-              // in-flight HttpEngineTimeoutException is not masked.
+              // in-flight SocketTimeoutException is not masked.
             }
           }
         }
@@ -512,7 +518,8 @@ class RequestBodyWriterTest {
     val firstRead = eventQueue.takeUninterruptibly() as Event.UploadRead
 
     val thrown =
-      assertThrows(HttpEngineTimeoutException::class.java) { writer.handleUploadEvent(firstRead) }
+      assertThrows(SocketTimeoutException::class.java) { writer.handleUploadEvent(firstRead) }
+    assertThat(thrown).hasMessageThat().isEqualTo("timeout")
     assertThat(thrown.suppressed).isEmpty()
     assertThat(firstSink.waitForCallback()).isFalse()
   }
