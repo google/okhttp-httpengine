@@ -184,7 +184,12 @@ limitations and features that are not provided by the bridge:
     triggers automatic fallback to standard OkHttp unless forced via
     `setOnIntercept`. Direct `HttpEngine` configuration is not currently
     exposed.
--   Intermediate `EventListener` stages are not being reported.
+-   Intermediate `EventListener` stages are not being reported. In addition,
+    because `HttpEngineInterceptor` is an application interceptor that
+    short-circuits OkHttp's core, OkHttp invokes `EventListener.callEnd` as soon
+    as response headers are returned (before `response.body` is read or closed),
+    and `EventListener.callFailed` is not invoked if reading the response body
+    throws an `IOException`.
 
 ## For contributors
 

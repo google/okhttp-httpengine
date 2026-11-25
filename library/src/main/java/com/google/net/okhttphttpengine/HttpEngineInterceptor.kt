@@ -54,6 +54,11 @@ import okhttp3.Response
  *    fallback.
  * 2. Some response fields are not being populated due to mismatches between HttpEngine's and
  *    OkHttp's architecture.
+ * 3. Because this application interceptor short-circuits [Interceptor.Chain.proceed], OkHttp's
+ *    internal `RealCall` sees no open `Exchange` and invokes [okhttp3.EventListener.callEnd] as
+ *    soon as response headers are returned (before `response.body` is read or closed), and
+ *    [okhttp3.EventListener.callFailed] is not invoked if reading the response body throws an
+ *    [IOException].
  */
 class HttpEngineInterceptor internal constructor(builder: Builder) : Interceptor {
   private val onIntercept: (Interception) -> Unit = builder.onIntercept
@@ -393,7 +398,14 @@ private fun collectUnsupportedReasons(
   // trigger on listeners that only observe top-level/cancellation events (including our own
   // internal cancellation listener on upstream interceptor retries) and OkHttp does not expose
   // which callbacks a listener overrides.
-  // TODO: Emit additional EventListener stages where possible.
+  // Because this application interceptor short-circuits chain.proceed(), OkHttp's RealCall never
+  // creates an internal Exchange, so RealCall invokes EventListener.callEnd() as soon as
+  // intercept() returns response headers (before response.body is read or closed) and never invokes
+  // EventListener.callFailed() on response body read failures. Deferring RealCall completion until
+  // response body close requires a new OkHttp public API hook (the same RealCall lifecycle gap as
+  // callTimeout above).
+  // TODO: Emit additional EventListener stages where possible and defer callEnd/callFailed once
+  // OkHttp exposes a response-body lifecycle hook for short-circuiting interceptors.
 
   // WebSocket: OkHttp bypasses application interceptors for newWebSocket() calls, so WebSockets
   // already fall back to standard OkHttp automatically.
