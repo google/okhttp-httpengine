@@ -189,7 +189,9 @@ limitations and features that are not provided by the bridge:
     short-circuits OkHttp's core, OkHttp invokes `EventListener.callEnd` as soon
     as response headers are returned (before `response.body` is read or closed),
     and `EventListener.callFailed` is not invoked if reading the response body
-    throws an `IOException`.
+    throws an `IOException`. Note that this is an existing limitation in OkHttp
+    itself that also occurs during a cache hit (see
+    [OkHttp #9889](https://github.com/lysine-dev/okhttp/issues/9889)).
 
 ## For contributors
 
