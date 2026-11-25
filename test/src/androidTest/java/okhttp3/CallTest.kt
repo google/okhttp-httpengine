@@ -1800,16 +1800,9 @@ abstract class CallTest {
     assertThat(response.body.string()).isEqualTo("this is the redirect target")
     assertThat(response.priorResponse?.body?.contentType())
       .isEqualTo("text/plain; charset=UTF-8".toMediaType())
+    assertThat(response.priorResponse?.body?.contentLength()).isEqualTo(13L)
     assertFailsWith<IllegalStateException> { response.priorResponse?.body?.string() }
-      .also { expected ->
-        val expectedMessage =
-          if (isHttpEngineEnabled) {
-            "HttpEngine does not provide bodies of redirect responses"
-          } else {
-            "Unreadable ResponseBody!"
-          }
-        assertThat(expected.message!!).contains(expectedMessage)
-      }
+      .also { expected -> assertThat(expected.message!!).contains("Unreadable ResponseBody!") }
   }
 
   protected fun executeSynchronously(path: String, vararg headers: String): RecordedResponse {

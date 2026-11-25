@@ -16,12 +16,20 @@
 
 package com.google.net.okhttphttpengine
 
+import java.io.Closeable
 import java.io.IOException
 import java.net.ProtocolException
 import okhttp3.HttpUrl
 import okhttp3.Interceptor
+import okhttp3.MediaType
 import okhttp3.Request
 import okhttp3.Response
+import okhttp3.ResponseBody
+import okio.Buffer
+import okio.BufferedSource
+import okio.Source
+import okio.Timeout
+import okio.buffer
 
 /**
  * Handles HTTP redirects by inspecting responses and issuing follow-up requests as necessary.
@@ -31,7 +39,8 @@ import okhttp3.Response
  * Note that HttpEngine does not provide redirect bodies; we will throw if the user attempts to read
  * one (see RedirectBodySource in RequestRunner). One exception is HTTP status code 300, which
  * HttpEngine does not treat as a redirect but we do (for consistency with OkHttp); in this case,
- * the redirect body is available.
+ * the redirect body is available if the redirect is not followed (followed redirect bodies are
+ * always closed and stripped from `priorResponse`).
  */
 internal object RedirectHandler {
   private const val HTTP_MULT_CHOICE = 300
@@ -62,7 +71,7 @@ internal object RedirectHandler {
     while (true) {
       var response = proceed(request)
       if (priorResponse != null) {
-        response = response.newBuilder().priorResponse(priorResponse).build()
+        response = response.newBuilder().priorResponse(priorResponse.stripBody()).build()
       }
 
       val followUp = followUpRequest(response, chain)
@@ -71,8 +80,9 @@ internal object RedirectHandler {
         return response
       }
 
+      response.body.closeQuietly()
+
       if (++followUpCount > MAX_FOLLOW_UPS) {
-        response.close()
         chain.eventListener.followUpDecision(call, response, null)
         throw ProtocolException("Too many follow-up requests: $followUpCount")
       }
@@ -120,4 +130,49 @@ internal object RedirectHandler {
 
   private fun HttpUrl.canReuseConnectionFor(other: HttpUrl): Boolean =
     host == other.host && port == other.port && scheme == other.scheme
+
+  private fun Response.stripBody(): Response =
+    newBuilder().body(UnreadableResponseBody(body.contentType(), body.contentLength())).build()
+
+  /** Closes this, ignoring any checked exceptions. */
+  private fun Closeable.closeQuietly() {
+    try {
+      close()
+    } catch (rethrown: RuntimeException) {
+      throw rethrown
+    } catch (_: Exception) {}
+  }
+
+  /**
+   * Placeholder [ResponseBody] attached to stripped responses (such as [Response.priorResponse])
+   * that preserves content metadata while rejecting attempts to read the body.
+   */
+  private class UnreadableResponseBody(
+    private val mediaType: MediaType?,
+    private val contentLength: Long,
+  ) : ResponseBody(), Source {
+    override fun contentType(): MediaType? = mediaType
+
+    override fun contentLength(): Long = contentLength
+
+    override fun source(): BufferedSource = buffer()
+
+    override fun read(sink: Buffer, byteCount: Long): Long =
+      throw IllegalStateException(
+        """
+        |Unreadable ResponseBody! These Response objects have bodies that are stripped:
+        | * Response.cacheResponse
+        | * Response.networkResponse
+        | * Response.priorResponse
+        | * EventSourceListener
+        | * WebSocketListener
+        |(It is safe to call contentType() and contentLength() on these response bodies.)
+        """
+          .trimMargin()
+      )
+
+    override fun timeout(): Timeout = Timeout.NONE
+
+    override fun close() {}
+  }
 }

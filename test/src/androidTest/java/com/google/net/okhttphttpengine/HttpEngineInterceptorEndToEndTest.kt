@@ -306,6 +306,147 @@ class HttpEngineInterceptorEndToEndTest(private val transportMode: TransportMode
   }
 
   @Test
+  fun testRedirect_300_followsRedirectAndStripsPriorResponseBody() {
+    server.enqueue(
+      MockResponse()
+        .setResponseCode(300)
+        .addHeader("Location", "/b")
+        .addHeader("Content-Type", "text/plain; charset=UTF-8")
+        .setBody("Multiple choices")
+    )
+    server.enqueue(MockResponse().setResponseCode(200).setBody("Reached /b!"))
+
+    val client = OkHttpClient.Builder().addInterceptor(underTest).build()
+    val request = Request.Builder().url(server.url("/a")).build()
+
+    client.newCall(request).execute().use { response ->
+      assertThat(response.code).isEqualTo(200)
+      assertThat(response.body.string()).isEqualTo("Reached /b!")
+
+      val priorResponse = checkNotNull(response.priorResponse)
+      assertThat(priorResponse.code).isEqualTo(300)
+      assertThat(priorResponse.body.contentType()).isEqualTo(UTF_8_TEXT)
+      assertThat(priorResponse.body.contentLength()).isEqualTo(16L)
+
+      priorResponse.close()
+      val e = assertThrows(IllegalStateException::class.java) { priorResponse.body.string() }
+      assertThat(e).hasMessageThat().contains("Unreadable ResponseBody!")
+    }
+  }
+
+  @Test
+  fun testRedirect_300_noRedirects_bodyIsReadable() {
+    server.enqueue(
+      MockResponse()
+        .setResponseCode(300)
+        .addHeader("Location", "/b")
+        .addHeader("Content-Type", "text/plain; charset=UTF-8")
+        .setBody("Multiple choices")
+    )
+
+    val client = OkHttpClient.Builder().followRedirects(false).addInterceptor(underTest).build()
+    val request = Request.Builder().url(server.url("/a")).build()
+
+    client.newCall(request).execute().use { response ->
+      assertThat(response.code).isEqualTo(300)
+      assertThat(response.header("Location")).isEqualTo("/b")
+      assertThat(response.priorResponse).isNull()
+      assertThat(response.body.contentType()).isEqualTo(UTF_8_TEXT)
+      assertThat(response.body.contentLength()).isEqualTo(16L)
+      assertThat(response.body.string()).isEqualTo("Multiple choices")
+    }
+  }
+
+  @Test
+  fun testRedirect_300_chainedWithDelayedBodies_closesIntermediateResponses() {
+    // Chain more than HttpEngine/Chromium's 6-connection per-host HTTP/1.1 pool limit with long
+    // body delays. If intermediate HTTP 300 UrlRequests are not closed before issuing follow-ups,
+    // all 6 connection slots are leaked and hop 7 stalls for the full delay.
+    val hops = 8
+    for (i in 0 until hops) {
+      server.enqueue(
+        MockResponse()
+          .setResponseCode(300)
+          .addHeader("Location", "/hop-${i + 1}")
+          .addHeader("Content-Type", "text/plain; charset=UTF-8")
+          .setBody("choice-$i")
+          .setBodyDelay(30, SECONDS)
+      )
+    }
+    server.enqueue(MockResponse().setResponseCode(200).setBody("Reached final!"))
+
+    val client = OkHttpClient.Builder().addInterceptor(underTest).build()
+    val request = Request.Builder().url(server.url("/hop-0")).build()
+
+    client.newCall(request).execute().use { response ->
+      assertThat(response.code).isEqualTo(200)
+      assertThat(response.body.string()).isEqualTo("Reached final!")
+
+      var priorCount = 0
+      var prior = response.priorResponse
+      while (prior != null) {
+        val currentPrior = prior
+        assertThat(currentPrior.code).isEqualTo(300)
+        assertThat(currentPrior.body.contentType()).isEqualTo(UTF_8_TEXT)
+        val e = assertThrows(IllegalStateException::class.java) { currentPrior.body.string() }
+        assertThat(e).hasMessageThat().contains("Unreadable ResponseBody!")
+        priorCount++
+        prior = currentPrior.priorResponse
+      }
+      assertThat(priorCount).isEqualTo(hops)
+    }
+  }
+
+  private data class RedirectHop(val code: Int, val contentType: String?, val body: String)
+
+  @Test
+  fun testRedirect_priorResponseBodyNotReadable_preservesMetadataAcrossRedirectCodes() {
+    val hops =
+      listOf(
+        RedirectHop(300, "text/plain; charset=UTF-8", "body-300"),
+        RedirectHop(301, "text/html; charset=UTF-8", "body-301-longer"),
+        RedirectHop(302, "application/json; charset=UTF-8", "{\"code\":302}"),
+        RedirectHop(303, "text/plain; charset=UTF-8", "body-303"),
+        RedirectHop(307, "application/octet-stream", "body-307-bytes"),
+        RedirectHop(308, null, "body-308-no-type"),
+      )
+    for ((index, hop) in hops.withIndex()) {
+      val (code, contentType, body) = hop
+      val mockResponse =
+        MockResponse()
+          .setResponseCode(code)
+          .addHeader("Location", "/hop-${index + 1}")
+          .setBody(body)
+      if (contentType != null) {
+        mockResponse.addHeader("Content-Type", contentType)
+      }
+      server.enqueue(mockResponse)
+    }
+    server.enqueue(MockResponse().setResponseCode(200).setBody("done"))
+
+    val client = OkHttpClient.Builder().addInterceptor(underTest).build()
+    val request = Request.Builder().url(server.url("/hop-0")).build()
+
+    client.newCall(request).execute().use { response ->
+      assertThat(response.code).isEqualTo(200)
+      assertThat(response.body.string()).isEqualTo("done")
+
+      var prior = response.priorResponse
+      for ((expectedCode, expectedContentType, expectedBody) in hops.asReversed()) {
+        val currentPrior = checkNotNull(prior)
+        assertThat(currentPrior.code).isEqualTo(expectedCode)
+        assertThat(currentPrior.body.contentType()).isEqualTo(expectedContentType?.toMediaType())
+        assertThat(currentPrior.body.contentLength()).isEqualTo(expectedBody.length.toLong())
+        currentPrior.close()
+        val e = assertThrows(IllegalStateException::class.java) { currentPrior.body.string() }
+        assertThat(e).hasMessageThat().contains("Unreadable ResponseBody!")
+        prior = currentPrior.priorResponse
+      }
+      assertThat(prior).isNull()
+    }
+  }
+
+  @Test
   fun testRequestBodyCallbacks_runOnCallerThread() {
     server.enqueue(MockResponse().setResponseCode(307).addHeader("Location: /b"))
     server.enqueue(MockResponse().setResponseCode(200).setBody("Reached /b!"))
