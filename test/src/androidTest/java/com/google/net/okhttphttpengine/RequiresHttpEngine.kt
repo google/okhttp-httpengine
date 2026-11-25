@@ -25,33 +25,45 @@ import org.junit.runners.model.Statement
 /**
  * Marks a test class or method as requiring Android's `android.net.http.HttpEngine` API.
  *
- * Must be paired with [RequiresHttpEngineRule] so the test is skipped on devices where HttpEngine
- * is unavailable (and `HttpEngineInterceptor` falls back to standard OkHttp).
+ * Must be paired with [RequiresHttpEngineRule] so the test is skipped when HttpEngine is not used
+ * for the current test run (either because HttpEngine is unavailable on the device or because
+ * OkHttp fallback is forced via `Interception.useHttpEngine = false`).
  */
 @Target(AnnotationTarget.CLASS, AnnotationTarget.FUNCTION)
 @Retention(AnnotationRetention.RUNTIME)
 annotation class RequiresHttpEngine(val reason: String = "")
 
-/** JUnit [TestRule] that skips tests annotated with [RequiresHttpEngine] when unavailable. */
-class RequiresHttpEngineRule : TestRule {
+/**
+ * JUnit [TestRule] that skips tests annotated with [RequiresHttpEngine] when HttpEngine is not
+ * enabled for the current test run.
+ */
+class RequiresHttpEngineRule(
+  private val isHttpEngineEnabled: () -> Boolean = TestUtils::isHttpEngineAvailable
+) : TestRule {
   override fun apply(base: Statement, description: Description): Statement =
     object : Statement() {
       override fun evaluate() {
         val annotation =
           description.getAnnotation(RequiresHttpEngine::class.java)
             ?: description.testClass?.getAnnotation(RequiresHttpEngine::class.java)
-        if (annotation != null && !TestUtils.isHttpEngineAvailable()) {
-          val deviceInfo =
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-              "SDK ${Build.VERSION.SDK_INT}, S ext ${TestUtils.getSExtensionVersion()}"
+        if (annotation != null && !isHttpEngineEnabled()) {
+          val context =
+            if (!TestUtils.isHttpEngineAvailable()) {
+              val deviceInfo =
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                  "SDK ${Build.VERSION.SDK_INT}, S ext ${TestUtils.getSExtensionVersion()}"
+                } else {
+                  "SDK ${Build.VERSION.SDK_INT}"
+                }
+              "device: $deviceInfo"
             } else {
-              "SDK ${Build.VERSION.SDK_INT}"
+              "OkHttp fallback forced"
             }
           val message =
             if (annotation.reason.isEmpty()) {
-              "Requires HttpEngine (device: $deviceInfo)"
+              "Requires HttpEngine ($context)"
             } else {
-              "Requires HttpEngine (device: $deviceInfo): ${annotation.reason}"
+              "Requires HttpEngine ($context): ${annotation.reason}"
             }
           assumeTrue(message, false)
         }

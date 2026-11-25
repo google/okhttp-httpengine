@@ -26,24 +26,24 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.junit.runners.Parameterized
-import org.junit.runners.Parameterized.Parameter
 import org.junit.runners.Parameterized.Parameters
 
 /**
- * This test verifies that the bridge correctly reads various sizes of the response body from
- * HttpEngine, without any data corruption.
+ * This test verifies that the bridge correctly reads various sizes of the response body, without
+ * any data corruption, in both HttpEngine and OkHttp fallback modes.
  */
 @RunWith(Parameterized::class)
-class ReadIntegrityTest {
+class ReadIntegrityTest(
+  private val transportMode: TransportMode,
+  private val responseSizeBytes: Int,
+) {
 
   @get:Rule val server = MockWebServer()
 
-  /** The size of the response body to read. */
-  @JvmField @Parameter(0) var responseSizeBytes: Int = 0
-
   @Test
   fun testReadIntegrity() {
-    val callFactory = OkHttpClient.Builder().addInterceptor(HttpEngineInterceptor()).build()
+    val callFactory =
+      OkHttpClient.Builder().addInterceptor(transportMode.createInterceptor()).build()
 
     val expectedResponseBody = TestUtils.generateRandomBytes(responseSizeBytes)
 
@@ -76,49 +76,54 @@ class ReadIntegrityTest {
      */
     private const val OKIO_SEGMENT_SIZE = 8 * 1024
 
-    @Parameters(name = "{0}")
+    private val RESPONSE_SIZES =
+      listOf(
+        0,
+        1,
+        2,
+        500,
+        1000,
+        2000,
+        OKIO_SEGMENT_SIZE - 1,
+        OKIO_SEGMENT_SIZE,
+        OKIO_SEGMENT_SIZE + 1,
+        OKIO_SEGMENT_SIZE * 2 - 1,
+        OKIO_SEGMENT_SIZE * 2,
+        OKIO_SEGMENT_SIZE * 2 + 1,
+        OKIO_SEGMENT_SIZE * 3 - 1,
+        OKIO_SEGMENT_SIZE * 3,
+        OKIO_SEGMENT_SIZE * 3 + 1,
+        HTTP_ENGINE_BYTE_BUFFER_CAPACITY - 1,
+        HTTP_ENGINE_BYTE_BUFFER_CAPACITY,
+        HTTP_ENGINE_BYTE_BUFFER_CAPACITY + 1,
+        HTTP_ENGINE_BYTE_BUFFER_CAPACITY + OKIO_SEGMENT_SIZE - 1,
+        HTTP_ENGINE_BYTE_BUFFER_CAPACITY + OKIO_SEGMENT_SIZE,
+        HTTP_ENGINE_BYTE_BUFFER_CAPACITY + OKIO_SEGMENT_SIZE + 1,
+        HTTP_ENGINE_BYTE_BUFFER_CAPACITY + OKIO_SEGMENT_SIZE * 2 - 1,
+        HTTP_ENGINE_BYTE_BUFFER_CAPACITY + OKIO_SEGMENT_SIZE * 2,
+        HTTP_ENGINE_BYTE_BUFFER_CAPACITY + OKIO_SEGMENT_SIZE * 2 + 1,
+        HTTP_ENGINE_BYTE_BUFFER_CAPACITY + OKIO_SEGMENT_SIZE * 3 - 1,
+        HTTP_ENGINE_BYTE_BUFFER_CAPACITY + OKIO_SEGMENT_SIZE * 3,
+        HTTP_ENGINE_BYTE_BUFFER_CAPACITY + OKIO_SEGMENT_SIZE * 3 + 1,
+        HTTP_ENGINE_BYTE_BUFFER_CAPACITY * 2 - 1,
+        HTTP_ENGINE_BYTE_BUFFER_CAPACITY * 2,
+        HTTP_ENGINE_BYTE_BUFFER_CAPACITY * 2 + 1,
+        HTTP_ENGINE_BYTE_BUFFER_CAPACITY * 2 + OKIO_SEGMENT_SIZE - 1,
+        HTTP_ENGINE_BYTE_BUFFER_CAPACITY * 2 + OKIO_SEGMENT_SIZE,
+        HTTP_ENGINE_BYTE_BUFFER_CAPACITY * 2 + OKIO_SEGMENT_SIZE + 1,
+        HTTP_ENGINE_BYTE_BUFFER_CAPACITY * 2 + OKIO_SEGMENT_SIZE * 2 - 1,
+        HTTP_ENGINE_BYTE_BUFFER_CAPACITY * 2 + OKIO_SEGMENT_SIZE * 2,
+        HTTP_ENGINE_BYTE_BUFFER_CAPACITY * 2 + OKIO_SEGMENT_SIZE * 2 + 1,
+        HTTP_ENGINE_BYTE_BUFFER_CAPACITY * 2 + OKIO_SEGMENT_SIZE * 3 - 1,
+        HTTP_ENGINE_BYTE_BUFFER_CAPACITY * 2 + OKIO_SEGMENT_SIZE * 3,
+        HTTP_ENGINE_BYTE_BUFFER_CAPACITY * 2 + OKIO_SEGMENT_SIZE * 3 + 1,
+      )
+
+    @Parameters(name = "{0}_{1}B")
     @JvmStatic
     fun parameters(): Collection<Array<Any>> =
-      listOf(
-        arrayOf(0),
-        arrayOf(1),
-        arrayOf(2),
-        arrayOf(500),
-        arrayOf(1000),
-        arrayOf(2000),
-        arrayOf(OKIO_SEGMENT_SIZE - 1),
-        arrayOf(OKIO_SEGMENT_SIZE),
-        arrayOf(OKIO_SEGMENT_SIZE + 1),
-        arrayOf(OKIO_SEGMENT_SIZE * 2 - 1),
-        arrayOf(OKIO_SEGMENT_SIZE * 2),
-        arrayOf(OKIO_SEGMENT_SIZE * 2 + 1),
-        arrayOf(OKIO_SEGMENT_SIZE * 3 - 1),
-        arrayOf(OKIO_SEGMENT_SIZE * 3),
-        arrayOf(OKIO_SEGMENT_SIZE * 3 + 1),
-        arrayOf(HTTP_ENGINE_BYTE_BUFFER_CAPACITY - 1),
-        arrayOf(HTTP_ENGINE_BYTE_BUFFER_CAPACITY),
-        arrayOf(HTTP_ENGINE_BYTE_BUFFER_CAPACITY + 1),
-        arrayOf(HTTP_ENGINE_BYTE_BUFFER_CAPACITY + OKIO_SEGMENT_SIZE - 1),
-        arrayOf(HTTP_ENGINE_BYTE_BUFFER_CAPACITY + OKIO_SEGMENT_SIZE),
-        arrayOf(HTTP_ENGINE_BYTE_BUFFER_CAPACITY + OKIO_SEGMENT_SIZE + 1),
-        arrayOf(HTTP_ENGINE_BYTE_BUFFER_CAPACITY + OKIO_SEGMENT_SIZE * 2 - 1),
-        arrayOf(HTTP_ENGINE_BYTE_BUFFER_CAPACITY + OKIO_SEGMENT_SIZE * 2),
-        arrayOf(HTTP_ENGINE_BYTE_BUFFER_CAPACITY + OKIO_SEGMENT_SIZE * 2 + 1),
-        arrayOf(HTTP_ENGINE_BYTE_BUFFER_CAPACITY + OKIO_SEGMENT_SIZE * 3 - 1),
-        arrayOf(HTTP_ENGINE_BYTE_BUFFER_CAPACITY + OKIO_SEGMENT_SIZE * 3),
-        arrayOf(HTTP_ENGINE_BYTE_BUFFER_CAPACITY + OKIO_SEGMENT_SIZE * 3 + 1),
-        arrayOf(HTTP_ENGINE_BYTE_BUFFER_CAPACITY * 2 - 1),
-        arrayOf(HTTP_ENGINE_BYTE_BUFFER_CAPACITY * 2),
-        arrayOf(HTTP_ENGINE_BYTE_BUFFER_CAPACITY * 2 + 1),
-        arrayOf(HTTP_ENGINE_BYTE_BUFFER_CAPACITY * 2 + OKIO_SEGMENT_SIZE - 1),
-        arrayOf(HTTP_ENGINE_BYTE_BUFFER_CAPACITY * 2 + OKIO_SEGMENT_SIZE),
-        arrayOf(HTTP_ENGINE_BYTE_BUFFER_CAPACITY * 2 + OKIO_SEGMENT_SIZE + 1),
-        arrayOf(HTTP_ENGINE_BYTE_BUFFER_CAPACITY * 2 + OKIO_SEGMENT_SIZE * 2 - 1),
-        arrayOf(HTTP_ENGINE_BYTE_BUFFER_CAPACITY * 2 + OKIO_SEGMENT_SIZE * 2),
-        arrayOf(HTTP_ENGINE_BYTE_BUFFER_CAPACITY * 2 + OKIO_SEGMENT_SIZE * 2 + 1),
-        arrayOf(HTTP_ENGINE_BYTE_BUFFER_CAPACITY * 2 + OKIO_SEGMENT_SIZE * 3 - 1),
-        arrayOf(HTTP_ENGINE_BYTE_BUFFER_CAPACITY * 2 + OKIO_SEGMENT_SIZE * 3),
-        arrayOf(HTTP_ENGINE_BYTE_BUFFER_CAPACITY * 2 + OKIO_SEGMENT_SIZE * 3 + 1),
-      )
+      TransportMode.forCurrentDevice().flatMap { mode ->
+        RESPONSE_SIZES.map { size -> arrayOf(mode, size) }
+      }
   }
 }

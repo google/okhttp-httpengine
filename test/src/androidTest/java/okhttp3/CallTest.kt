@@ -23,6 +23,7 @@ import com.google.common.truth.Truth.assertThat
 import com.google.net.okhttphttpengine.R
 import com.google.net.okhttphttpengine.RequiresHttpEngine
 import com.google.net.okhttphttpengine.RequiresHttpEngineRule
+import com.google.net.okhttphttpengine.TestUtils
 import java.io.FileNotFoundException
 import java.io.IOException
 import java.net.CookieManager
@@ -73,7 +74,7 @@ import org.junit.rules.TestRule
 import org.junit.rules.Timeout
 
 abstract class CallTest {
-  @get:Rule val requiresHttpEngine = RequiresHttpEngineRule()
+  @get:Rule val requiresHttpEngine = RequiresHttpEngineRule { isHttpEngineEnabled }
   @get:Rule val timeout: TestRule = Timeout.seconds(30)
 
   @JvmField val server = MockWebServer()
@@ -101,6 +102,9 @@ abstract class CallTest {
     server.close()
     server2.close()
   }
+
+  protected open val isHttpEngineEnabled: Boolean
+    get() = TestUtils.isHttpEngineAvailable()
 
   protected abstract fun createUnderTest(): OkHttpClient
 
@@ -1086,7 +1090,13 @@ abstract class CallTest {
         .build()
     )
     executeSynchronously("/")
-      .assertFailureMatches(".*ERR_RESPONSE_HEADERS_TOO_BIG.*", "unexpected end of stream on .*")
+      .assertFailureMatches(
+        if (isHttpEngineEnabled) {
+          ".*ERR_RESPONSE_HEADERS_TOO_BIG.*"
+        } else {
+          "unexpected end of stream on .*"
+        }
+      )
   }
 
   @Test
@@ -1406,12 +1416,12 @@ abstract class CallTest {
   }
 
   @Test
-  @RequiresHttpEngine("Asserts HttpEngine's default Cronet/* User-Agent header")
   fun userAgentIsIncludedByDefault() {
     server.enqueue(MockResponse())
     executeSynchronously("/")
     val recordedRequest = server.takeRequest()
-    assertThat(recordedRequest.headers["User-Agent"]).containsMatch("Cronet/.*")
+    val expectedUserAgent = if (isHttpEngineEnabled) "Cronet/.*" else "okhttp/.*"
+    assertThat(recordedRequest.headers["User-Agent"]).containsMatch(expectedUserAgent)
   }
 
   @Test
@@ -1593,8 +1603,11 @@ abstract class CallTest {
     server.enqueue(MockResponse.Builder().status("HTP/1.1 200 OK").build())
     executeSynchronously("/")
       .assertFailureMatches(
-        ".*ERR_INVALID_HTTP_RESPONSE.*",
-        "Unexpected status line: HTP/1.1 200 OK",
+        if (isHttpEngineEnabled) {
+          ".*ERR_INVALID_HTTP_RESPONSE.*"
+        } else {
+          "Unexpected status line: HTP/1.1 200 OK"
+        }
       )
   }
 
@@ -1789,10 +1802,13 @@ abstract class CallTest {
       .isEqualTo("text/plain; charset=UTF-8".toMediaType())
     assertFailsWith<IllegalStateException> { response.priorResponse?.body?.string() }
       .also { expected ->
-        assertThat(expected.message!!)
-          .containsMatch(
-            "HttpEngine does not provide bodies of redirect responses|Unreadable ResponseBody!"
-          )
+        val expectedMessage =
+          if (isHttpEngineEnabled) {
+            "HttpEngine does not provide bodies of redirect responses"
+          } else {
+            "Unreadable ResponseBody!"
+          }
+        assertThat(expected.message!!).contains(expectedMessage)
       }
   }
 

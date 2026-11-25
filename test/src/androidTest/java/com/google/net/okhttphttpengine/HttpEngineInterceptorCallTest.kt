@@ -16,27 +16,37 @@
 
 package com.google.net.okhttphttpengine
 
-import androidx.test.ext.junit.runners.AndroidJUnit4
 import java.util.concurrent.TimeUnit.MILLISECONDS
 import okhttp3.CallTest
 import okhttp3.OkHttpClient
 import org.junit.runner.RunWith
+import org.junit.runners.Parameterized
+import org.junit.runners.Parameterized.Parameters
 
-@RunWith(AndroidJUnit4::class)
-class HttpEngineInterceptorCallTest : CallTest() {
+@RunWith(Parameterized::class)
+class HttpEngineInterceptorCallTest(private val transportMode: TransportMode) : CallTest() {
+
+  override val isHttpEngineEnabled: Boolean
+    get() = transportMode.usesHttpEngine
 
   override fun createUnderTest(): OkHttpClient =
-    OkHttpClient.Builder().addInterceptor(HttpEngineInterceptor()).build()
+    OkHttpClient.Builder().addInterceptor(transportMode.createInterceptor()).build()
 
   override fun createUnderTestWithReadTimeout(timeoutMillis: Int): OkHttpClient =
     OkHttpClient.Builder()
       .readTimeout(timeoutMillis.toLong(), MILLISECONDS)
-      .addInterceptor(HttpEngineInterceptor())
+      .addInterceptor(transportMode.createInterceptor())
       .build()
 
   override fun createUnderTestWithCallTimeout(timeoutMillis: Int): OkHttpClient =
     OkHttpClient.Builder()
       .callTimeout(timeoutMillis.toLong(), MILLISECONDS)
-      .addInterceptor(HttpEngineInterceptor())
+      .addInterceptor(transportMode.createInterceptor())
       .build()
+
+  companion object {
+    @Parameters(name = "{0}")
+    @JvmStatic
+    fun parameters(): List<TransportMode> = TransportMode.forCurrentDevice()
+  }
 }
