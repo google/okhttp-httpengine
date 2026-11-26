@@ -405,7 +405,7 @@ class HttpEngineInterceptorFallbackEndToEndTest {
 
     val first = builder.setOnIntercept { firstCalls.incrementAndGet() }.build()
     val second = builder.setOnIntercept { secondCalls.incrementAndGet() }.build()
-    val reset = builder.setOnIntercept().build()
+    val reset = builder.setOnIntercept(null).build()
 
     OkHttpClient.Builder()
       .addInterceptor(first)

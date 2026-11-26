@@ -393,11 +393,11 @@ class HttpEngineInterceptorTest {
     val builder = HttpEngineInterceptor.Builder()
 
     assertThat(builder.setOnIntercept {}).isSameInstanceAs(builder)
-    assertThat(builder.setOnIntercept()).isSameInstanceAs(builder)
+    assertThat(builder.setOnIntercept(null)).isSameInstanceAs(builder)
   }
 
   @Test
-  fun testBuilder_setOnIntercept_replacesPreviousCallbackAndDefaultResetsToNoOp() {
+  fun testBuilder_setOnIntercept_replacesPreviousCallbackAndNullClears() {
     var firstCalls = 0
     var secondCalls = 0
     val builder =
@@ -410,7 +410,7 @@ class HttpEngineInterceptorTest {
     assertThat(firstCalls).isEqualTo(0)
     assertThat(secondCalls).isEqualTo(1)
 
-    val resetInterceptor = builder.setOnIntercept().build()
+    val resetInterceptor = builder.setOnIntercept(null).build()
     assertThat(evaluateShouldUseHttpEngine(resetInterceptor, httpEngineAvailable = true).first)
       .isTrue()
     assertThat(firstCalls).isEqualTo(0)
@@ -430,7 +430,7 @@ class HttpEngineInterceptorTest {
           it.useHttpEngine = false
         }
         .build()
-    val reset = builder.setOnIntercept().build()
+    val reset = builder.setOnIntercept(null).build()
 
     assertThat(evaluateShouldUseHttpEngine(first, httpEngineAvailable = true).first).isTrue()
     assertThat(evaluateShouldUseHttpEngine(second, httpEngineAvailable = true).first).isFalse()

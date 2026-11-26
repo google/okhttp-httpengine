@@ -63,10 +63,24 @@ import okhttp3.Response
  *    [OkHttp issue #9889](https://github.com/lysine-dev/okhttp/issues/9889)).
  */
 class HttpEngineInterceptor internal constructor(builder: Builder) : Interceptor {
-  private val onIntercept: (Interception) -> Unit = builder.onIntercept
+  private val onIntercept: OnInterceptCallback? = builder.onIntercept
 
   /** Creates an [HttpEngineInterceptor] with default options. */
   constructor() : this(Builder())
+
+  /**
+   * Callback invoked on every [okhttp3.Call] intercepted by [HttpEngineInterceptor].
+   *
+   * Register an instance via [Builder.setOnIntercept].
+   */
+  fun interface OnInterceptCallback {
+    /**
+     * Invoked before executing an intercepted [okhttp3.Call].
+     *
+     * @param interception details and per-call configuration for the intercepted call
+     */
+    fun onIntercept(interception: Interception)
+  }
 
   /**
    * Information and per-call configuration for a single intercepted [okhttp3.Call], passed to the
@@ -145,7 +159,7 @@ class HttpEngineInterceptor internal constructor(builder: Builder) : Interceptor
     val unsupportedReasons =
       collectUnsupportedReasons(chain, httpEngineAvailable, getDefaultProxySelector)
     val interception = Interception(chain, unsupportedReasons)
-    onIntercept(interception)
+    onIntercept?.onIntercept(interception)
     if (!interception.useHttpEngine) {
       return false
     }
@@ -159,7 +173,7 @@ class HttpEngineInterceptor internal constructor(builder: Builder) : Interceptor
 
   /** A builder for [HttpEngineInterceptor]. */
   class Builder() {
-    internal var onIntercept: (Interception) -> Unit = {}
+    internal var onIntercept: OnInterceptCallback? = null
       private set
 
     /**
@@ -174,8 +188,8 @@ class HttpEngineInterceptor internal constructor(builder: Builder) : Interceptor
      * feature, the callback is still invoked with [Interception.useHttpEngine] initially set to
      * `false` and [Interception.unsupportedReasons] populated with all detected reasons.
      *
-     * Calling this method multiple times replaces any previously registered callback. Calling the
-     * zero-argument [setOnIntercept] overload resets the callback to a no-op.
+     * Calling this method multiple times replaces any previously registered callback. Passing
+     * `null` clears any previously registered callback.
      *
      * During early experimentation and local debugging, consider passing
      * [InterceptionLogger.logToLogcat] (`InterceptionLogger::logToLogcat`) to log whether each
@@ -184,21 +198,13 @@ class HttpEngineInterceptor internal constructor(builder: Builder) : Interceptor
      *
      * Exceptions thrown from the callback are propagated from [HttpEngineInterceptor.intercept].
      *
-     * @param onIntercept callback invoked before executing each intercepted call
+     * @param onIntercept callback invoked before executing each intercepted call, or `null` to
+     *   clear any previously registered callback
      * @return this builder for chaining
      */
-    fun setOnIntercept(onIntercept: (Interception) -> Unit): Builder = apply {
+    fun setOnIntercept(onIntercept: OnInterceptCallback?): Builder = apply {
       this.onIntercept = onIntercept
     }
-
-    /**
-     * Clears any previously registered callback, resetting it to a no-op.
-     *
-     * @return this builder for chaining
-     */
-    // Use an explicit overload rather than a default parameter so Kotlin callers invoke a regular
-    // public method instead of a synthetic `$default` helper that ProGuard/R8 keeplists may omit.
-    fun setOnIntercept(): Builder = setOnIntercept {}
 
     /** Builds the interceptor. The same builder can be used to build multiple interceptors. */
     fun build(): HttpEngineInterceptor = HttpEngineInterceptor(this)

@@ -58,8 +58,8 @@ object EntryPoint {
     val interceptor =
       HttpEngineInterceptor.Builder()
         .setOnIntercept(InterceptionLogger::logToLogcat)
-        .setOnIntercept { error("Callback should have been cleared by setOnIntercept()") }
-        .setOnIntercept()
+        .setOnIntercept { error("Callback should have been cleared by setOnIntercept(null)") }
+        .setOnIntercept(null)
         .setOnIntercept { interception ->
           InterceptionLogger.logToLogcat(interception)
           check(interception.chain.request().url.toString() == url) {
