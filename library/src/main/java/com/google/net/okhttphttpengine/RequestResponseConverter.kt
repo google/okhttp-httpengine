@@ -17,14 +17,18 @@
 package com.google.net.okhttphttpengine
 
 import android.net.http.HttpEngine
+import android.net.http.UrlRequest
 import android.os.Build
 import android.util.Log
 import androidx.annotation.RequiresExtension
+import androidx.annotation.VisibleForTesting
 import java.io.IOException
 import java.util.concurrent.Executor
 import okhttp3.Call
 import okhttp3.EventListener
+import okhttp3.Headers
 import okhttp3.Request
+import okhttp3.RequestBody
 import okhttp3.Response
 
 /** Converts OkHttp requests to HttpEngine requests and executes them. */
@@ -56,48 +60,8 @@ internal class RequestResponseConverter(private val httpEngine: HttpEngine) {
         .newUrlRequestBuilder(okHttpRequest.url.toString(), DIRECT_EXECUTOR, eventQueue)
         .setDirectExecutorAllowed(true)
 
-    builder.setHttpMethod(okHttpRequest.method)
-
-    for (i in 0 until okHttpRequest.headers.size) {
-      builder.addHeader(okHttpRequest.headers.name(i), okHttpRequest.headers.value(i))
-    }
-
-    var requestBodyWriter: RequestBodyWriter? = null
-    val body = okHttpRequest.body
-    if (body != null) {
-      val contentLength = body.contentLength()
-      // If provided by the user, set the RequestBody.contentType(). This matches OkHttp behavior.
-      val contentType = body.contentType()
-      if (contentType != null) {
-        builder.addHeader(CONTENT_TYPE_HEADER_NAME, contentType.toString())
-      }
-
-      if (okHttpRequest.header(CONTENT_LENGTH_HEADER_NAME) == null && contentLength != -1L) {
-        builder.addHeader(CONTENT_LENGTH_HEADER_NAME, contentLength.toString())
-      }
-
-      if (contentLength != 0L) {
-        // If UploadDataProvider is set, HttpEngine requires a non-empty Content-Type header.
-        val contentTypeHeader = okHttpRequest.header(CONTENT_TYPE_HEADER_NAME)
-        if (contentType == null && contentTypeHeader.isNullOrBlank()) {
-          Log.w(
-            TAG,
-            "HttpEngine OkHttp transport was passed a request body with a missing or empty" +
-              " Content-Type header. This is not supported by HttpEngine. Content-Type has been" +
-              " overridden to \"$CONTENT_TYPE_HEADER_DEFAULT_VALUE\"",
-            Exception(),
-          )
-          builder.addHeader(CONTENT_TYPE_HEADER_NAME, CONTENT_TYPE_HEADER_DEFAULT_VALUE)
-        }
-
-        // UploadDataProvider methods are lightweight and only enqueue events onto eventQueue, while
-        // the actual RequestBody reading runs on the caller's thread. Use a direct executor to
-        // avoid extra thread hops.
-        builder.setUploadDataProvider(eventQueue.UploadDataProvider(contentLength), DIRECT_EXECUTOR)
-        requestBodyWriter =
-          RequestBodyWriter(body, contentLength, writeTimeoutMillis.toLong(), eventQueue)
-      }
-    }
+    val requestBodyWriter =
+      configureRequest(builder, okHttpRequest, writeTimeoutMillis.toLong(), eventQueue)
 
     val urlRequest = builder.build()
     if (call.isCanceled()) {
@@ -135,8 +99,142 @@ internal class RequestResponseConverter(private val httpEngine: HttpEngine) {
     private val DIRECT_EXECUTOR = Executor(Runnable::run)
     private const val CONTENT_LENGTH_HEADER_NAME = "Content-Length"
     private const val CONTENT_TYPE_HEADER_NAME = "Content-Type"
+    private const val TRANSFER_ENCODING_HEADER_NAME = "Transfer-Encoding"
     private const val CONTENT_TYPE_HEADER_DEFAULT_VALUE = "application/octet-stream"
     private const val TAG = "HttpEngineTransportForOkHttp"
+
+    /**
+     * Configures [builder] from [okHttpRequest] (HTTP method, sanitized request headers, and upload
+     * data provider when a non-empty request body is present) and returns the [RequestBodyWriter]
+     * to drive the upload, or `null` if no upload provider was attached.
+     */
+    @Throws(IOException::class)
+    private fun configureRequest(
+      builder: UrlRequest.Builder,
+      okHttpRequest: Request,
+      writeTimeoutMillis: Long,
+      eventQueue: CallbackEventQueue,
+    ): RequestBodyWriter? {
+      builder.setHttpMethod(okHttpRequest.method)
+
+      val body = okHttpRequest.body
+      if (body == null) {
+        addHeaders(builder, buildRequestHeaders(okHttpRequest.headers))
+        return null
+      }
+
+      // Evaluate contentLength() once so headers, UploadDataProvider, and RequestBodyWriter all
+      // observe a single consistent value (avoiding duplicate work for bodies like FormBody or
+      // file-backed bodies and TOCTOU mismatches between headers and upload framing).
+      val contentLength = body.contentLength()
+      addHeaders(builder, buildRequestHeaders(okHttpRequest.headers, body, contentLength))
+
+      if (contentLength == 0L) {
+        return null
+      }
+
+      // UploadDataProvider methods are lightweight and only enqueue events onto eventQueue, while
+      // the actual RequestBody reading runs on the caller's thread. Use a direct executor to
+      // avoid extra thread hops.
+      builder.setUploadDataProvider(eventQueue.UploadDataProvider(contentLength), DIRECT_EXECUTOR)
+      return RequestBodyWriter(body, contentLength, writeTimeoutMillis, eventQueue)
+    }
+
+    private fun addHeaders(builder: UrlRequest.Builder, headers: Headers) {
+      for (i in 0 until headers.size) {
+        builder.addHeader(headers.name(i), headers.value(i))
+      }
+    }
+
+    /**
+     * Resolves the outgoing request headers for a bodyless `HttpEngine` request by stripping
+     * framing headers (`Transfer-Encoding` and `Content-Length`).
+     */
+    @VisibleForTesting
+    internal fun buildRequestHeaders(requestHeaders: Headers): Headers =
+      stripFramingHeaders(requestHeaders).build()
+
+    /**
+     * Resolves the outgoing request headers for an `HttpEngine` request with [body] and its
+     * pre-evaluated [contentLength], reconciling OkHttp's `BridgeInterceptor` semantics with
+     * `HttpEngine`'s header-handling quirks.
+     */
+    @VisibleForTesting
+    internal fun buildRequestHeaders(
+      requestHeaders: Headers,
+      body: RequestBody,
+      contentLength: Long,
+    ): Headers {
+      val headersBuilder = stripFramingHeaders(requestHeaders)
+      applyContentTypeHeader(headersBuilder, body, contentLength)
+      applyContentLengthHeader(headersBuilder, contentLength)
+      return headersBuilder.build()
+    }
+
+    /**
+     * Copies [requestHeaders] into a [Headers.Builder] with `Transfer-Encoding` and
+     * `Content-Length` stripped:
+     * - When a body is present, stripping matches OkHttp (`BridgeInterceptor` overrides user
+     *   `Transfer-Encoding` and `Content-Length`) and works around `HttpEngine`
+     *   (`HttpNetworkTransaction`) merging caller-supplied `UrlRequest` headers over its own
+     *   framing headers; once stripped, `HttpEngine` automatically emits `Transfer-Encoding:
+     *   chunked` for unknown-length (`-1L`) uploads on HTTP/1.1 and omits it on HTTP/2 and HTTP/3.
+     * - When no body is present, stripping works around `HttpEngine` forwarding caller-supplied
+     *   `Transfer-Encoding` (on HTTP/1.1) and `Content-Length` (on HTTP/1.1, HTTP/2, and HTTP/3)
+     *   verbatim even though no `UploadDataProvider` is attached, preventing TE.0 / CL.0 framing
+     *   desynchronization and RFC 9113 §8.1.1 violations (consistent with [RedirectHandler]).
+     */
+    private fun stripFramingHeaders(requestHeaders: Headers): Headers.Builder =
+      requestHeaders
+        .newBuilder()
+        .removeAll(TRANSFER_ENCODING_HEADER_NAME)
+        .removeAll(CONTENT_LENGTH_HEADER_NAME)
+
+    /**
+     * Resolves the `Content-Type` header on [headersBuilder] for a request with [body]:
+     * - Overriding with `RequestBody.contentType()` when non-null is for consistency with OkHttp
+     *   (`BridgeInterceptor`).
+     * - Defaulting to `application/octet-stream` when an upload provider will be attached
+     *   (`contentLength != 0L`) and no non-blank `Content-Type` header is present works around an
+     *   `HttpEngine` limitation: `HttpEngine` requires a non-empty `Content-Type` whenever an
+     *   `UploadDataProvider` is set.
+     */
+    private fun applyContentTypeHeader(
+      headersBuilder: Headers.Builder,
+      body: RequestBody,
+      contentLength: Long,
+    ) {
+      val contentType = body.contentType()
+      if (contentType != null) {
+        headersBuilder[CONTENT_TYPE_HEADER_NAME] = contentType.toString()
+      } else if (contentLength != 0L && headersBuilder[CONTENT_TYPE_HEADER_NAME].isNullOrBlank()) {
+        Log.w(
+          TAG,
+          "HttpEngine OkHttp transport was passed a request body with a missing or empty" +
+            " Content-Type header. This is not supported by HttpEngine. Content-Type has been" +
+            " overridden to \"$CONTENT_TYPE_HEADER_DEFAULT_VALUE\"",
+          Exception(),
+        )
+        headersBuilder[CONTENT_TYPE_HEADER_NAME] = CONTENT_TYPE_HEADER_DEFAULT_VALUE
+      }
+    }
+
+    /**
+     * Sets the `Content-Length` header on [headersBuilder] when [contentLength] is known (`!=
+     * -1L`).
+     *
+     * When a body has a known length, setting `Content-Length` matches OkHttp (`BridgeInterceptor`)
+     * and works around `HttpEngine` both merging conflicting user `Content-Length` headers over its
+     * own upload framing (`contentLength > 0L`) and omitting `Content-Length: 0` when no
+     * `UploadDataProvider` is attached (`contentLength == 0L`). When [contentLength] is `-1L`,
+     * `Content-Length` remains stripped (matching OkHttp and preventing `HttpEngine` from emitting
+     * a user-supplied `Content-Length` alongside chunked/streaming upload framing).
+     */
+    private fun applyContentLengthHeader(headersBuilder: Headers.Builder, contentLength: Long) {
+      if (contentLength != -1L) {
+        headersBuilder[CONTENT_LENGTH_HEADER_NAME] = contentLength.toString()
+      }
+    }
 
     @Throws(IOException::class)
     fun execute(

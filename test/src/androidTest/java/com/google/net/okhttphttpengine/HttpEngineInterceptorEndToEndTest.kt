@@ -1151,6 +1151,291 @@ class HttpEngineInterceptorEndToEndTest(private val transportMode: TransportMode
     assertThat(server.takeRequest().getHeader("Cookie")).isEqualTo("jar=2")
   }
 
+  @Test
+  fun testFixedLengthPost_stripsUserTransferEncodingAndOverwritesContentLength_http1() {
+    assertFixedLengthPostSanitizesFramingHeaders(http2 = false)
+  }
+
+  @Test
+  fun testFixedLengthPost_stripsUserTransferEncodingAndOverwritesContentLength_http2() {
+    enableProtocol(Protocol.HTTP_2)
+    assertFixedLengthPostSanitizesFramingHeaders(http2 = true)
+  }
+
+  private fun assertFixedLengthPostSanitizesFramingHeaders(http2: Boolean) {
+    server.enqueue(MockResponse().setResponseCode(200).setBody("post-ok"))
+    server.enqueue(MockResponse().setResponseCode(200).setBody("followup-ok"))
+
+    val client = OkHttpClient.Builder().addInterceptor(underTest).build()
+    val request =
+      Request.Builder()
+        .url(server.url("/upload"))
+        .post("hello".toRequestBody(UTF_8_TEXT))
+        .header("Transfer-Encoding", "chunked")
+        .header("Content-Length", "999")
+        .build()
+
+    client.newCall(request).execute().use { response ->
+      if (http2) {
+        assertThat(response.protocol).isEqualTo(Protocol.HTTP_2)
+      }
+      assertThat(response.code).isEqualTo(200)
+      assertThat(response.body.string()).isEqualTo("post-ok")
+    }
+
+    val recorded = server.takeRequest()
+    assertThat(recorded.method).isEqualTo("POST")
+    assertThat(recorded.body.readUtf8()).isEqualTo("hello")
+    assertThat(recorded.getHeader("Transfer-Encoding")).isNull()
+    assertThat(recorded.getHeader("Content-Length")).isEqualTo("5")
+    assertThat(recorded.chunkSizes).isEmpty()
+
+    // Verify a follow-up request succeeds cleanly without framing corruption on the connection.
+    client.newCall(Request.Builder().url(server.url("/followup")).build()).execute().use { response
+      ->
+      assertThat(response.code).isEqualTo(200)
+      assertThat(response.body.string()).isEqualTo("followup-ok")
+    }
+    assertThat(server.takeRequest().path).isEqualTo("/followup")
+  }
+
+  @Test
+  fun testZeroLengthBody_stripsUserTransferEncodingAndOverwritesContentLength_http1() {
+    assertZeroLengthBodySanitizesFramingHeaders(http2 = false)
+  }
+
+  @Test
+  fun testZeroLengthBody_stripsUserTransferEncodingAndOverwritesContentLength_http2() {
+    enableProtocol(Protocol.HTTP_2)
+    assertZeroLengthBodySanitizesFramingHeaders(http2 = true)
+  }
+
+  private fun assertZeroLengthBodySanitizesFramingHeaders(http2: Boolean) {
+    server.enqueue(MockResponse().setResponseCode(200).setBody("post-ok"))
+    server.enqueue(MockResponse().setResponseCode(200).setBody("delete-ok"))
+
+    val client = OkHttpClient.Builder().addInterceptor(underTest).build()
+    val postRequest =
+      Request.Builder()
+        .url(server.url("/empty-post"))
+        .post(ByteArray(0).toRequestBody(null))
+        .header("Transfer-Encoding", "chunked")
+        .header("Content-Length", "999")
+        .build()
+    client.newCall(postRequest).execute().use { response ->
+      if (http2) {
+        assertThat(response.protocol).isEqualTo(Protocol.HTTP_2)
+      }
+      assertThat(response.code).isEqualTo(200)
+      assertThat(response.body.string()).isEqualTo("post-ok")
+    }
+
+    val recordedPost = server.takeRequest()
+    assertThat(recordedPost.method).isEqualTo("POST")
+    assertThat(recordedPost.bodySize).isEqualTo(0)
+    assertThat(recordedPost.getHeader("Transfer-Encoding")).isNull()
+    assertThat(recordedPost.getHeader("Content-Length")).isEqualTo("0")
+    assertThat(recordedPost.chunkSizes).isEmpty()
+
+    val deleteRequest =
+      Request.Builder()
+        .url(server.url("/empty-delete"))
+        .delete()
+        .header("Transfer-Encoding", "chunked")
+        .header("Content-Length", "999")
+        .build()
+    client.newCall(deleteRequest).execute().use { response ->
+      if (http2) {
+        assertThat(response.protocol).isEqualTo(Protocol.HTTP_2)
+      }
+      assertThat(response.code).isEqualTo(200)
+      assertThat(response.body.string()).isEqualTo("delete-ok")
+    }
+
+    val recordedDelete = server.takeRequest()
+    assertThat(recordedDelete.method).isEqualTo("DELETE")
+    assertThat(recordedDelete.bodySize).isEqualTo(0)
+    assertThat(recordedDelete.getHeader("Transfer-Encoding")).isNull()
+    assertThat(recordedDelete.getHeader("Content-Length")).isEqualTo("0")
+    assertThat(recordedDelete.chunkSizes).isEmpty()
+  }
+
+  @Test
+  fun testUnknownLengthPost_stripsUserContentLengthAndTransferEncoding_http1() {
+    assertUnknownLengthPostSanitizesFramingHeaders(http2 = false)
+  }
+
+  @Test
+  fun testUnknownLengthPost_stripsUserContentLengthAndTransferEncoding_http2() {
+    enableProtocol(Protocol.HTTP_2)
+    assertUnknownLengthPostSanitizesFramingHeaders(http2 = true)
+  }
+
+  private fun assertUnknownLengthPostSanitizesFramingHeaders(http2: Boolean) {
+    server.enqueue(MockResponse().setResponseCode(200).setBody("chunked-ok"))
+    server.enqueue(MockResponse().setResponseCode(200).setBody("followup-ok"))
+
+    val streamingBody =
+      object : RequestBody() {
+        override fun contentType(): MediaType = UTF_8_TEXT
+
+        override fun contentLength(): Long = -1L
+
+        override fun writeTo(sink: BufferedSink) {
+          sink.writeUtf8("hello chunked")
+        }
+      }
+
+    val client = OkHttpClient.Builder().addInterceptor(underTest).build()
+    val request =
+      Request.Builder()
+        .url(server.url("/chunked"))
+        .post(streamingBody)
+        .header("Content-Length", "999")
+        .header("Transfer-Encoding", "gzip")
+        .build()
+
+    client.newCall(request).execute().use { response ->
+      if (http2) {
+        assertThat(response.protocol).isEqualTo(Protocol.HTTP_2)
+      }
+      assertThat(response.code).isEqualTo(200)
+      assertThat(response.body.string()).isEqualTo("chunked-ok")
+    }
+
+    val recorded = server.takeRequest()
+    assertThat(recorded.method).isEqualTo("POST")
+    assertThat(recorded.body.readUtf8()).isEqualTo("hello chunked")
+    assertThat(recorded.getHeader("Content-Length")).isNull()
+    if (http2) {
+      assertThat(recorded.getHeader("Transfer-Encoding")).isNull()
+    } else {
+      assertThat(recorded.getHeader("Transfer-Encoding")).isEqualTo("chunked")
+      assertThat(recorded.chunkSizes).isNotEmpty()
+    }
+
+    // Verify a follow-up request succeeds cleanly without framing corruption on the connection.
+    client.newCall(Request.Builder().url(server.url("/followup")).build()).execute().use { response
+      ->
+      assertThat(response.code).isEqualTo(200)
+      assertThat(response.body.string()).isEqualTo("followup-ok")
+    }
+    assertThat(server.takeRequest().path).isEqualTo("/followup")
+  }
+
+  @Test
+  @RequiresHttpEngine(
+    "OkHttp BridgeInterceptor leaves Transfer-Encoding and Content-Length on bodyless requests"
+  )
+  fun testBodylessRequests_stripTransferEncodingAndContentLength_http1() {
+    assertBodylessRequestsStripFramingHeaders(http2 = false)
+  }
+
+  @Test
+  @RequiresHttpEngine(
+    "OkHttp BridgeInterceptor leaves Transfer-Encoding and Content-Length on bodyless requests"
+  )
+  fun testBodylessRequests_stripTransferEncodingAndContentLength_http2() {
+    enableProtocol(Protocol.HTTP_2)
+    assertBodylessRequestsStripFramingHeaders(http2 = true)
+  }
+
+  private fun assertBodylessRequestsStripFramingHeaders(http2: Boolean) {
+    server.enqueue(MockResponse().setResponseCode(200).setBody("get-ok"))
+    server.enqueue(MockResponse().setResponseCode(200).setBody("delete-ok"))
+    server.enqueue(MockResponse().setResponseCode(200).setBody("followup-ok"))
+
+    val client = OkHttpClient.Builder().addInterceptor(underTest).build()
+    val getRequest =
+      Request.Builder()
+        .url(server.url("/bodyless-get"))
+        .get()
+        .header("Transfer-Encoding", "chunked")
+        .header("Content-Length", "999")
+        .build()
+    client.newCall(getRequest).execute().use { response ->
+      if (http2) {
+        assertThat(response.protocol).isEqualTo(Protocol.HTTP_2)
+      }
+      assertThat(response.code).isEqualTo(200)
+      assertThat(response.body.string()).isEqualTo("get-ok")
+    }
+
+    val recordedGet = server.takeRequest()
+    assertThat(recordedGet.method).isEqualTo("GET")
+    assertThat(recordedGet.bodySize).isEqualTo(0)
+    assertThat(recordedGet.getHeader("Transfer-Encoding")).isNull()
+    assertThat(recordedGet.getHeader("Content-Length")).isNull()
+    assertThat(recordedGet.chunkSizes).isEmpty()
+
+    val deleteRequest =
+      Request.Builder()
+        .url(server.url("/bodyless-delete"))
+        .method("DELETE", null)
+        .header("Transfer-Encoding", "gzip")
+        .header("Content-Length", "42")
+        .build()
+    client.newCall(deleteRequest).execute().use { response ->
+      if (http2) {
+        assertThat(response.protocol).isEqualTo(Protocol.HTTP_2)
+      }
+      assertThat(response.code).isEqualTo(200)
+      assertThat(response.body.string()).isEqualTo("delete-ok")
+    }
+
+    val recordedDelete = server.takeRequest()
+    assertThat(recordedDelete.method).isEqualTo("DELETE")
+    assertThat(recordedDelete.bodySize).isEqualTo(0)
+    assertThat(recordedDelete.getHeader("Transfer-Encoding")).isNull()
+    assertThat(recordedDelete.getHeader("Content-Length")).isNull()
+    assertThat(recordedDelete.chunkSizes).isEmpty()
+
+    // Verify a follow-up request succeeds cleanly without TE.0 / CL.0 framing desynchronization.
+    client.newCall(Request.Builder().url(server.url("/followup")).build()).execute().use { response
+      ->
+      if (http2) {
+        assertThat(response.protocol).isEqualTo(Protocol.HTTP_2)
+      }
+      assertThat(response.code).isEqualTo(200)
+      assertThat(response.body.string()).isEqualTo("followup-ok")
+    }
+    assertThat(server.takeRequest().path).isEqualTo("/followup")
+  }
+
+  @Test
+  fun testConnectionHeader_preservedOnHttp1() {
+    server.enqueue(MockResponse().setResponseCode(200).setBody("h1-ok"))
+    val client = OkHttpClient.Builder().addInterceptor(underTest).build()
+    val h1Request =
+      Request.Builder().url(server.url("/h1-conn")).header("Connection", "close").build()
+    client.newCall(h1Request).execute().use { response ->
+      assertThat(response.code).isEqualTo(200)
+      assertThat(response.body.string()).isEqualTo("h1-ok")
+    }
+    assertThat(server.takeRequest().getHeader("Connection")).isEqualTo("close")
+  }
+
+  @Test
+  fun testConnectionAndTransferEncodingOnGet_strippedOnHttp2() {
+    enableProtocol(Protocol.HTTP_2)
+    server.enqueue(MockResponse().setResponseCode(200).setBody("h2-ok"))
+    val client = OkHttpClient.Builder().addInterceptor(underTest).build()
+    val h2Request =
+      Request.Builder()
+        .url(server.url("/h2-get"))
+        .header("Connection", "close")
+        .header("Transfer-Encoding", "chunked")
+        .build()
+    client.newCall(h2Request).execute().use { response ->
+      assertThat(response.protocol).isEqualTo(Protocol.HTTP_2)
+      assertThat(response.code).isEqualTo(200)
+      assertThat(response.body.string()).isEqualTo("h2-ok")
+    }
+    val recorded = server.takeRequest()
+    assertThat(recorded.getHeader("Connection")).isNull()
+    assertThat(recorded.getHeader("Transfer-Encoding")).isNull()
+  }
+
   private fun createLocalhostHandshakeCertificates(): HandshakeCertificates {
     val context = InstrumentationRegistry.getInstrumentation().context
     val certificate =
