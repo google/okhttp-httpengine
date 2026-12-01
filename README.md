@@ -153,6 +153,13 @@ limitations and features that are not provided by the bridge:
     explicitly specify `Accept-Encoding` automatically fall back to standard
     OkHttp (if forced to use `HttpEngine` via `setOnIntercept`, custom values
     are ignored).
+-   For requests with a `Range` header, HttpEngine disables compression by
+    sending `Accept-Encoding: identity` instead of advertising compression
+    encodings (overriding any explicit `Accept-Encoding` header if `HttpEngine`
+    is forced via `setOnIntercept`). Standard OkHttp instead omits
+    `Accept-Encoding` and leaves compressed responses undecoded, whereas
+    HttpEngine fails the request if a server ignores `Accept-Encoding: identity`
+    and returns a known compression encoding such as `gzip`.
 -   The `Response` object doesn't have the following fields set:
     -   `handshake`
     -   `networkResponse`

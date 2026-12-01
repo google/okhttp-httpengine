@@ -859,6 +859,34 @@ class HttpEngineInterceptorTest {
   }
 
   @Test
+  fun testFallback_rangeHeaderWithoutAcceptEncoding_usesHttpEngine() {
+    assertUsesHttpEngine(
+      request = defaultRequest.newBuilder().header("Range", "bytes=0-1023").build()
+    )
+    assertUsesHttpEngine(
+      request = defaultRequest.newBuilder().header("range", "bytes=1024-").build()
+    )
+    assertUsesHttpEngine(
+      upstreamInterceptor = { chain ->
+        chain.proceed(chain.request().newBuilder().header("Range", "bytes=0-99").build())
+      }
+    )
+  }
+
+  @Test
+  fun testFallback_rangeHeaderWithAcceptEncoding_fallsBackToOkHttp() {
+    assertFallsBackToOkHttp(
+      UnsupportedReason.ExplicitAcceptEncodingHeader(),
+      request =
+        defaultRequest
+          .newBuilder()
+          .header("Range", "bytes=0-1023")
+          .header("Accept-Encoding", "gzip")
+          .build(),
+    )
+  }
+
+  @Test
   fun testFallback_cache_clientBuilder_fallsBackToOkHttp() {
     withTempCache { cache ->
       assertFallsBackToOkHttp(

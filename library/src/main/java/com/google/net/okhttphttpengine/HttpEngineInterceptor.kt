@@ -356,6 +356,13 @@ private fun collectUnsupportedReasons(
   // Custom compression options: HttpEngine overrides any user-supplied Accept-Encoding header and
   // transparently decodes encodings it supports, so fall back when Accept-Encoding is explicitly
   // set on the request.
+  // Note: Requests with a Range header (and no explicit Accept-Encoding) intentionally stay on
+  // HttpEngine rather than falling back, because HttpEngine (Chromium //net) already suppresses
+  // compression encodings on Range requests by sending `Accept-Encoding: identity`. (Unlike OkHttp,
+  // which omits Accept-Encoding and delivers compressed Range responses undecoded, HttpEngine
+  // rejects responses that ignore `Accept-Encoding: identity` and still return a known compression
+  // encoding such as `gzip`; callers that explicitly set Accept-Encoding alongside Range still fall
+  // back below.)
   if (request.header("Accept-Encoding") != null) {
     add(UnsupportedReason.ExplicitAcceptEncodingHeader())
   }

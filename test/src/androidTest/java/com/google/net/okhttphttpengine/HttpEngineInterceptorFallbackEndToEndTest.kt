@@ -591,6 +591,164 @@ class HttpEngineInterceptorFallbackEndToEndTest {
   }
 
   @Test
+  fun testRangeHeader_staysOnHttpEngineAndDisablesCompression() {
+    val httpEngineAvailable = TestUtils.isHttpEngineAvailable()
+    server.enqueue(
+      MockResponse()
+        .setResponseCode(206)
+        .addHeader("Content-Range", "bytes 0-4/10")
+        .setBody("hello")
+    )
+    server.enqueue(
+      MockResponse()
+        .setResponseCode(206)
+        .addHeader("Content-Range", "bytes 5-9/10")
+        .setBody("world")
+    )
+    val observedInitial = mutableListOf<Boolean>()
+    val observedReasons = mutableListOf<Set<UnsupportedReason>>()
+    val interceptor =
+      HttpEngineInterceptor.Builder()
+        .setOnIntercept { interception ->
+          observedInitial.add(interception.useHttpEngine)
+          observedReasons.add(interception.unsupportedReasons)
+        }
+        .build()
+    val client = OkHttpClient.Builder().addInterceptor(interceptor).build()
+
+    val rangeRequest =
+      Request.Builder().url(server.url("/media")).header("Range", "bytes=0-4").build()
+    client.newCall(rangeRequest).execute().use { response ->
+      assertThat(response.code).isEqualTo(206)
+      assertThat(response.header("Content-Range")).isEqualTo("bytes 0-4/10")
+      assertThat(response.header("Content-Length")).isEqualTo("5")
+      assertThat(response.body.string()).isEqualTo("hello")
+      if (httpEngineAvailable) {
+        assertThat(response.networkResponse).isNull()
+      } else {
+        assertThat(response.networkResponse).isNotNull()
+      }
+    }
+
+    val lowercaseRangeRequest =
+      Request.Builder().url(server.url("/media")).header("range", "bytes=5-9").build()
+    client.newCall(lowercaseRangeRequest).execute().use { response ->
+      assertThat(response.code).isEqualTo(206)
+      assertThat(response.header("Content-Range")).isEqualTo("bytes 5-9/10")
+      assertThat(response.header("Content-Length")).isEqualTo("5")
+      assertThat(response.body.string()).isEqualTo("world")
+    }
+
+    assertThat(observedInitial).containsExactly(httpEngineAvailable, httpEngineAvailable)
+    val expectedClasses = expectedUnsupportedReasonClasses()
+    assertThat(observedReasons[0].map { it.javaClass }).containsExactlyElementsIn(expectedClasses)
+    assertThat(observedReasons[1].map { it.javaClass }).containsExactlyElementsIn(expectedClasses)
+    val expectedUserAgent = if (httpEngineAvailable) "Cronet/.*" else "okhttp/.*"
+    // HttpEngine (Chromium //net) suppresses compression encodings on Range requests by setting
+    // Accept-Encoding: identity; standard OkHttp omits Accept-Encoding altogether.
+    val expectedAcceptEncoding = if (httpEngineAvailable) "identity" else null
+
+    val firstRecorded = server.takeRequest()
+    assertThat(firstRecorded.getHeader("User-Agent")).containsMatch(expectedUserAgent)
+    assertThat(firstRecorded.getHeader("Range")).isEqualTo("bytes=0-4")
+    assertThat(firstRecorded.getHeader("Accept-Encoding")).isEqualTo(expectedAcceptEncoding)
+
+    val secondRecorded = server.takeRequest()
+    assertThat(secondRecorded.getHeader("User-Agent")).containsMatch(expectedUserAgent)
+    assertThat(secondRecorded.getHeader("Range")).isEqualTo("bytes=5-9")
+    assertThat(secondRecorded.getHeader("Accept-Encoding")).isEqualTo(expectedAcceptEncoding)
+  }
+
+  @Test
+  fun testRangeHeader_redirect_preservesRangeAndDisablesCompression() {
+    val httpEngineAvailable = TestUtils.isHttpEngineAvailable()
+    server.enqueue(MockResponse().setResponseCode(302).addHeader("Location", "/final"))
+    server.enqueue(
+      MockResponse()
+        .setResponseCode(206)
+        .addHeader("Content-Range", "bytes 0-4/10")
+        .setBody("hello")
+    )
+    val observedInitial = AtomicReference<Boolean>()
+    val observedReasons = AtomicReference<Set<UnsupportedReason>>()
+    val interceptor =
+      HttpEngineInterceptor.Builder()
+        .setOnIntercept { interception ->
+          observedInitial.set(interception.useHttpEngine)
+          observedReasons.set(interception.unsupportedReasons)
+        }
+        .build()
+    val client = OkHttpClient.Builder().addInterceptor(interceptor).build()
+    val request =
+      Request.Builder().url(server.url("/redirect")).header("Range", "bytes=0-4").build()
+
+    client.newCall(request).execute().use { response ->
+      assertThat(response.code).isEqualTo(206)
+      assertThat(response.header("Content-Range")).isEqualTo("bytes 0-4/10")
+      assertThat(response.body.string()).isEqualTo("hello")
+    }
+
+    assertThat(observedInitial.get()).isEqualTo(httpEngineAvailable)
+    assertThat(observedReasons.get().map { it.javaClass })
+      .containsExactlyElementsIn(expectedUnsupportedReasonClasses())
+    val expectedUserAgent = if (httpEngineAvailable) "Cronet/.*" else "okhttp/.*"
+    val expectedAcceptEncoding = if (httpEngineAvailable) "identity" else null
+
+    val initialRecorded = server.takeRequest()
+    assertThat(initialRecorded.getHeader("User-Agent")).containsMatch(expectedUserAgent)
+    assertThat(initialRecorded.getHeader("Range")).isEqualTo("bytes=0-4")
+    assertThat(initialRecorded.getHeader("Accept-Encoding")).isEqualTo(expectedAcceptEncoding)
+
+    val redirectedRecorded = server.takeRequest()
+    assertThat(redirectedRecorded.path).isEqualTo("/final")
+    assertThat(redirectedRecorded.getHeader("User-Agent")).containsMatch(expectedUserAgent)
+    assertThat(redirectedRecorded.getHeader("Range")).isEqualTo("bytes=0-4")
+    assertThat(redirectedRecorded.getHeader("Accept-Encoding")).isEqualTo(expectedAcceptEncoding)
+  }
+
+  @Test
+  fun testAutoFallback_rangeHeaderWithAcceptEncoding_sentByOkHttp() {
+    server.enqueue(
+      MockResponse()
+        .setResponseCode(206)
+        .addHeader("Content-Range", "bytes 0-4/10")
+        .setBody("hello")
+    )
+    val observedInitial = AtomicReference<Boolean>()
+    val observedReasons = AtomicReference<Set<UnsupportedReason>>()
+    val interceptor =
+      HttpEngineInterceptor.Builder()
+        .setOnIntercept { interception ->
+          observedInitial.set(interception.useHttpEngine)
+          observedReasons.set(interception.unsupportedReasons)
+        }
+        .build()
+    val client = OkHttpClient.Builder().addInterceptor(interceptor).build()
+    val request =
+      Request.Builder()
+        .url(server.url("/encoded-range"))
+        .header("Range", "bytes=0-4")
+        .header("Accept-Encoding", "gzip")
+        .build()
+
+    client.newCall(request).execute().use { response ->
+      assertThat(response.code).isEqualTo(206)
+      assertThat(response.body.string()).isEqualTo("hello")
+      assertThat(response.networkResponse).isNotNull()
+    }
+
+    assertThat(observedInitial.get()).isFalse()
+    assertThat(observedReasons.get().map { it.javaClass })
+      .containsExactlyElementsIn(
+        expectedUnsupportedReasonClasses(UnsupportedReason.ExplicitAcceptEncodingHeader::class.java)
+      )
+    val recorded = server.takeRequest()
+    assertThat(recorded.getHeader("User-Agent")).containsMatch("okhttp/.*")
+    assertThat(recorded.getHeader("Range")).isEqualTo("bytes=0-4")
+    assertThat(recorded.getHeader("Accept-Encoding")).isEqualTo("gzip")
+  }
+
+  @Test
   @RequiresHttpEngine("Tests forcing HttpEngine when an unsupported feature triggers fallback")
   fun testAutoFallback_unsupportedFeature_overrideToTrueUsesHttpEngine() {
     server.enqueue(MockResponse().setBody("forced-httpengine"))
