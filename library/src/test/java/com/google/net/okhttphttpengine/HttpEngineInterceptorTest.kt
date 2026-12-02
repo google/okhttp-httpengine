@@ -765,23 +765,24 @@ class HttpEngineInterceptorTest {
   }
 
   @Test
-  fun testFallback_customAuthenticator_clientBuilder_fallsBackToOkHttp() {
+  fun testFallback_customAuthenticator_clientBuilder_usesHttpEngine() {
     val authenticator = Authenticator { _, _ -> null }
-    assertFallsBackToOkHttp(
-      UnsupportedReason.CustomAuthenticator(),
-      configureClient = { authenticator(authenticator) },
+    assertUsesHttpEngine(configureClient = { authenticator(authenticator) })
+  }
+
+  @Test
+  fun testFallback_customAuthenticator_chainOverride_usesHttpEngine() {
+    val authenticator = Authenticator { _, _ -> null }
+    assertUsesHttpEngine(
+      upstreamInterceptor = { chain ->
+        chain.withAuthenticator(authenticator).proceed(chain.request())
+      }
     )
   }
 
   @Test
-  fun testFallback_customAuthenticator_chainOverride_fallsBackToOkHttp() {
-    val authenticator = Authenticator { _, _ -> null }
-    assertFallsBackToOkHttp(
-      UnsupportedReason.CustomAuthenticator(),
-      upstreamInterceptor = { chain ->
-        chain.withAuthenticator(authenticator).proceed(chain.request())
-      },
-    )
+  fun testFallback_javaNetAuthenticator_usesHttpEngine() {
+    assertUsesHttpEngine(configureClient = { authenticator(Authenticator.JAVA_NET_AUTHENTICATOR) })
   }
 
   @Test
@@ -1165,7 +1166,6 @@ class HttpEngineInterceptorTest {
         UnsupportedReason.CertificatePinning(),
         UnsupportedReason.CallTimeout(),
         UnsupportedReason.CustomConnectTimeout(),
-        UnsupportedReason.CustomAuthenticator(),
         UnsupportedReason.RetryOnConnectionFailureDisabled(),
         UnsupportedReason.ExplicitAcceptEncodingHeader(),
         UnsupportedReason.CacheConfigured(),
@@ -1343,7 +1343,6 @@ class HttpEngineInterceptorTest {
         { UnsupportedReason.CertificatePinning() },
         { UnsupportedReason.CallTimeout() },
         { UnsupportedReason.CustomConnectTimeout() },
-        { UnsupportedReason.CustomAuthenticator() },
         { UnsupportedReason.RetryOnConnectionFailureDisabled() },
         { UnsupportedReason.ExplicitAcceptEncodingHeader() },
         { UnsupportedReason.CacheConfigured() },

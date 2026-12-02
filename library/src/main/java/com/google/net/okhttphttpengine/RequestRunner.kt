@@ -90,7 +90,7 @@ internal class RequestRunner(
           }
           is Event.RedirectReceived -> {
             // We want to bypass the HttpEngine redirect logic and handle redirects ourselves in
-            // RedirectHandler. Surface the redirect result and let the finally block cancel the
+            // FollowUpHandler. Surface the redirect result and let the finally block cancel the
             // HttpEngine request.
             return Pair(event.info, RedirectBodySource)
           }

@@ -28,6 +28,7 @@ import java.io.FileNotFoundException
 import java.io.IOException
 import java.io.InterruptedIOException
 import java.net.InetAddress
+import java.net.ProtocolException
 import java.net.SocketTimeoutException
 import java.nio.charset.StandardCharsets.US_ASCII
 import java.nio.charset.StandardCharsets.UTF_8
@@ -41,9 +42,11 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeUnit.MILLISECONDS
 import java.util.concurrent.TimeUnit.SECONDS
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import javax.net.ssl.SSLServerSocket
 import javax.net.ssl.SSLSocket
+import okhttp3.Authenticator
 import okhttp3.Call
 import okhttp3.Callback
 import okhttp3.Cookie
@@ -57,6 +60,7 @@ import okhttp3.Request
 import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
+import okhttp3.Route
 import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
@@ -1434,6 +1438,427 @@ class HttpEngineInterceptorEndToEndTest(private val transportMode: TransportMode
     val recorded = server.takeRequest()
     assertThat(recorded.getHeader("Connection")).isNull()
     assertThat(recorded.getHeader("Transfer-Encoding")).isNull()
+  }
+
+  @Test
+  fun testAuthenticator_oauthTokenRefresh() {
+    server.enqueue(
+      MockResponse()
+        .setResponseCode(401)
+        .addHeader("WWW-Authenticate", "Bearer realm=\"api\", error=\"invalid_token\"")
+        .addHeader("Content-Type", "application/json")
+        .setBody("{\"error\":\"token_expired\"}")
+    )
+    server.enqueue(MockResponse().setResponseCode(200).setBody("authenticated"))
+
+    var routeObserved = false
+    val seenRoute = AtomicReference<Route?>()
+    val seenChallengeSchemes = mutableListOf<String>()
+    val client =
+      OkHttpClient.Builder()
+        .authenticator(
+          Authenticator { route, response ->
+            routeObserved = true
+            seenRoute.set(route)
+            seenChallengeSchemes.addAll(response.challenges().map { it.scheme })
+            if (response.request.header("Authorization") != null) {
+              null
+            } else {
+              response.request
+                .newBuilder()
+                .header("Authorization", "Bearer refreshed-token")
+                .build()
+            }
+          }
+        )
+        .addInterceptor(underTest)
+        .build()
+
+    client.newCall(Request.Builder().url(server.url("/secret")).build()).execute().use { response ->
+      assertThat(response.code).isEqualTo(200)
+      assertThat(response.body.string()).isEqualTo("authenticated")
+      if (transportMode.usesHttpEngine) {
+        assertThat(response.networkResponse).isNull()
+      } else {
+        assertThat(response.networkResponse).isNotNull()
+      }
+
+      val prior = checkNotNull(response.priorResponse)
+      assertThat(prior.code).isEqualTo(401)
+      assertThat(prior.body.contentType()).isEqualTo("application/json".toMediaType())
+      assertThat(prior.body.contentLength())
+        .isEqualTo("{\"error\":\"token_expired\"}".length.toLong())
+      val thrown = assertThrows(IllegalStateException::class.java) { prior.body.string() }
+      assertThat(thrown).hasMessageThat().contains("Unreadable ResponseBody!")
+    }
+
+    assertThat(routeObserved).isTrue()
+    if (transportMode.usesHttpEngine) {
+      assertThat(seenRoute.get()).isNull()
+    } else {
+      assertThat(seenRoute.get()).isNotNull()
+    }
+    assertThat(seenChallengeSchemes).containsExactly("Bearer")
+
+    val expectedUserAgent = if (transportMode.usesHttpEngine) "Cronet/.*" else "okhttp/.*"
+    val first = server.takeRequest()
+    assertThat(first.getHeader("Authorization")).isNull()
+    assertThat(first.getHeader("User-Agent")).containsMatch(expectedUserAgent)
+    val retried = server.takeRequest()
+    assertThat(retried.getHeader("Authorization")).isEqualTo("Bearer refreshed-token")
+    assertThat(retried.getHeader("User-Agent")).containsMatch(expectedUserAgent)
+  }
+
+  @Test
+  fun testAuthenticator_returnsNull_returns401BodyIntact() {
+    server.enqueue(
+      MockResponse()
+        .setResponseCode(401)
+        .addHeader("WWW-Authenticate", "Bearer realm=\"api\"")
+        .setBody("invalid credentials")
+    )
+
+    val client =
+      OkHttpClient.Builder().authenticator { _, _ -> null }.addInterceptor(underTest).build()
+
+    client.newCall(Request.Builder().url(server.url("/secret")).build()).execute().use { response ->
+      assertThat(response.code).isEqualTo(401)
+      assertThat(response.priorResponse).isNull()
+      assertThat(response.body.string()).isEqualTo("invalid credentials")
+    }
+    assertThat(server.requestCount).isEqualTo(1)
+  }
+
+  @Test
+  fun testAuthenticator_defaultAuthenticatorNone_returns401BodyIntact() {
+    server.enqueue(
+      MockResponse()
+        .setResponseCode(401)
+        .addHeader("WWW-Authenticate", "Bearer realm=\"api\"")
+        .setBody("no authenticator")
+    )
+
+    val client = OkHttpClient.Builder().addInterceptor(underTest).build()
+
+    client.newCall(Request.Builder().url(server.url("/secret")).build()).execute().use { response ->
+      assertThat(response.code).isEqualTo(401)
+      assertThat(response.priorResponse).isNull()
+      assertThat(response.body.string()).isEqualTo("no authenticator")
+    }
+    assertThat(server.requestCount).isEqualTo(1)
+  }
+
+  @Test
+  fun testAuthenticator_peekBodyInsideAuthenticate_retriesOrPreservesBodyForCaller() {
+    server.enqueue(MockResponse().setResponseCode(401).setBody("{\"error\":\"token_expired\"}"))
+    server.enqueue(MockResponse().setResponseCode(200).setBody("ok-after-refresh"))
+    server.enqueue(
+      MockResponse().setResponseCode(401).setBody("{\"error\":\"insufficient_scope\"}")
+    )
+
+    val authenticator = Authenticator { _, response ->
+      val bodyText = response.peekBody(1024).string()
+      if (bodyText.contains("token_expired")) {
+        response.request.newBuilder().header("Authorization", "Bearer refreshed").build()
+      } else {
+        null
+      }
+    }
+    val client =
+      OkHttpClient.Builder().authenticator(authenticator).addInterceptor(underTest).build()
+
+    client.newCall(Request.Builder().url(server.url("/refresh")).build()).execute().use { response
+      ->
+      assertThat(response.code).isEqualTo(200)
+      assertThat(response.body.string()).isEqualTo("ok-after-refresh")
+    }
+
+    client.newCall(Request.Builder().url(server.url("/forbidden-scope")).build()).execute().use {
+      response ->
+      assertThat(response.code).isEqualTo(401)
+      assertThat(response.body.string()).isEqualTo("{\"error\":\"insufficient_scope\"}")
+    }
+  }
+
+  @Test
+  fun testAuthenticator_infinite401Loop_hitsMaxFollowUps() {
+    repeat(21) {
+      server.enqueue(
+        MockResponse()
+          .setResponseCode(401)
+          .addHeader("WWW-Authenticate", "Bearer realm=\"api\"")
+          .setBody("still unauthorized")
+      )
+    }
+
+    val client =
+      OkHttpClient.Builder()
+        .authenticator { _, response ->
+          response.request.newBuilder().header("Authorization", "Bearer retry").build()
+        }
+        .addInterceptor(underTest)
+        .build()
+
+    val thrown =
+      assertThrows(ProtocolException::class.java) {
+        client.newCall(Request.Builder().url(server.url("/loop")).build()).execute()
+      }
+
+    assertThat(thrown).hasMessageThat().isEqualTo("Too many follow-up requests: 21")
+    assertThat(server.requestCount).isEqualTo(21)
+  }
+
+  @Test
+  fun testAuthenticator_oneShotRequestBody_doesNotRetryAndReturns401() {
+    server.enqueue(MockResponse().setResponseCode(401).setBody("upload unauthorized"))
+
+    val authenticateCalls = AtomicInteger()
+    val oneShotBody =
+      object : RequestBody() {
+        override fun contentType(): MediaType = UTF_8_TEXT
+
+        override fun isOneShot(): Boolean = true
+
+        override fun writeTo(sink: BufferedSink) {
+          sink.writeUtf8("one-shot-payload")
+        }
+      }
+    val client =
+      OkHttpClient.Builder()
+        .authenticator { _, response ->
+          authenticateCalls.incrementAndGet()
+          response.request.newBuilder().header("Authorization", "Bearer tok").build()
+        }
+        .addInterceptor(underTest)
+        .build()
+
+    val request = Request.Builder().url(server.url("/upload")).post(oneShotBody).build()
+    client.newCall(request).execute().use { response ->
+      assertThat(response.code).isEqualTo(401)
+      assertThat(response.body.string()).isEqualTo("upload unauthorized")
+    }
+
+    assertThat(authenticateCalls.get()).isEqualTo(1)
+    assertThat(server.requestCount).isEqualTo(1)
+    assertThat(server.takeRequest().body.readUtf8()).isEqualTo("one-shot-payload")
+  }
+
+  @Test
+  fun testAuthenticator_repeatableRequestBody_resendsBodyWithCredentials() {
+    server.enqueue(MockResponse().setResponseCode(401).setBody("unauthorized"))
+    server.enqueue(MockResponse().setResponseCode(200).setBody("accepted"))
+
+    val client =
+      OkHttpClient.Builder()
+        .authenticator { _, response ->
+          response.request.newBuilder().header("Authorization", "Bearer tok").build()
+        }
+        .addInterceptor(underTest)
+        .build()
+
+    val request =
+      Request.Builder()
+        .url(server.url("/upload"))
+        .post("repeatable-payload".toRequestBody(UTF_8_TEXT))
+        .build()
+    client.newCall(request).execute().use { response ->
+      assertThat(response.code).isEqualTo(200)
+      assertThat(response.body.string()).isEqualTo("accepted")
+    }
+
+    val first = server.takeRequest()
+    assertThat(first.method).isEqualTo("POST")
+    assertThat(first.getHeader("Authorization")).isNull()
+    assertThat(first.body.readUtf8()).isEqualTo("repeatable-payload")
+
+    val second = server.takeRequest()
+    assertThat(second.method).isEqualTo("POST")
+    assertThat(second.getHeader("Authorization")).isEqualTo("Bearer tok")
+    assertThat(second.body.readUtf8()).isEqualTo("repeatable-payload")
+  }
+
+  @Test
+  fun testAuthenticator_combinedRedirectAnd401() {
+    server.enqueue(MockResponse().setResponseCode(302).addHeader("Location", "/protected"))
+    server.enqueue(MockResponse().setResponseCode(401).setBody("need token"))
+    server.enqueue(MockResponse().setResponseCode(302).addHeader("Location", "/final"))
+    server.enqueue(MockResponse().setResponseCode(200).setBody("reached final"))
+
+    val client =
+      OkHttpClient.Builder()
+        .authenticator { _, response ->
+          response.request.newBuilder().header("Authorization", "Bearer tok").build()
+        }
+        .addInterceptor(underTest)
+        .build()
+
+    client.newCall(Request.Builder().url(server.url("/start")).build()).execute().use { response ->
+      assertThat(response.code).isEqualTo(200)
+      assertThat(response.body.string()).isEqualTo("reached final")
+      assertThat(response.request.url.encodedPath).isEqualTo("/final")
+
+      val priorRedirect = checkNotNull(response.priorResponse)
+      assertThat(priorRedirect.code).isEqualTo(302)
+      assertThat(priorRedirect.request.url.encodedPath).isEqualTo("/protected")
+
+      val priorAuth = checkNotNull(priorRedirect.priorResponse)
+      assertThat(priorAuth.code).isEqualTo(401)
+      assertThat(priorAuth.request.url.encodedPath).isEqualTo("/protected")
+      assertThrows(IllegalStateException::class.java) { priorAuth.body.string() }
+
+      val initialRedirect = checkNotNull(priorAuth.priorResponse)
+      assertThat(initialRedirect.code).isEqualTo(302)
+      assertThat(initialRedirect.request.url.encodedPath).isEqualTo("/start")
+      assertThat(initialRedirect.priorResponse).isNull()
+    }
+
+    assertThat(server.takeRequest().path).isEqualTo("/start")
+    val unauthenticatedProtected = server.takeRequest()
+    assertThat(unauthenticatedProtected.path).isEqualTo("/protected")
+    assertThat(unauthenticatedProtected.getHeader("Authorization")).isNull()
+    val authenticatedProtected = server.takeRequest()
+    assertThat(authenticatedProtected.path).isEqualTo("/protected")
+    assertThat(authenticatedProtected.getHeader("Authorization")).isEqualTo("Bearer tok")
+    val finalRequest = server.takeRequest()
+    assertThat(finalRequest.path).isEqualTo("/final")
+    assertThat(finalRequest.getHeader("Authorization")).isEqualTo("Bearer tok")
+  }
+
+  @Test
+  fun testAuthenticator_cookiesSavedFrom401AndSentOnRetry() {
+    server.enqueue(
+      MockResponse()
+        .setResponseCode(401)
+        .addHeader("Set-Cookie", "auth_nonce=xyz; Path=/")
+        .setBody("challenge")
+    )
+    server.enqueue(MockResponse().setResponseCode(200).setBody("ok"))
+
+    val storedCookies = mutableMapOf<String, Cookie>()
+    val cookieJar =
+      object : CookieJar {
+        override fun saveFromResponse(url: HttpUrl, cookies: List<Cookie>) {
+          for (cookie in cookies) {
+            storedCookies[cookie.name] = cookie
+          }
+        }
+
+        override fun loadForRequest(url: HttpUrl): List<Cookie> =
+          storedCookies.values.filter { it.matches(url) }
+      }
+
+    val client =
+      OkHttpClient.Builder()
+        .cookieJar(cookieJar)
+        .authenticator { _, response ->
+          response.request.newBuilder().header("Authorization", "Bearer tok").build()
+        }
+        .addInterceptor(underTest)
+        .build()
+
+    client.newCall(Request.Builder().url(server.url("/api")).build()).execute().use { response ->
+      assertThat(response.code).isEqualTo(200)
+      assertThat(response.body.string()).isEqualTo("ok")
+      assertThat(response.request.header("Cookie")).isNull()
+      assertThat(checkNotNull(response.priorResponse).request.header("Cookie")).isNull()
+    }
+
+    val first = server.takeRequest()
+    assertThat(first.getHeader("Cookie")).isNull()
+    val retry = server.takeRequest()
+    assertThat(retry.getHeader("Authorization")).isEqualTo("Bearer tok")
+    assertThat(retry.getHeader("Cookie")).isEqualTo("auth_nonce=xyz")
+  }
+
+  @Test
+  fun testAuthenticator_chainWithAuthenticatorOverride() {
+    server.enqueue(MockResponse().setResponseCode(401).setBody("unauthorized"))
+    server.enqueue(MockResponse().setResponseCode(200).setBody("authorized"))
+
+    val client =
+      OkHttpClient.Builder()
+        .addInterceptor { chain ->
+          chain
+            .withAuthenticator { _, response ->
+              response.request.newBuilder().header("Authorization", "Bearer per-call").build()
+            }
+            .proceed(chain.request())
+        }
+        .addInterceptor(underTest)
+        .build()
+
+    client.newCall(Request.Builder().url(server.url("/per-call")).build()).execute().use { response
+      ->
+      assertThat(response.code).isEqualTo(200)
+      assertThat(response.body.string()).isEqualTo("authorized")
+      if (transportMode.usesHttpEngine) {
+        assertThat(response.networkResponse).isNull()
+      } else {
+        assertThat(response.networkResponse).isNotNull()
+      }
+    }
+
+    val expectedUserAgent = if (transportMode.usesHttpEngine) "Cronet/.*" else "okhttp/.*"
+    assertThat(server.takeRequest().getHeader("User-Agent")).containsMatch(expectedUserAgent)
+    val retried = server.takeRequest()
+    assertThat(retried.getHeader("Authorization")).isEqualTo("Bearer per-call")
+    assertThat(retried.getHeader("User-Agent")).containsMatch(expectedUserAgent)
+  }
+
+  @Test
+  fun testAuthenticator_stray407Response_throwsIOExceptionWithoutCallingAuthenticator() {
+    server.enqueue(
+      MockResponse()
+        .setResponseCode(407)
+        .addHeader("Proxy-Authenticate", "Basic realm=\"proxy\"")
+        .setBody("proxy required")
+    )
+
+    val authenticateCalls = AtomicInteger()
+    val client =
+      OkHttpClient.Builder()
+        .authenticator { _, response ->
+          authenticateCalls.incrementAndGet()
+          response.request.newBuilder().header("Authorization", "Bearer should-not-run").build()
+        }
+        .addInterceptor(underTest)
+        .build()
+
+    val thrown =
+      assertThrows(IOException::class.java) {
+        client.newCall(Request.Builder().url(server.url("/proxy-challenge")).build()).execute()
+      }
+
+    assertThat(authenticateCalls.get()).isEqualTo(0)
+    assertThat(server.requestCount).isEqualTo(1)
+    if (transportMode.usesHttpEngine) {
+      assertThat(thrown.cause?.message).contains("ERR_UNEXPECTED_PROXY_AUTH")
+    } else {
+      assertThat(thrown).isInstanceOf(ProtocolException::class.java)
+    }
+  }
+
+  @Test
+  fun testAuthenticator_callCanceledDuringAuthenticate_throwsCanceledWithoutSendingFollowUp() {
+    server.enqueue(MockResponse().setResponseCode(401).setBody("unauthorized"))
+
+    val callRef = AtomicReference<Call>()
+    val client =
+      OkHttpClient.Builder()
+        .authenticator { _, response ->
+          checkNotNull(callRef.get()).cancel()
+          response.request.newBuilder().header("Authorization", "Bearer tok").build()
+        }
+        .addInterceptor(underTest)
+        .build()
+
+    val call = client.newCall(Request.Builder().url(server.url("/cancel-in-auth")).build())
+    callRef.set(call)
+
+    val thrown = assertThrows(IOException::class.java) { call.execute() }
+
+    assertThat(thrown).hasMessageThat().isEqualTo("Canceled")
+    assertThat(server.requestCount).isEqualTo(1)
   }
 
   private fun createLocalhostHandshakeCertificates(): HandshakeCertificates {

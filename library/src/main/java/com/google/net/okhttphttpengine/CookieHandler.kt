@@ -45,7 +45,8 @@ internal object CookieHandler {
     cookieJar.receiveHeaders(networkRequest.url, networkResponse.headers)
 
     // Clear out the Cookie header we added so that it does not appear on response.request or leak
-    // to follow-up requests on redirects (emulating RetryAndFollowUpInterceptor).
+    // to follow-up requests on redirects or authentication challenges (emulating
+    // RetryAndFollowUpInterceptor).
     return networkResponse.newBuilder().request(request).build()
   }
 

@@ -36,6 +36,7 @@ import okhttp3.Protocol
 import okhttp3.Request
 import okhttp3.Response
 import okhttp3.ResponseBody.Companion.toResponseBody
+import okhttp3.Route
 import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
@@ -431,27 +432,43 @@ class HttpEngineInterceptorFallbackEndToEndTest {
   }
 
   @Test
-  fun testAutoFallback_authenticator_handles401WithOkHttp() {
+  fun testAutoFallback_authenticator_staysOnHttpEngine() {
+    val httpEngineAvailable = TestUtils.isHttpEngineAvailable()
     server.enqueue(
-      MockResponse().setResponseCode(401).addHeader("WWW-Authenticate", "Basic realm=\"test\"")
+      MockResponse()
+        .setResponseCode(401)
+        .addHeader("WWW-Authenticate", "Bearer realm=\"api\", error=\"invalid_token\"")
+        .addHeader("Content-Type", "application/json")
+        .setBody("{\"error\":\"token_expired\"}")
     )
     server.enqueue(MockResponse().setResponseCode(200).setBody("authenticated"))
 
-    val observedInitial = AtomicReference<Boolean>()
-    val observedReasons = AtomicReference<Set<UnsupportedReason>>()
+    val observedInitial = mutableListOf<Boolean>()
+    val observedReasons = mutableListOf<Set<UnsupportedReason>>()
     val downstreamCalls = AtomicInteger()
+    var routeObserved = false
+    val seenRoute = AtomicReference<Route?>()
     val interceptor =
       HttpEngineInterceptor.Builder()
         .setOnIntercept { interception ->
-          observedInitial.set(interception.useHttpEngine)
-          observedReasons.set(interception.unsupportedReasons)
+          observedInitial.add(interception.useHttpEngine)
+          observedReasons.add(interception.unsupportedReasons)
         }
         .build()
     val client =
       OkHttpClient.Builder()
         .authenticator(
-          Authenticator { _, response ->
-            response.request.newBuilder().header("Authorization", "Bearer token").build()
+          Authenticator { route, response ->
+            routeObserved = true
+            seenRoute.set(route)
+            if (response.request.header("Authorization") != null) {
+              null
+            } else {
+              response.request
+                .newBuilder()
+                .header("Authorization", "Bearer refreshed-token")
+                .build()
+            }
           }
         )
         .addInterceptor(interceptor)
@@ -464,19 +481,62 @@ class HttpEngineInterceptorFallbackEndToEndTest {
     client.newCall(Request.Builder().url(server.url("/secret")).build()).execute().use { response ->
       assertThat(response.code).isEqualTo(200)
       assertThat(response.body.string()).isEqualTo("authenticated")
+      if (httpEngineAvailable) {
+        assertThat(response.networkResponse).isNull()
+      } else {
+        assertThat(response.networkResponse).isNotNull()
+      }
+    }
+
+    assertThat(observedInitial).containsExactly(httpEngineAvailable)
+    assertThat(observedReasons.single().map { it.javaClass })
+      .containsExactlyElementsIn(expectedUnsupportedReasonClasses())
+    assertThat(downstreamCalls.get()).isEqualTo(if (httpEngineAvailable) 0 else 1)
+    assertThat(routeObserved).isTrue()
+    if (httpEngineAvailable) {
+      assertThat(seenRoute.get()).isNull()
+    } else {
+      assertThat(seenRoute.get()).isNotNull()
+    }
+
+    val expectedUserAgent = if (httpEngineAvailable) "Cronet/.*" else "okhttp/.*"
+    val first = server.takeRequest()
+    assertThat(first.getHeader("Authorization")).isNull()
+    assertThat(first.getHeader("User-Agent")).containsMatch(expectedUserAgent)
+    val retried = server.takeRequest()
+    assertThat(retried.getHeader("Authorization")).isEqualTo("Bearer refreshed-token")
+    assertThat(retried.getHeader("User-Agent")).containsMatch(expectedUserAgent)
+  }
+
+  @Test
+  fun testAutoFallback_proxyAuthenticator_fallsBackToOkHttp() {
+    server.enqueue(MockResponse().setResponseCode(200).setBody("ok"))
+
+    val observedInitial = AtomicReference<Boolean>()
+    val observedReasons = AtomicReference<Set<UnsupportedReason>>()
+    val interceptor =
+      HttpEngineInterceptor.Builder()
+        .setOnIntercept { interception ->
+          observedInitial.set(interception.useHttpEngine)
+          observedReasons.set(interception.unsupportedReasons)
+        }
+        .build()
+    val client =
+      OkHttpClient.Builder().proxyAuthenticator { _, _ -> null }.addInterceptor(interceptor).build()
+
+    client.newCall(Request.Builder().url(server.url("/proxied")).build()).execute().use { response
+      ->
+      assertThat(response.code).isEqualTo(200)
+      assertThat(response.body.string()).isEqualTo("ok")
       assertThat(response.networkResponse).isNotNull()
     }
 
     assertThat(observedInitial.get()).isFalse()
     assertThat(observedReasons.get().map { it.javaClass })
       .containsExactlyElementsIn(
-        expectedUnsupportedReasonClasses(UnsupportedReason.CustomAuthenticator::class.java)
+        expectedUnsupportedReasonClasses(UnsupportedReason.CustomProxyAuthenticator::class.java)
       )
-    assertThat(downstreamCalls.get()).isEqualTo(1)
     assertThat(server.takeRequest().getHeader("User-Agent")).containsMatch("okhttp/.*")
-    val retried = server.takeRequest()
-    assertThat(retried.getHeader("Authorization")).isEqualTo("Bearer token")
-    assertThat(retried.getHeader("User-Agent")).containsMatch("okhttp/.*")
   }
 
   @Test

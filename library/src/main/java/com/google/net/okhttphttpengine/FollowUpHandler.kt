@@ -32,33 +32,34 @@ import okio.Timeout
 import okio.buffer
 
 /**
- * Handles HTTP redirects by inspecting responses and issuing follow-up requests as necessary.
+ * Handles HTTP follow-up requests (redirects and `401 Unauthorized` authentication challenges) by
+ * inspecting responses and issuing follow-up requests as necessary.
  *
- * Logic is designed to emulate OkHttp's - see OkHttp's internal RetryAndFollowUpInterceptor.
+ * Logic is designed to emulate OkHttp's — see OkHttp's internal `RetryAndFollowUpInterceptor`.
  *
- * Note that HttpEngine does not provide redirect bodies; we will throw if the user attempts to read
- * one (see RedirectBodySource in RequestRunner). One exception is HTTP status code 300, which
- * HttpEngine does not treat as a redirect but we do (for consistency with OkHttp); in this case,
- * the redirect body is available if the redirect is not followed (followed redirect bodies are
- * always closed and stripped from `priorResponse`).
+ * Known caveats compared to standard OkHttp:
+ * - `Authenticator.authenticate` is always invoked with `route = null`, because `HttpEngine` does
+ *   not expose route or destination IP information.
+ * - `HttpEngine` does not guarantee that the authenticated follow-up request will be sent to the
+ *   same destination IP address as the original request.
+ * - `407 Proxy Authentication Required` responses are returned as-is rather than invoking
+ *   `proxyAuthenticator` or throwing `ProtocolException`, because `HttpEngine` does not expose
+ *   whether a system proxy was used (calls with a custom proxy or `proxyAuthenticator` fall back to
+ *   standard OkHttp in [HttpEngineInterceptor]).
+ * - `HttpEngine` does not provide redirect bodies; reading one throws (see `RedirectBodySource` in
+ *   [RequestRunner]). One exception is HTTP status code 300, which `HttpEngine` does not treat as a
+ *   redirect but we do (for consistency with OkHttp); in this case, the redirect body is available
+ *   if the redirect is not followed (followed redirect bodies are always closed and stripped from
+ *   `priorResponse`).
  */
-internal object RedirectHandler {
+internal object FollowUpHandler {
   private const val HTTP_MULT_CHOICE = 300
   private const val HTTP_MOVED_PERM = 301
   private const val HTTP_MOVED_TEMP = 302
   private const val HTTP_SEE_OTHER = 303
   private const val HTTP_TEMP_REDIRECT = 307
   private const val HTTP_PERM_REDIRECT = 308
-
-  private val REDIRECT_STATUS_CODES =
-    intArrayOf(
-      HTTP_PERM_REDIRECT,
-      HTTP_TEMP_REDIRECT,
-      HTTP_MULT_CHOICE,
-      HTTP_MOVED_PERM,
-      HTTP_MOVED_TEMP,
-      HTTP_SEE_OTHER,
-    )
+  private const val HTTP_UNAUTHORIZED = 401
 
   private const val MAX_FOLLOW_UPS = 20
 
@@ -69,16 +70,36 @@ internal object RedirectHandler {
     var followUpCount = 0
     var priorResponse: Response? = null
     while (true) {
+      // Match OkHttp's RetryAndFollowUpInterceptor: abort before invoking proceed() (and
+      // CookieHandler) if the call was canceled initially or during Authenticator.authenticate().
+      if (call.isCanceled()) {
+        throw IOException("Canceled")
+      }
+
       var response = proceed(request)
       if (priorResponse != null) {
         response = response.newBuilder().priorResponse(priorResponse.stripBody()).build()
       }
 
-      val followUp = followUpRequest(response, chain)
-      if (followUp == null) {
-        chain.eventListener.followUpDecision(call, response, null)
-        return response
-      }
+      val followUp =
+        try {
+          val nextRequest = followUpRequest(response, chain)
+          // Check isOneShot() on the returned followUp (matching OkHttp's
+          // RetryAndFollowUpInterceptor) so both 307/308 redirects and 401 retries are covered,
+          // while still allowing an Authenticator to replace a one-shot body with a repeatable one.
+          if (nextRequest == null || nextRequest.body?.isOneShot() == true) {
+            chain.eventListener.followUpDecision(call, response, null)
+            return response
+          }
+          nextRequest
+        } catch (t: Throwable) {
+          try {
+            response.body.closeQuietly()
+          } catch (suppressed: Throwable) {
+            t.addSuppressed(suppressed)
+          }
+          throw t
+        }
 
       response.body.closeQuietly()
 
@@ -93,8 +114,24 @@ internal object RedirectHandler {
     }
   }
 
-  private fun followUpRequest(response: Response, chain: Interceptor.Chain): Request? {
-    if (!chain.followRedirects || response.code !in REDIRECT_STATUS_CODES) return null
+  @Throws(IOException::class)
+  private fun followUpRequest(response: Response, chain: Interceptor.Chain): Request? =
+    when (response.code) {
+      // HTTP 407 (Proxy Authentication Required) is intentionally not handled here: calls with a
+      // custom proxy or proxyAuthenticator fall back to standard OkHttp in HttpEngineInterceptor,
+      // and HttpEngine does not expose whether a system proxy was used or any Route information.
+      HTTP_UNAUTHORIZED -> chain.authenticator.authenticate(route = null, response = response)
+      HTTP_PERM_REDIRECT,
+      HTTP_TEMP_REDIRECT,
+      HTTP_MULT_CHOICE,
+      HTTP_MOVED_PERM,
+      HTTP_MOVED_TEMP,
+      HTTP_SEE_OTHER -> buildRedirectRequest(response, chain)
+      else -> null
+    }
+
+  private fun buildRedirectRequest(response: Response, chain: Interceptor.Chain): Request? {
+    if (!chain.followRedirects) return null
 
     val location = response.header("Location") ?: return null
     val url = response.request.url.resolve(location) ?: return null
@@ -108,8 +145,6 @@ internal object RedirectHandler {
       requestBuilder.removeHeader("Transfer-Encoding")
       requestBuilder.removeHeader("Content-Length")
       requestBuilder.removeHeader("Content-Type")
-    } else if (response.request.body?.isOneShot() == true) {
-      return null
     }
 
     if (!response.request.url.canReuseConnectionFor(url)) {

@@ -61,6 +61,12 @@ import okhttp3.Response
  *    [IOException]. Note that this is an existing OkHttp limitation that also occurs in standard
  *    OkHttp during a cache hit (see
  *    [OkHttp issue #9889](https://github.com/lysine-dev/okhttp/issues/9889)).
+ * 4. Origin request authentication ([Authenticator] on `401 Unauthorized` responses) is supported
+ *    with two caveats: [Authenticator.authenticate] is always invoked with a `null`
+ *    [okhttp3.Route], and `HttpEngine` does not guarantee that the authenticated follow-up request
+ *    will be sent to the same destination IP address as the original request. Callers whose
+ *    [Authenticator] requires non-null route information or IP affinity can force fallback to
+ *    standard OkHttp via [Builder.setOnIntercept].
  */
 class HttpEngineInterceptor internal constructor(builder: Builder) : Interceptor {
   private val onIntercept: OnInterceptCallback? = builder.onIntercept
@@ -138,7 +144,7 @@ class HttpEngineInterceptor internal constructor(builder: Builder) : Interceptor
     if (!shouldUseHttpEngine(chain, httpEngineAvailable = true)) {
       return chain.proceed(chain.request())
     }
-    return RedirectHandler.execute(chain) { request ->
+    return FollowUpHandler.execute(chain) { request ->
       CookieHandler.execute(request, chain.cookieJar) { requestWithCookies ->
         RequestResponseConverter.execute(
           requestWithCookies,
@@ -180,9 +186,10 @@ class HttpEngineInterceptor internal constructor(builder: Builder) : Interceptor
      * Sets a callback to be called on every [okhttp3.Call] intercepted by the built
      * [HttpEngineInterceptor].
      *
-     * This callback is called once per initial call — it is not called again on retries or
-     * redirects. It runs synchronously on the thread executing [HttpEngineInterceptor.intercept]
-     * and may be invoked concurrently from multiple threads when calls are executed concurrently.
+     * This callback is called once per initial call — it is not called again on retries, redirects,
+     * or authentication challenges. It runs synchronously on the thread executing
+     * [HttpEngineInterceptor.intercept] and may be invoked concurrently from multiple threads when
+     * calls are executed concurrently.
      *
      * If `HttpEngine` is not available on the device, or if the call uses an unsupported OkHttp
      * feature, the callback is still invoked with [Interception.useHttpEngine] initially set to
@@ -333,13 +340,11 @@ private fun collectUnsupportedReasons(
 
   // Read / write timeouts: partially supported via RequestRunner and RequestBodyWriter.
 
-  // Request authentication: not supported (HttpEngineInterceptor does not handle 401 challenges).
-  // TODO: revisit - we may need to at least partially support this for e.g. OAuth workflows.
-  if (chain.authenticator !== Authenticator.NONE) {
-    add(UnsupportedReason.CustomAuthenticator())
-  }
+  // Request authentication (401 challenges via chain.authenticator): supported via FollowUpHandler
+  // (with route = null and without same-IP connection affinity guarantees). Proxy authentication
+  // (chain.proxyAuthenticator) still triggers fallback under custom proxies below.
 
-  // Redirects (followRedirects / followSslRedirects): supported via RedirectHandler.
+  // Redirects (followRedirects / followSslRedirects): supported via FollowUpHandler.
 
   // Retries: retryOnConnectionFailure defaults to true and HttpEngine handles some connection
   // retries internally without exposing a way to disable them. Fall back when explicitly disabled.

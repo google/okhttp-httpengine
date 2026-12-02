@@ -182,7 +182,7 @@ internal class RequestResponseConverter(private val httpEngine: HttpEngine) {
      * - When no body is present, stripping works around `HttpEngine` forwarding caller-supplied
      *   `Transfer-Encoding` (on HTTP/1.1) and `Content-Length` (on HTTP/1.1, HTTP/2, and HTTP/3)
      *   verbatim even though no `UploadDataProvider` is attached, preventing TE.0 / CL.0 framing
-     *   desynchronization and RFC 9113 §8.1.1 violations (consistent with [RedirectHandler]).
+     *   desynchronization and RFC 9113 §8.1.1 violations (consistent with [FollowUpHandler]).
      */
     private fun stripFramingHeaders(requestHeaders: Headers): Headers.Builder =
       requestHeaders

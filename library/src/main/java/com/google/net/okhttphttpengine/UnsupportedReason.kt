@@ -72,12 +72,6 @@ abstract class UnsupportedReason private constructor(private val name: String) {
   /** A non-default connect timeout is configured on the call. */
   class CustomConnectTimeout internal constructor() : UnsupportedReason("CustomConnectTimeout")
 
-  /**
-   * A custom [okhttp3.Authenticator] (other than [okhttp3.Authenticator.NONE]) is configured for
-   * server authentication challenges.
-   */
-  class CustomAuthenticator internal constructor() : UnsupportedReason("CustomAuthenticator")
-
   /** Automatic retries on connection failure are disabled (`retryOnConnectionFailure == false`). */
   class RetryOnConnectionFailureDisabled internal constructor() :
     UnsupportedReason("RetryOnConnectionFailureDisabled")

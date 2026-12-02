@@ -48,11 +48,12 @@ If `HttpEngine` is not available on the device (for example, on Android versions
 prior to Android 14 / API level 34 without Android 12 / S extension version 7),
 or if an intercepted call uses an OkHttp feature that this library can detect is
 not yet supported (such as custom DNS, `SocketFactory`, `HostnameVerifier`,
-certificate pinning, authentication, caching, `only-if-cached`, custom proxy
-configuration, `callTimeout`, non-default `connectTimeout`, disabled
-`retryOnConnectionFailure`, an explicit `Accept-Encoding` header, cleartext-only
-connection specs, or duplex request bodies), `HttpEngineInterceptor` acts as a
-no-op and transparently falls back to the standard OkHttp network stack.
+certificate pinning, caching, `only-if-cached`, custom proxy configuration
+including proxy authentication, `callTimeout`, non-default `connectTimeout`,
+disabled `retryOnConnectionFailure`, an explicit `Accept-Encoding` header,
+cleartext-only connection specs, or duplex request bodies),
+`HttpEngineInterceptor` acts as a no-op and transparently falls back to the
+standard OkHttp network stack.
 
 And that's it! You can now benefit from the HttpEngine goodies while using
 OkHttp APIs as usual:
@@ -106,8 +107,8 @@ using default settings. Direct `HttpEngine` / `HttpEngine.Builder` configuration
 is not currently exposed.
 
 Instead, the library is configured through your `OkHttpClient` options
-(currently read and write timeouts, `followRedirects`, `followSslRedirects`, and
-`cookieJar`) and `HttpEngineInterceptor.Builder`. Call
+(currently read and write timeouts, `followRedirects`, `followSslRedirects`,
+`cookieJar`, and `authenticator`) and `HttpEngineInterceptor.Builder`. Call
 `Config.setContext(applicationContext)` once before making requests.
 
 To observe why a call falls back or override whether `HttpEngine` is used on a
@@ -186,11 +187,24 @@ limitations and features that are not provided by the bridge:
     subsequent interceptors are bypassed.
 -   Most `OkHttpClient` network-related configuration handled by OkHttp's core
     network logic (such as custom DNS, `SocketFactory`, `HostnameVerifier`,
-    certificate pinning, authentication, caching, proxies, `callTimeout`,
-    non-default `connectTimeout`, and disabled `retryOnConnectionFailure`)
-    triggers automatic fallback to standard OkHttp unless forced via
-    `setOnIntercept`. Direct `HttpEngine` configuration is not currently
-    exposed.
+    certificate pinning, caching, custom proxies and proxy authentication,
+    `callTimeout`, non-default `connectTimeout`, and disabled
+    `retryOnConnectionFailure`) triggers automatic fallback to standard OkHttp
+    unless forced via `setOnIntercept`. Direct `HttpEngine` configuration is not
+    currently exposed.
+-   Origin request authentication (`Authenticator` for `401 Unauthorized`
+    challenges) is supported with two caveats:
+    -   `Authenticator.authenticate(route, response)` is always invoked with
+        `route = null`, because `HttpEngine` does not expose connection route or
+        destination IP information.
+    -   `HttpEngine` does not guarantee that the authenticated follow-up request
+        is sent to the same destination IP address as the original request.
+    -   If your `Authenticator` requires non-null `Route` information or same-IP
+        connection affinity, force fallback to standard OkHttp for those calls
+        via `HttpEngineInterceptor.Builder.setOnIntercept`.
+    -   Proxy authentication (`proxyAuthenticator` /
+        `407 Proxy Authentication Required`) is not supported and continues to
+        trigger automatic fallback to standard OkHttp.
 -   Intermediate `EventListener` stages are not being reported. In addition,
     because `HttpEngineInterceptor` is an application interceptor that
     short-circuits OkHttp's core, OkHttp invokes `EventListener.callEnd` as soon
