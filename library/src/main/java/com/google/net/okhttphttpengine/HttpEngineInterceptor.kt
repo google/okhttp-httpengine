@@ -31,42 +31,139 @@ import okhttp3.OkHttpClient
 import okhttp3.Response
 
 /**
- * An OkHttp interceptor that redirects HTTP traffic to use HttpEngine instead of using the OkHttp
- * network stack.
+ * An OkHttp [Interceptor] that routes HTTP traffic through Android's platform
+ * [HttpEngine][android.net.http.HttpEngine] instead of the standard OkHttp network stack.
  *
- * The interceptor should be used as the last application interceptor to ensure that all other
- * interceptors are visited before sending the request on wire and after a response is returned.
+ * ## Setup and lifecycle
  *
- * If Android's platform `android.net.http.HttpEngine` API is not available on the device (for
- * example, on Android versions before API level 34 without S extension version 7), or if the
- * intercepted call uses an OkHttp feature that this library can detect is not yet supported, this
+ * Call [Config.setContext] once before any call is executed through HttpEngine; otherwise,
+ * [intercept] throws [IllegalStateException][java.lang.IllegalStateException] on the first call
+ * that uses HttpEngine (fallback calls to standard OkHttp do not initialize HttpEngine).
+ *
+ * Register this interceptor as an **application interceptor** via
+ * [OkHttpClient.Builder.addInterceptor] (not [OkHttpClient.Builder.addNetworkInterceptor]). Add it
+ * as the **last** application interceptor so all upstream application interceptors run before the
+ * request is sent and after the response is returned; any application interceptors registered after
+ * `HttpEngineInterceptor` are bypassed when HttpEngine is used.
+ *
+ * Kotlin:
+ * ```kotlin
+ * Config.setContext(applicationContext)
+ * val client = OkHttpClient.Builder()
+ *     .addInterceptor(HttpEngineInterceptor())
+ *     .build()
+ * ```
+ *
+ * Java:
+ * ```java
+ * Config.setContext(applicationContext);
+ * OkHttpClient client = new OkHttpClient.Builder()
+ *     .addInterceptor(new HttpEngineInterceptor())
+ *     .build();
+ * ```
+ *
+ * `HttpEngineInterceptor` instances are immutable and thread-safe (provided any callback passed to
+ * [Builder.setOnIntercept] is thread-safe) and may be shared across concurrent calls and multiple
+ * [OkHttpClient] instances. All `HttpEngineInterceptor` instances in the process share a single
+ * lazily initialized global [HttpEngine][android.net.http.HttpEngine].
+ *
+ * ## Availability and automatic fallback
+ *
+ * Android's platform [HttpEngine][android.net.http.HttpEngine] API is available on devices running
+ * Android 14 (API level 34) or higher, or Android 12–13 (API levels 31–33) with S extension version
+ * 7 or higher. If HttpEngine is not available on the device, or if the intercepted call uses an
+ * OkHttp feature that this library can detect is not yet supported (see [UnsupportedReason]), this
  * interceptor acts as a no-op and transparently falls back to the standard OkHttp stack.
  *
- * Use [Builder.setOnIntercept] to observe or override whether HttpEngine is used on a per-call
- * basis via [Interception].
+ * Use [Builder.setOnIntercept] to observe detected [UnsupportedReason]s or override whether
+ * HttpEngine is used on a per-call basis via [Interception].
  *
- * When HttpEngine is used, the interceptor is a plug-and-play replacement for the OkHttp stack for
- * the most part, however, there are some caveats to keep in mind:
- * 1. The entirety of OkHttp core is bypassed. Some unsupported features that cannot be detected via
- *    the current OkHttp `Interceptor.Chain` API (such as network interceptors, downstream
- *    application interceptors, custom non-null `SSLSocketFactory` / `X509TrustManager`, custom TLS
- *    `connectionSpecs`, and `protocols`) will be bypassed rather than triggering automatic
- *    fallback.
- * 2. Some response fields are not being populated due to mismatches between HttpEngine's and
- *    OkHttp's architecture.
- * 3. Because this application interceptor short-circuits [Interceptor.Chain.proceed], OkHttp's
- *    internal `RealCall` sees no open `Exchange` and invokes [okhttp3.EventListener.callEnd] as
- *    soon as response headers are returned (before `response.body` is read or closed), and
- *    [okhttp3.EventListener.callFailed] is not invoked if reading the response body throws an
- *    [IOException]. Note that this is an existing OkHttp limitation that also occurs in standard
- *    OkHttp during a cache hit (see
+ * ## Caveats when HttpEngine is used
+ *
+ * When a call executes through HttpEngine, this interceptor is largely a drop-in replacement for
+ * the OkHttp stack, with the following caveats:
+ * 1. **Undetectable OkHttp options are bypassed.** The entirety of OkHttp core is bypassed, and
+ *    unsupported features that cannot be inspected via [Interceptor.Chain] will be silently
+ *    bypassed rather than triggering automatic fallback. This includes network interceptors,
+ *    downstream application interceptors, custom non-null
+ *    [SSLSocketFactory][javax.net.ssl.SSLSocketFactory] /
+ *    [X509TrustManager][javax.net.ssl.X509TrustManager] instances, custom TLS [ConnectionSpec]s
+ *    (such as `RESTRICTED_TLS` or disabling cleartext), custom `protocols`, `pingInterval`,
+ *    `fastFallback`, custom [ConnectionPool][okhttp3.ConnectionPool] settings, a global
+ *    [ProxySelector.setDefault] configured before building the [OkHttpClient], and intermediate
+ *    [EventListener][okhttp3.EventListener] callbacks (other than
+ *    [EventListener.followUpDecision][okhttp3.EventListener.followUpDecision]).
+ * 2. **Unpopulated [Response] fields.** Due to architectural differences between HttpEngine and
+ *    OkHttp, the following fields on returned [Response] objects are not populated: `handshake`,
+ *    `networkResponse`, and `cacheResponse` are `null`, and `sentRequestAtMillis` and
+ *    `receivedResponseAtMillis` are `0`.
+ * 3. **[EventListener][okhttp3.EventListener] completion timing.** Because this application
+ *    interceptor short-circuits [Interceptor.Chain.proceed], OkHttp's internal `RealCall` sees no
+ *    open `Exchange` and invokes [EventListener.callEnd][okhttp3.EventListener.callEnd] as soon as
+ *    response headers are returned (before the response body is read or closed), and
+ *    [EventListener.callFailed][okhttp3.EventListener.callFailed] is not invoked if reading the
+ *    response body throws an [IOException]. Note that this is an existing OkHttp limitation that
+ *    also occurs in standard OkHttp during a cache hit (see
  *    [OkHttp issue #9889](https://github.com/lysine-dev/okhttp/issues/9889)).
- * 4. Origin request authentication ([Authenticator] on `401 Unauthorized` responses) is supported
- *    with two caveats: [Authenticator.authenticate] is always invoked with a `null`
- *    [okhttp3.Route], and `HttpEngine` does not guarantee that the authenticated follow-up request
- *    will be sent to the same destination IP address as the original request. Callers whose
- *    [Authenticator] requires non-null route information or IP affinity can force fallback to
- *    standard OkHttp via [Builder.setOnIntercept].
+ * 4. **Origin and proxy authentication.** Origin request authentication ([Authenticator] on `401
+ *    Unauthorized` responses) is supported with two caveats: [Authenticator.authenticate] is always
+ *    invoked with a `null` [Route][okhttp3.Route], and HttpEngine does not guarantee that the
+ *    authenticated follow-up request will be sent to the same destination IP address as the
+ *    original request. Callers whose [Authenticator] requires non-null route information or IP
+ *    affinity can force fallback to standard OkHttp via [Builder.setOnIntercept]. Calls with a
+ *    custom proxy or `proxyAuthenticator` fall back automatically, but if a system proxy responds
+ *    with `407 Proxy Authentication Required`, the `407` response is returned as-is.
+ * 5. **Unfollowed redirect response bodies.** HttpEngine does not expose response bodies for
+ *    redirects. If a redirect is not followed (for example, because `followRedirects` or
+ *    `followSslRedirects` is `false`, `Location` is missing, or the request body is one-shot),
+ *    attempting to read the returned [ResponseBody][okhttp3.ResponseBody] throws
+ *    [IllegalStateException][java.lang.IllegalStateException] (inspecting headers, `contentType()`,
+ *    `contentLength()`, and closing the body remain safe). The sole exception is HTTP `300 Multiple
+ *    Choices`, whose body is readable when not followed.
+ * 6. **Request headers.** Duplicate header names on outgoing requests are not supported by
+ *    HttpEngine; only the last value for a given header name is sent. Caller-supplied framing
+ *    headers (`Transfer-Encoding` and `Content-Length`) are stripped before sending; for requests
+ *    with a body whose [RequestBody.contentLength][okhttp3.RequestBody.contentLength] is known (not
+ *    `-1`), `Content-Length` is set from the body, while unknown-length bodies use HttpEngine's
+ *    upload framing.
+ * 7. **Upload request bodies.** If a non-zero-length request body has a `null`
+ *    [RequestBody.contentType][okhttp3.RequestBody.contentType] and the request has no non-blank
+ *    `Content-Type` header, `Content-Type` defaults to `application/octet-stream` and a warning is
+ *    logged to logcat (HttpEngine requires a non-empty `Content-Type` for uploads). When
+ *    [RequestBody.contentLength][okhttp3.RequestBody.contentLength] returns `0`,
+ *    [RequestBody.writeTo][okhttp3.RequestBody.writeTo] is not invoked.
+ * 8. **Compression and `Range` requests.** HttpEngine manages `Accept-Encoding` automatically and
+ *    transparently decodes `br` in addition to `gzip`, `x-gzip`, and `deflate` (stripping
+ *    `Content-Encoding` and `Content-Length` on decoded responses). Requests with a `Range` header
+ *    and no explicit `Accept-Encoding` stay on HttpEngine, which sends `Accept-Encoding: identity`
+ *    and fails the request if a server ignores it and still returns a known compression encoding
+ *    such as `gzip`. Requests with an explicit `Accept-Encoding` header fall back automatically
+ *    ([UnsupportedReason.ExplicitAcceptEncodingHeader]).
+ * 9. **Timeouts.** Read timeouts (`readTimeout`) are currently enforced only while reading response
+ *    body chunks, not while waiting for response headers. Write timeouts (`writeTimeout`) are
+ *    enforced only while waiting for HttpEngine to request subsequent upload chunks after the
+ *    initial upload callback. Both the upload sink and the response body source report
+ *    `Timeout.NONE`.
+ * 10. **Error exceptions.** HttpEngine failures ([HttpException][android.net.http.HttpException])
+ *     with unambiguous [NetworkException][android.net.http.NetworkException] error codes are mapped
+ *     to standard `java.net` [IOException] subclasses —
+ *     [UnknownHostException][java.net.UnknownHostException] (`ERROR_HOSTNAME_NOT_RESOLVED`),
+ *     [ConnectException][java.net.ConnectException] (`ERROR_CONNECTION_REFUSED`),
+ *     [SocketTimeoutException][java.net.SocketTimeoutException] (`ERROR_TIMED_OUT`,
+ *     `ERROR_CONNECTION_TIMED_OUT`), [SocketException][java.net.SocketException]
+ *     (`ERROR_CONNECTION_RESET`), and [NoRouteToHostException][java.net.NoRouteToHostException]
+ *     (`ERROR_ADDRESS_UNREACHABLE`) — preserving the original `HttpException` as `cause` and its
+ *     message. Other failures (`ERROR_OTHER` — including TLS/SSL certificate, hostname, and
+ *     handshake errors, malformed responses, truncated bodies, and content decoding errors — as
+ *     well as `ERROR_INTERNET_DISCONNECTED`, `ERROR_NETWORK_CHANGED`, `ERROR_CONNECTION_CLOSED`,
+ *     `ERROR_QUIC_PROTOCOL_FAILED`, [CallbackException][android.net.http.CallbackException], and
+ *     other `HttpException`s) are thrown as plain [IOException] (with the original `HttpException`
+ *     as `cause`) rather than subclasses such as `SSLHandshakeException`,
+ *     `SSLPeerUnverifiedException`, `SSLException`, or `ProtocolException`. Cancellations also
+ *     throw a plain [IOException], read/write timeouts throw
+ *     [SocketTimeoutException][java.net.SocketTimeoutException], thread interruptions throw
+ *     [InterruptedIOException][java.io.InterruptedIOException], and interceptor-detected
+ *     protocol/redirect-limit violations throw [ProtocolException][java.net.ProtocolException].
  */
 class HttpEngineInterceptor private constructor(private val onIntercept: OnInterceptCallback?) :
   Interceptor {
@@ -74,13 +171,35 @@ class HttpEngineInterceptor private constructor(private val onIntercept: OnInter
   constructor() : this(onIntercept = null)
 
   /**
-   * Callback invoked on every [okhttp3.Call] intercepted by [HttpEngineInterceptor].
+   * Callback invoked before executing a [Call][okhttp3.Call] intercepted by
+   * [HttpEngineInterceptor].
    *
-   * Register an instance via [Builder.setOnIntercept].
+   * Register an instance via [Builder.setOnIntercept]. Implementations must be thread-safe if the
+   * interceptor is used for concurrent calls.
    */
   fun interface OnInterceptCallback {
     /**
-     * Invoked before executing an intercepted [okhttp3.Call].
+     * Invoked once per [HttpEngineInterceptor.intercept] invocation, before the call is executed
+     * through HttpEngine or passed to the downstream OkHttp chain.
+     *
+     * This callback is not invoked again for internal redirects or authentication challenges
+     * handled by [HttpEngineInterceptor]; however, if an upstream application interceptor retries
+     * by calling [Interceptor.Chain.proceed] again, each resulting `intercept` call invokes this
+     * callback again.
+     *
+     * This method runs synchronously on the thread executing [HttpEngineInterceptor.intercept] and
+     * may be invoked concurrently from multiple threads when calls execute concurrently. It is
+     * invoked even when HttpEngine is unavailable on the device or when unsupported OkHttp features
+     * are detected (in which case `useHttpEngine` / `getUseHttpEngine()` is initially `false` and
+     * `unsupportedReasons` / `getUnsupportedReasons()` contains all detected reasons).
+     *
+     * Any exception thrown by this method aborts interception and propagates directly from
+     * [HttpEngineInterceptor.intercept] without executing the call or invoking downstream
+     * interceptors.
+     *
+     * Implementations **must not** call [Interceptor.Chain.proceed] on `interception.chain`
+     * (`interception.getChain()`) and **must not** retain or mutate `interception` after this
+     * method returns.
      *
      * @param interception details and per-call configuration for the intercepted call
      */
@@ -88,52 +207,84 @@ class HttpEngineInterceptor private constructor(private val onIntercept: OnInter
   }
 
   /**
-   * Information and per-call configuration for a single intercepted [okhttp3.Call], passed to the
-   * callback registered with [Builder.setOnIntercept].
+   * Information and per-call configuration for a single [HttpEngineInterceptor.intercept]
+   * invocation, passed to the callback registered with [Builder.setOnIntercept].
+   *
+   * A fresh `Interception` instance is created for each `intercept` invocation. This class is not
+   * thread-safe, and callers **must not** retain or mutate an `Interception` instance after
+   * [OnInterceptCallback.onIntercept] returns.
    */
   class Interception
   internal constructor(chain: Interceptor.Chain, unsupportedReasons: Set<UnsupportedReason>) {
     /**
-     * The [Interceptor.Chain] for the specific [okhttp3.Call] being intercepted.
+     * The [Interceptor.Chain] for the specific [Call][okhttp3.Call] being intercepted.
      *
-     * Use this to inspect which request this interception applies to and the effective client
-     * options. Callers **must not** call [Interceptor.Chain.proceed] on this object themselves.
+     * Use this to inspect the request and effective client options for this call. Callers **must
+     * not** call [Interceptor.Chain.proceed] on this object themselves.
      */
     val chain: Interceptor.Chain = chain
 
     /**
      * An unmodifiable set of reasons why the interceptor does not support executing this
-     * [okhttp3.Call] via `HttpEngine`, or empty if no unsupported conditions were detected.
+     * [Call][okhttp3.Call] via [HttpEngine][android.net.http.HttpEngine], or empty if no
+     * unsupported conditions were detected.
      *
      * All detectable reasons are collected for every call, including when Android's platform
-     * `android.net.http.HttpEngine` API itself is not available
+     * [HttpEngine][android.net.http.HttpEngine] API itself is not available
      * ([UnsupportedReason.HttpEngineUnavailable]). This reflects the interceptor's initial
-     * assessment and is not affected by modifying [useHttpEngine].
+     * assessment and is not affected by changing whether HttpEngine will be used (`useHttpEngine` /
+     * `setUseHttpEngine(boolean)`).
      *
      * Note that some unsupported OkHttp features cannot currently be detected via
-     * [Interceptor.Chain] and will not appear in this set. Iteration order is unspecified and may
-     * change between versions.
+     * [Interceptor.Chain] and will not appear in this set (see [HttpEngineInterceptor]). Iteration
+     * order is unspecified and may change between versions.
      */
     val unsupportedReasons: Set<UnsupportedReason> = Collections.unmodifiableSet(unsupportedReasons)
 
     /**
-     * Whether HttpEngine will be used for this [okhttp3.Call].
+     * Whether [HttpEngine][android.net.http.HttpEngine] will be used for this [Call][okhttp3.Call].
      *
-     * If `false`, HttpEngine will not be used for this call and this interceptor turns into a
-     * no-op, falling back to standard OkHttp (`chain.proceed(chain.request())`).
+     * If `false`, HttpEngine will not be used for this call and this interceptor acts as a no-op,
+     * falling back to standard OkHttp (`chain.proceed(chain.request())`).
      *
-     * Initially `true` if and only if [unsupportedReasons] is empty.
+     * Initially `true` if and only if `unsupportedReasons` (`getUnsupportedReasons()`) is empty.
      *
-     * Callbacks may change this property to override the interceptor's decision. Overriding it to
-     * `true` when `HttpEngine` is available forces execution through `HttpEngine` even if an
-     * unsupported OkHttp feature is configured (at the caller's own risk). However, setting it to
-     * `true` when `HttpEngine` is not available on the device
-     * ([UnsupportedReason.HttpEngineUnavailable]) causes [HttpEngineInterceptor.intercept] to throw
-     * [UnsupportedOperationException].
+     * Callbacks may change this property (`useHttpEngine = ...` in Kotlin, `setUseHttpEngine(...)`
+     * in Java) before [OnInterceptCallback.onIntercept] returns to override the interceptor's
+     * decision. Overriding it to `true` when HttpEngine is available forces execution through
+     * HttpEngine at the caller's own risk: most unsupported OkHttp options (such as custom DNS,
+     * proxy settings, certificate pinning, HTTP cache, call timeout, or explicit `Accept-Encoding`)
+     * will be silently ignored, and forcing HttpEngine for a duplex request body
+     * ([UnsupportedReason.DuplexRequestBody]) may fail or deadlock because HttpEngine does not
+     * support bidirectional request streaming. Setting it to `true` when HttpEngine is not
+     * available on the device ([UnsupportedReason.HttpEngineUnavailable]) causes
+     * [HttpEngineInterceptor.intercept] to throw
+     * [UnsupportedOperationException][java.lang.UnsupportedOperationException].
+     *
+     * Do not mutate this property after [OnInterceptCallback.onIntercept] returns.
      */
     var useHttpEngine: Boolean = unsupportedReasons.isEmpty()
   }
 
+  /**
+   * Intercepts an OkHttp call and executes it via [HttpEngine][android.net.http.HttpEngine] when
+   * available and supported (or forced via [Builder.setOnIntercept]), or otherwise falls back to
+   * the downstream OkHttp chain via [Interceptor.Chain.proceed].
+   *
+   * Any exception thrown by a callback registered via [Builder.setOnIntercept] propagates directly
+   * without executing the call or invoking downstream interceptors.
+   *
+   * @param chain the OkHttp interceptor chain for the intercepted call
+   * @return the HTTP [Response] from HttpEngine, or from the downstream OkHttp chain on fallback
+   * @throws IOException if the network request fails, times out, is canceled, or if the downstream
+   *   OkHttp chain throws an [IOException] on fallback
+   * @throws java.lang.IllegalStateException if [Config.setContext] has not been called before the
+   *   first call is executed via HttpEngine
+   * @throws java.lang.UnsupportedOperationException if a callback registered via
+   *   [Builder.setOnIntercept] forces HttpEngine execution (`useHttpEngine = true` /
+   *   `setUseHttpEngine(true)`) while HttpEngine is unavailable on the device
+   *   ([UnsupportedReason.HttpEngineUnavailable])
+   */
   @Throws(IOException::class)
   override fun intercept(chain: Interceptor.Chain): Response {
     if (!HttpEngineAvailability.isAvailable()) {
@@ -177,32 +328,42 @@ class HttpEngineInterceptor private constructor(private val onIntercept: OnInter
     return true
   }
 
-  /** A builder for [HttpEngineInterceptor]. */
+  /**
+   * A builder for [HttpEngineInterceptor].
+   *
+   * This builder is not thread-safe. The same builder may be reused to build multiple
+   * [HttpEngineInterceptor] instances; mutating the builder after calling [build] does not affect
+   * previously built interceptors.
+   *
+   * @constructor Creates a new [Builder] with default options.
+   */
   class Builder() {
     private var onIntercept: OnInterceptCallback? = null
 
     /**
-     * Sets a callback to be called on every [okhttp3.Call] intercepted by the built
-     * [HttpEngineInterceptor].
+     * Sets a callback to be invoked on every [HttpEngineInterceptor.intercept] invocation of the
+     * built [HttpEngineInterceptor].
      *
-     * This callback is called once per initial call — it is not called again on retries, redirects,
-     * or authentication challenges. It runs synchronously on the thread executing
-     * [HttpEngineInterceptor.intercept] and may be invoked concurrently from multiple threads when
-     * calls are executed concurrently.
+     * The callback is invoked once per `intercept` invocation—it is not invoked again for internal
+     * redirects or authentication challenges handled by [HttpEngineInterceptor], though an upstream
+     * application interceptor that retries via [Interceptor.Chain.proceed] triggers another
+     * `intercept` invocation and therefore another callback invocation. It runs synchronously on
+     * the calling thread, may be invoked concurrently from multiple threads, and any exception it
+     * throws propagates from [HttpEngineInterceptor.intercept]. See
+     * [OnInterceptCallback.onIntercept] for the full contract.
      *
-     * If `HttpEngine` is not available on the device, or if the call uses an unsupported OkHttp
-     * feature, the callback is still invoked with [Interception.useHttpEngine] initially set to
-     * `false` and [Interception.unsupportedReasons] populated with all detected reasons.
+     * If HttpEngine is not available on the device, or if the call uses an unsupported OkHttp
+     * feature, the callback is still invoked with `useHttpEngine` (`getUseHttpEngine()`) initially
+     * set to `false` and `unsupportedReasons` (`getUnsupportedReasons()`) populated with all
+     * detected reasons.
      *
      * Calling this method multiple times replaces any previously registered callback. Passing
      * `null` clears any previously registered callback.
      *
      * During early experimentation and local debugging, consider passing
      * [InterceptionLogger.logToLogcat] (`InterceptionLogger::logToLogcat`) to log whether each
-     * request uses `HttpEngine` or falls back to OkHttp. **Do not use `InterceptionLogger` in
+     * request uses HttpEngine or falls back to OkHttp. **Do not use [InterceptionLogger] in
      * production** as it spams full URLs to logcat.
-     *
-     * Exceptions thrown from the callback are propagated from [HttpEngineInterceptor.intercept].
      *
      * @param onIntercept callback invoked before executing each intercepted call, or `null` to
      *   clear any previously registered callback
@@ -212,7 +373,13 @@ class HttpEngineInterceptor private constructor(private val onIntercept: OnInter
       this.onIntercept = onIntercept
     }
 
-    /** Builds the interceptor. The same builder can be used to build multiple interceptors. */
+    /**
+     * Builds a new [HttpEngineInterceptor] with a snapshot of this builder's current configuration.
+     *
+     * Subsequent modifications to this builder do not affect already-built interceptors.
+     *
+     * @return a new [HttpEngineInterceptor] instance
+     */
     fun build(): HttpEngineInterceptor = HttpEngineInterceptor(onIntercept)
   }
 }
