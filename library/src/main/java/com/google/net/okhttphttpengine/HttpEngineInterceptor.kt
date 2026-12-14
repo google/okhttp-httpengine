@@ -68,11 +68,10 @@ import okhttp3.Response
  *    [Authenticator] requires non-null route information or IP affinity can force fallback to
  *    standard OkHttp via [Builder.setOnIntercept].
  */
-class HttpEngineInterceptor internal constructor(builder: Builder) : Interceptor {
-  private val onIntercept: OnInterceptCallback? = builder.onIntercept
-
+class HttpEngineInterceptor private constructor(private val onIntercept: OnInterceptCallback?) :
+  Interceptor {
   /** Creates an [HttpEngineInterceptor] with default options. */
-  constructor() : this(Builder())
+  constructor() : this(onIntercept = null)
 
   /**
    * Callback invoked on every [okhttp3.Call] intercepted by [HttpEngineInterceptor].
@@ -179,8 +178,7 @@ class HttpEngineInterceptor internal constructor(builder: Builder) : Interceptor
 
   /** A builder for [HttpEngineInterceptor]. */
   class Builder() {
-    internal var onIntercept: OnInterceptCallback? = null
-      private set
+    private var onIntercept: OnInterceptCallback? = null
 
     /**
      * Sets a callback to be called on every [okhttp3.Call] intercepted by the built
@@ -214,7 +212,7 @@ class HttpEngineInterceptor internal constructor(builder: Builder) : Interceptor
     }
 
     /** Builds the interceptor. The same builder can be used to build multiple interceptors. */
-    fun build(): HttpEngineInterceptor = HttpEngineInterceptor(this)
+    fun build(): HttpEngineInterceptor = HttpEngineInterceptor(onIntercept)
   }
 }
 
