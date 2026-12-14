@@ -94,7 +94,7 @@ internal class RequestRunner(
             // HttpEngine request.
             return Pair(event.info, RedirectBodySource)
           }
-          is Event.Failed -> throw IOException(event.exception)
+          is Event.Failed -> throw HttpExceptionMapper.toOkHttpIOException(event.exception)
           is Event.Canceled -> throw IOException("The request was canceled!")
           else -> error("Unexpected event before response headers: $event")
         }
@@ -234,7 +234,7 @@ internal class RequestRunner(
         while (true) {
           val event = eventQueue.pollWithTimeout(readTimeoutMillis)
           when (event) {
-            is Event.Failed -> throw IOException(event.exception)
+            is Event.Failed -> throw HttpExceptionMapper.toOkHttpIOException(event.exception)
             is Event.Succeeded -> return false
             is Event.Canceled -> throw IOException("The request was canceled!")
             is Event.ReadCompleted -> {

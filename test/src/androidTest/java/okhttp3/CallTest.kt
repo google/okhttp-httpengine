@@ -26,6 +26,7 @@ import com.google.net.okhttphttpengine.RequiresHttpEngineRule
 import com.google.net.okhttphttpengine.TestUtils
 import java.io.FileNotFoundException
 import java.io.IOException
+import java.net.ConnectException
 import java.net.CookieManager
 import java.net.CookiePolicy
 import java.net.HttpCookie
@@ -1630,7 +1631,7 @@ abstract class CallTest {
   @Test
   fun connectFails() {
     server.close()
-    executeSynchronously("/").assertFailure(IOException::class.java)
+    executeSynchronously("/").assertFailure(ConnectException::class.java)
   }
 
   @Test

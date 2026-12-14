@@ -16,7 +16,9 @@
 
 package com.google.net.okhttphttpengine
 
+import android.net.http.NetworkException
 import android.os.Build
+import androidx.annotation.RequiresExtension
 import androidx.test.platform.app.InstrumentationRegistry
 import com.google.common.truth.Truth.assertThat
 import java.io.BufferedInputStream
@@ -27,9 +29,14 @@ import java.io.DataOutputStream
 import java.io.FileNotFoundException
 import java.io.IOException
 import java.io.InterruptedIOException
+import java.net.ConnectException
 import java.net.InetAddress
+import java.net.NoRouteToHostException
 import java.net.ProtocolException
+import java.net.ServerSocket
+import java.net.SocketException
 import java.net.SocketTimeoutException
+import java.net.UnknownHostException
 import java.nio.charset.StandardCharsets.US_ASCII
 import java.nio.charset.StandardCharsets.UTF_8
 import java.security.KeyFactory
@@ -44,6 +51,7 @@ import java.util.concurrent.TimeUnit.SECONDS
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
+import javax.net.ssl.SSLHandshakeException
 import javax.net.ssl.SSLServerSocket
 import javax.net.ssl.SSLSocket
 import okhttp3.Authenticator
@@ -1861,6 +1869,210 @@ class HttpEngineInterceptorEndToEndTest(private val transportMode: TransportMode
     assertThat(server.requestCount).isEqualTo(1)
   }
 
+  @Test
+  fun testErrorMapping_hostnameNotResolved_throwsUnknownHostException() {
+    val client = OkHttpClient.Builder().addInterceptor(underTest).build()
+    val request = Request.Builder().url("http://nonexistent.invalid/").build()
+
+    val thrown =
+      assertThrows(UnknownHostException::class.java) { client.newCall(request).execute() }
+
+    if (transportMode.usesHttpEngine) {
+      HttpEngineErrorAssertions.assertHostnameNotResolvedCause(thrown)
+    }
+  }
+
+  @Test
+  fun testErrorMapping_connectionRefused_throwsConnectException() {
+    val unusedPort = ServerSocket(0, 1, IPV4_LOOPBACK).use { it.localPort }
+    val client = OkHttpClient.Builder().addInterceptor(underTest).build()
+    val request = Request.Builder().url("http://127.0.0.1:$unusedPort/").build()
+
+    val thrown = assertThrows(ConnectException::class.java) { client.newCall(request).execute() }
+
+    if (transportMode.usesHttpEngine) {
+      HttpEngineErrorAssertions.assertConnectionRefusedCause(thrown)
+    }
+  }
+
+  @Test
+  fun testErrorMapping_connectionResetBeforeHeaders_throwsSocketException() {
+    ServerSocket(0, 16, IPV4_LOOPBACK).use { serverSocket ->
+      val serverThread =
+        Thread {
+            // Loop to handle any automatic connection retries with TCP RST as well.
+            while (!serverSocket.isClosed) {
+              try {
+                serverSocket.accept().use { socket ->
+                  socket.soTimeout = SECONDS.toMillis(5).toInt()
+                  socket.setSoLinger(true, 0)
+                  // Wait for the client to send the request before sending TCP RST.
+                  socket.getInputStream().read()
+                }
+              } catch (_: IOException) {}
+            }
+          }
+          .apply { start() }
+
+      try {
+        val client = OkHttpClient.Builder().addInterceptor(underTest).build()
+        val request = Request.Builder().url("http://127.0.0.1:${serverSocket.localPort}/").build()
+
+        val thrown = assertThrows(SocketException::class.java) { client.newCall(request).execute() }
+
+        assertThat(thrown.javaClass).isEqualTo(SocketException::class.java)
+        if (transportMode.usesHttpEngine) {
+          HttpEngineErrorAssertions.assertConnectionResetCause(thrown)
+        }
+      } finally {
+        serverSocket.close()
+        serverThread.join(SECONDS.toMillis(5))
+      }
+    }
+  }
+
+  @Test
+  fun testErrorMapping_connectionResetDuringResponseBody_throwsSocketException() {
+    ServerSocket(0, 1, IPV4_LOOPBACK).use { serverSocket ->
+      val headersReceived = CountDownLatch(1)
+      val serverThread =
+        Thread {
+            try {
+              serverSocket.accept().use { socket ->
+                socket.soTimeout = SECONDS.toMillis(5).toInt()
+                socket.setSoLinger(true, 0)
+                val input = socket.getInputStream()
+                val headerEnd = "\r\n\r\n"
+                var matched = 0
+                while (matched < headerEnd.length) {
+                  val b = input.read()
+                  if (b == -1) return@use
+                  matched =
+                    when (b) {
+                      headerEnd[matched].code -> matched + 1
+                      headerEnd[0].code -> 1
+                      else -> 0
+                    }
+                }
+                val output = socket.getOutputStream()
+                output.write(
+                  "HTTP/1.1 200 OK\r\nContent-Length: 100000\r\n\r\nhello".toByteArray(US_ASCII)
+                )
+                output.flush()
+                headersReceived.await(5, SECONDS)
+              }
+            } catch (_: IOException) {} catch (_: InterruptedException) {}
+          }
+          .apply { start() }
+
+      try {
+        val client = OkHttpClient.Builder().addInterceptor(underTest).build()
+        val request = Request.Builder().url("http://127.0.0.1:${serverSocket.localPort}/").build()
+
+        client.newCall(request).execute().use { response ->
+          assertThat(response.code).isEqualTo(200)
+          headersReceived.countDown()
+          val thrown = assertThrows(SocketException::class.java) { response.body.string() }
+          assertThat(thrown.javaClass).isEqualTo(SocketException::class.java)
+          if (transportMode.usesHttpEngine) {
+            HttpEngineErrorAssertions.assertConnectionResetCause(thrown)
+          }
+        }
+      } finally {
+        headersReceived.countDown()
+        serverSocket.close()
+        serverThread.join(SECONDS.toMillis(5))
+      }
+    }
+  }
+
+  @Test
+  fun testErrorMapping_addressUnreachable_throwsSocketException() {
+    val client = OkHttpClient.Builder().addInterceptor(underTest).build()
+    // 240.0.0.0/4 is reserved (RFC 1112) and unroutable in the test environment.
+    val request = Request.Builder().url("http://240.0.0.1:80/").build()
+
+    val thrown = assertThrows(SocketException::class.java) { client.newCall(request).execute() }
+
+    if (transportMode.usesHttpEngine) {
+      assertThat(thrown).isInstanceOf(NoRouteToHostException::class.java)
+      HttpEngineErrorAssertions.assertAddressUnreachableCause(thrown)
+    }
+  }
+
+  @Test
+  fun testErrorMapping_untrustedTlsCertificate_preservesNetworkExceptionCauseOnHttpEngine() {
+    val untrustedCert =
+      HeldCertificate.Builder()
+        .commonName("localhost")
+        .addSubjectAlternativeName("localhost")
+        .build()
+    val untrustedServerCerts =
+      HandshakeCertificates.Builder().heldCertificate(untrustedCert).build()
+    server.useHttps(untrustedServerCerts.sslSocketFactory(), tunnelProxy = false)
+    server.enqueue(MockResponse().setBody("unreachable"))
+
+    val client = OkHttpClient.Builder().addInterceptor(underTest).build()
+    val request = Request.Builder().url(server.url("/tls-untrusted")).build()
+
+    val thrown = assertThrows(IOException::class.java) { client.newCall(request).execute() }
+
+    if (transportMode.usesHttpEngine) {
+      assertThat(thrown.javaClass).isEqualTo(IOException::class.java)
+      HttpEngineErrorAssertions.assertOtherErrorCause(thrown)
+      assertThat(thrown).hasMessageThat().contains("ERR_CERT_AUTHORITY_INVALID")
+    } else {
+      assertThat(thrown).isInstanceOf(SSLHandshakeException::class.java)
+    }
+  }
+
+  @Test
+  fun testErrorMapping_malformedStatusLine_preservesNetworkExceptionCauseOnHttpEngine() {
+    server.enqueue(MockResponse().setStatus("HTP/1.1 200 OK"))
+
+    val client = OkHttpClient.Builder().addInterceptor(underTest).build()
+    val request = Request.Builder().url(server.url("/malformed")).build()
+
+    val thrown = assertThrows(IOException::class.java) { client.newCall(request).execute() }
+
+    if (transportMode.usesHttpEngine) {
+      assertThat(thrown.javaClass).isEqualTo(IOException::class.java)
+      HttpEngineErrorAssertions.assertOtherErrorCause(thrown)
+      assertThat(thrown).hasMessageThat().contains("ERR_INVALID_HTTP_RESPONSE")
+    } else {
+      assertThat(thrown).isInstanceOf(ProtocolException::class.java)
+    }
+  }
+
+  // Isolated in an @RequiresExtension helper so HttpEngineInterceptorEndToEndTest does not load
+  // android.net.http.NetworkException on pre-API 34 devices running in fallback mode.
+  @RequiresExtension(extension = Build.VERSION_CODES.S, version = 7)
+  private object HttpEngineErrorAssertions {
+    fun assertHostnameNotResolvedCause(thrown: IOException) =
+      assertNetworkExceptionCause(thrown, NetworkException.ERROR_HOSTNAME_NOT_RESOLVED)
+
+    fun assertConnectionRefusedCause(thrown: IOException) =
+      assertNetworkExceptionCause(thrown, NetworkException.ERROR_CONNECTION_REFUSED)
+
+    fun assertConnectionResetCause(thrown: IOException) =
+      assertNetworkExceptionCause(thrown, NetworkException.ERROR_CONNECTION_RESET)
+
+    fun assertAddressUnreachableCause(thrown: IOException) =
+      assertNetworkExceptionCause(thrown, NetworkException.ERROR_ADDRESS_UNREACHABLE)
+
+    fun assertOtherErrorCause(thrown: IOException) =
+      assertNetworkExceptionCause(thrown, NetworkException.ERROR_OTHER)
+
+    private fun assertNetworkExceptionCause(thrown: IOException, expectedErrorCode: Int) {
+      val cause = thrown.cause
+      assertThat(cause).isInstanceOf(NetworkException::class.java)
+      val networkException = cause as NetworkException
+      assertThat(networkException.errorCode).isEqualTo(expectedErrorCode)
+      assertThat(thrown).hasMessageThat().isEqualTo(networkException.message)
+      assertThat(thrown).hasMessageThat().doesNotContain(networkException.javaClass.name)
+    }
+  }
+
   private fun createLocalhostHandshakeCertificates(): HandshakeCertificates {
     val context = InstrumentationRegistry.getInstrumentation().context
     val certificate =
@@ -2077,6 +2289,7 @@ class HttpEngineInterceptorEndToEndTest(private val transportMode: TransportMode
     @JvmStatic
     fun parameters(): List<TransportMode> = TransportMode.forCurrentDevice()
 
+    private val IPV4_LOOPBACK: InetAddress = InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1))
     private val UTF_8_TEXT = "text/plain; charset=UTF-8".toMediaType()
     private val HTTP2_CLIENT_PREFACE = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".toByteArray(US_ASCII)
     private const val HTTP2_FRAME_HEADER_SIZE = 9

@@ -172,8 +172,21 @@ limitations and features that are not provided by the bridge:
     lenient and will silently drop headers/fall back to default values where
     OkHttp might throw an exception (for example, parsing status codes). This
     shouldn't be a concern for typical usage patterns.
--   Generally, while errors convey the same message across plain OkHttp and this
-    library, the error message details differ.
+-   Error messages differ from standard OkHttp. `HttpEngine` failures with
+    unambiguous `android.net.http.NetworkException` error codes are mapped to
+    standard `IOException` subclasses (`UnknownHostException`,
+    `ConnectException`, `SocketTimeoutException`, `SocketException`, and
+    `NoRouteToHostException`), preserving the original `HttpException` as
+    `cause` and its message. Because Android's public `NetworkException` API
+    does not expose internal error codes and collapses other failures into
+    `ERROR_OTHER` (including TLS/SSL certificate, hostname, and handshake
+    errors, malformed HTTP responses, truncated bodies, and content decoding
+    errors), those failures — along with `ERROR_INTERNET_DISCONNECTED`,
+    `ERROR_NETWORK_CHANGED`, `ERROR_CONNECTION_CLOSED`,
+    `ERROR_QUIC_PROTOCOL_FAILED`, and `CallbackException` — are surfaced as
+    plain `IOException` (with the original `HttpException` as `cause`) rather
+    than more specific subclasses such as `SSLHandshakeException`,
+    `SSLPeerUnverifiedException`, `SSLException`, or `ProtocolException`.
 -   When sending a `RequestBody` with null
     [contentType](https://square.github.io/okhttp/3.x/okhttp/okhttp3/RequestBody.html#contentType--)
     and not zero
