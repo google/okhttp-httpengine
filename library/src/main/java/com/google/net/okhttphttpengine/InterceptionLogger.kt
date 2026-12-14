@@ -71,6 +71,7 @@ object InterceptionLogger {
     )
   }
 
+  @JvmSynthetic
   @VisibleForTesting
   internal fun logToLogcat(
     interception: HttpEngineInterceptor.Interception,

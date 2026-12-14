@@ -155,6 +155,7 @@ class HttpEngineInterceptor private constructor(private val onIntercept: OnInter
     }
   }
 
+  @JvmSynthetic
   @VisibleForTesting
   internal fun shouldUseHttpEngine(
     chain: Interceptor.Chain,

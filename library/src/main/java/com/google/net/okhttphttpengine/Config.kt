@@ -37,11 +37,13 @@ object Config {
     this.applicationContext = applicationContext.applicationContext ?: applicationContext
   }
 
+  @JvmSynthetic
   internal fun getContext(): Context =
     checkNotNull(applicationContext) {
       "Context has not been set. Call Config.setContext() before making requests."
     }
 
+  @JvmSynthetic
   internal fun replaceContextForTesting(applicationContext: Context?): Context? {
     val previous = this.applicationContext
     this.applicationContext = applicationContext
