@@ -21,6 +21,7 @@ import android.os.Build
 import androidx.annotation.RequiresExtension
 import androidx.test.platform.app.InstrumentationRegistry
 import com.google.common.truth.Truth.assertThat
+import com.google.common.truth.Truth.assertWithMessage
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.io.Closeable
@@ -2070,6 +2071,225 @@ class HttpEngineInterceptorEndToEndTest(private val transportMode: TransportMode
       assertThat(networkException.errorCode).isEqualTo(expectedErrorCode)
       assertThat(thrown).hasMessageThat().isEqualTo(networkException.message)
       assertThat(thrown).hasMessageThat().doesNotContain(networkException.javaClass.name)
+    }
+  }
+
+  @Test
+  fun testBodylessResponses_withoutContentLength_reportZeroContentLength_http1() {
+    assertBodylessResponsesWithoutContentLength(http2 = false)
+  }
+
+  @Test
+  fun testBodylessResponses_withoutContentLength_reportZeroContentLength_http2() {
+    enableProtocol(Protocol.HTTP_2)
+    assertBodylessResponsesWithoutContentLength(http2 = true)
+  }
+
+  private fun assertBodylessResponsesWithoutContentLength(http2: Boolean) {
+    val client = OkHttpClient.Builder().addInterceptor(underTest).build()
+    val expectedProtocol = if (http2) Protocol.HTTP_2 else Protocol.HTTP_1_1
+
+    // 204 and 304 without Content-Length (and with invalid Content-Length) report 0L.
+    for (statusCode in listOf(204, 304)) {
+      server.enqueue(MockResponse().setResponseCode(statusCode).clearHeaders())
+      client
+        .newCall(Request.Builder().url(server.url("/$statusCode-no-cl")).build())
+        .execute()
+        .use { response ->
+          assertWithMessage("statusCode=%s", statusCode)
+            .that(response.protocol)
+            .isEqualTo(expectedProtocol)
+          assertWithMessage("statusCode=%s", statusCode).that(response.code).isEqualTo(statusCode)
+          assertWithMessage("statusCode=%s", statusCode)
+            .that(response.header("Content-Length"))
+            .isNull()
+          assertWithMessage("statusCode=%s", statusCode)
+            .that(response.body.contentLength())
+            .isEqualTo(0L)
+          assertWithMessage("statusCode=%s", statusCode).that(response.body.string()).isEmpty()
+        }
+
+      server.enqueue(
+        MockResponse()
+          .setResponseCode(statusCode)
+          .clearHeaders()
+          .addHeader("Content-Length", "invalid")
+      )
+      client
+        .newCall(Request.Builder().url(server.url("/$statusCode-invalid-cl")).build())
+        .execute()
+        .use { response ->
+          assertWithMessage("statusCode=%s", statusCode)
+            .that(response.protocol)
+            .isEqualTo(expectedProtocol)
+          assertWithMessage("statusCode=%s", statusCode).that(response.code).isEqualTo(statusCode)
+          assertWithMessage("statusCode=%s", statusCode)
+            .that(response.body.contentLength())
+            .isEqualTo(0L)
+          assertWithMessage("statusCode=%s", statusCode).that(response.body.string()).isEmpty()
+        }
+    }
+
+    // HEAD without Content-Length reports 0L.
+    server.enqueue(MockResponse().setResponseCode(200).clearHeaders())
+    client.newCall(Request.Builder().head().url(server.url("/head-no-cl")).build()).execute().use {
+      response ->
+      assertThat(response.protocol).isEqualTo(expectedProtocol)
+      assertThat(response.code).isEqualTo(200)
+      assertThat(response.header("Content-Length")).isNull()
+      assertThat(response.body.contentLength()).isEqualTo(0L)
+      assertThat(response.body.string()).isEmpty()
+    }
+  }
+
+  @Test
+  fun testBodylessResponses_withContentLength_matchOkHttpSemantics_http1() {
+    assertBodylessResponsesWithContentLength(http2 = false)
+  }
+
+  @Test
+  fun testBodylessResponses_withContentLength_matchOkHttpSemantics_http2() {
+    enableProtocol(Protocol.HTTP_2)
+    assertBodylessResponsesWithContentLength(http2 = true)
+  }
+
+  private fun assertBodylessResponsesWithContentLength(http2: Boolean) {
+    val client = OkHttpClient.Builder().addInterceptor(underTest).build()
+    val expectedProtocol = if (http2) Protocol.HTTP_2 else Protocol.HTTP_1_1
+
+    // 204 and 205 with Content-Length: 0 succeed and report 0L.
+    for (statusCode in listOf(204, 205)) {
+      server.enqueue(
+        MockResponse().setResponseCode(statusCode).clearHeaders().addHeader("Content-Length", "0")
+      )
+      client
+        .newCall(Request.Builder().url(server.url("/$statusCode-cl-0")).build())
+        .execute()
+        .use { response ->
+          assertWithMessage("statusCode=%s", statusCode)
+            .that(response.protocol)
+            .isEqualTo(expectedProtocol)
+          assertWithMessage("statusCode=%s", statusCode).that(response.code).isEqualTo(statusCode)
+          assertWithMessage("statusCode=%s", statusCode)
+            .that(response.header("Content-Length"))
+            .isEqualTo("0")
+          assertWithMessage("statusCode=%s", statusCode)
+            .that(response.body.contentLength())
+            .isEqualTo(0L)
+          assertWithMessage("statusCode=%s", statusCode).that(response.body.string()).isEmpty()
+        }
+    }
+
+    // 204 and 205 with Content-Length > 0 throw ProtocolException.
+    for (statusCode in listOf(204, 205)) {
+      server.enqueue(
+        MockResponse()
+          .setResponseCode(statusCode)
+          .clearHeaders()
+          .addHeader("Content-Length", "100")
+          .setSocketPolicy(SocketPolicy.DISCONNECT_AT_END)
+      )
+      val thrown =
+        assertThrows(ProtocolException::class.java) {
+          client.newCall(Request.Builder().url(server.url("/$statusCode-cl-100")).build()).execute()
+        }
+      assertWithMessage("statusCode=%s", statusCode)
+        .that(thrown)
+        .hasMessageThat()
+        .isEqualTo("HTTP $statusCode had non-zero Content-Length: 100")
+    }
+
+    // 205 without Content-Length reports -1L (OkHttp frames 205 normally).
+    server.enqueue(
+      MockResponse()
+        .setResponseCode(205)
+        .clearHeaders()
+        .setSocketPolicy(SocketPolicy.DISCONNECT_AT_END)
+    )
+    client.newCall(Request.Builder().url(server.url("/205-no-cl")).build()).execute().use { response
+      ->
+      assertThat(response.protocol).isEqualTo(expectedProtocol)
+      assertThat(response.code).isEqualTo(205)
+      assertThat(response.body.contentLength()).isEqualTo(-1L)
+      assertThat(response.body.string()).isEmpty()
+    }
+
+    // 304 with Content-Length: 0 reports 0L.
+    server.enqueue(
+      MockResponse().setResponseCode(304).clearHeaders().addHeader("Content-Length", "0")
+    )
+    client.newCall(Request.Builder().url(server.url("/304-cl-0")).build()).execute().use { response
+      ->
+      assertThat(response.protocol).isEqualTo(expectedProtocol)
+      assertThat(response.code).isEqualTo(304)
+      assertThat(response.header("Content-Length")).isEqualTo("0")
+      assertThat(response.body.contentLength()).isEqualTo(0L)
+      assertThat(response.body.string()).isEmpty()
+    }
+
+    // 304 with Content-Length: 100 preserves contentLength() == 100L (matching OkHttp's
+    // promisesBody() / reportedContentLength()). On HTTP/1.1, standard OkHttp attempts to read
+    // 100 bytes from the socket, so only assert an empty body on HTTP/2 or HttpEngine.
+    server.enqueue(
+      MockResponse()
+        .setResponseCode(304)
+        .clearHeaders()
+        .addHeader("Content-Length", "100")
+        .setSocketPolicy(SocketPolicy.DISCONNECT_AT_END)
+    )
+    client.newCall(Request.Builder().url(server.url("/304-cl-100")).build()).execute().use {
+      response ->
+      assertThat(response.protocol).isEqualTo(expectedProtocol)
+      assertThat(response.code).isEqualTo(304)
+      assertThat(response.header("Content-Length")).isEqualTo("100")
+      assertThat(response.body.contentLength()).isEqualTo(100L)
+      if (http2 || transportMode.usesHttpEngine) {
+        assertThat(response.body.string()).isEmpty()
+      }
+    }
+
+    // HEAD with Content-Length: 100 always reports body.contentLength() == 0L (preserving the
+    // Content-Length header and not throwing ProtocolException on 204/205).
+    for (statusCode in listOf(200, 204, 205, 304)) {
+      server.enqueue(
+        MockResponse().setResponseCode(statusCode).clearHeaders().addHeader("Content-Length", "100")
+      )
+      client
+        .newCall(Request.Builder().head().url(server.url("/head-$statusCode-cl-100")).build())
+        .execute()
+        .use { response ->
+          assertWithMessage("statusCode=%s", statusCode)
+            .that(response.protocol)
+            .isEqualTo(expectedProtocol)
+          assertWithMessage("statusCode=%s", statusCode).that(response.code).isEqualTo(statusCode)
+          assertWithMessage("statusCode=%s", statusCode)
+            .that(response.header("Content-Length"))
+            .isEqualTo("100")
+          assertWithMessage("statusCode=%s", statusCode)
+            .that(response.body.contentLength())
+            .isEqualTo(0L)
+          assertWithMessage("statusCode=%s", statusCode).that(response.body.string()).isEmpty()
+        }
+    }
+  }
+
+  @Test
+  fun testChunkedResponse_withConflictingContentLength_reportsUnknownContentLength_http1() {
+    server.enqueue(
+      MockResponse()
+        .setResponseCode(200)
+        .clearHeaders()
+        .setChunkedBody("hello", 5)
+        .addHeader("Content-Length", "100")
+    )
+
+    val client = OkHttpClient.Builder().addInterceptor(underTest).build()
+    client.newCall(Request.Builder().url(server.url("/chunked-with-cl")).build()).execute().use {
+      response ->
+      assertThat(response.protocol).isEqualTo(Protocol.HTTP_1_1)
+      assertThat(response.code).isEqualTo(200)
+      assertThat(response.body.contentLength()).isEqualTo(-1L)
+      assertThat(response.body.string()).isEqualTo("hello")
     }
   }
 

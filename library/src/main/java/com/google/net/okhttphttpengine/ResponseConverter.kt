@@ -38,6 +38,13 @@ internal object ResponseConverter {
   private const val CONTENT_LENGTH_HEADER_NAME = "Content-Length"
   private const val CONTENT_TYPE_HEADER_NAME = "Content-Type"
   private const val CONTENT_ENCODING_HEADER_NAME = "Content-Encoding"
+  private const val TRANSFER_ENCODING_HEADER_NAME = "Transfer-Encoding"
+
+  private const val HTTP_CONTINUE = 100
+  private const val HTTP_OK = 200
+  private const val HTTP_NO_CONTENT = 204
+  private const val HTTP_RESET_CONTENT = 205
+  private const val HTTP_NOT_MODIFIED = 304
 
   // https://source.chromium.org/search?q=symbol:FilterSourceStream::ParseEncodingType%20f:cc
   private val ENCODINGS_HANDLED_BY_HTTP_ENGINE = setOf("br", "deflate", "gzip", "x-gzip")
@@ -85,17 +92,24 @@ internal object ResponseConverter {
         null
       }
 
+    val protocol = convertProtocol(responseInfo.negotiatedProtocol)
+    val isChunked =
+      (protocol == Protocol.HTTP_1_0 || protocol == Protocol.HTTP_1_1) &&
+        getLastHeaderValue(TRANSFER_ENCODING_HEADER_NAME, responseInfo)
+          .equals("chunked", ignoreCase = true)
+
     responseBuilder
       .request(request)
       .code(responseInfo.httpStatusCode)
       .message(responseInfo.httpStatusText)
-      .protocol(convertProtocol(responseInfo.negotiatedProtocol))
+      .protocol(protocol)
       .body(
         createResponseBody(
           request,
           responseInfo.httpStatusCode,
           contentType,
           contentLengthString,
+          isChunked,
           bodySource,
         )
       )
@@ -125,25 +139,69 @@ internal object ResponseConverter {
     httpStatusCode: Int,
     contentType: String?,
     contentLengthString: String?,
+    isChunked: Boolean,
     bodySource: Source,
   ): ResponseBody {
-    // Ignore content-length header for HEAD requests (consistency with OkHttp)
-    val contentLength: Long =
-      if (request.method == "HEAD") {
-        0
-      } else {
-        // TODO: add logging on NumberFormatException
-        contentLengthString?.toLongOrNull() ?: -1
-      }
+    val contentLength =
+      reportedContentLength(request, httpStatusCode, contentLengthString, isChunked)
 
     // Check for absence of body in No Content / Reset Content responses (OkHttp consistency)
-    if ((httpStatusCode == 204 || httpStatusCode == 205) && contentLength > 0) {
-      throw ProtocolException(
-        "HTTP $httpStatusCode had non-zero Content-Length: $contentLengthString"
-      )
+    if (
+      (httpStatusCode == HTTP_NO_CONTENT || httpStatusCode == HTTP_RESET_CONTENT) &&
+        contentLength > 0
+    ) {
+      val exception =
+        ProtocolException("HTTP $httpStatusCode had non-zero Content-Length: $contentLength")
+      try {
+        bodySource.close()
+      } catch (suppressed: Throwable) {
+        exception.addSuppressed(suppressed)
+      }
+      throw exception
     }
 
     return bodySource.buffer().asResponseBody(contentType?.toMediaTypeOrNull(), contentLength)
+  }
+
+  /**
+   * Computes [ResponseBody.contentLength] matching OkHttp's `ExchangeCodec.reportedContentLength`
+   * and `Response.promisesBody` semantics:
+   * - `HEAD` responses never promise a body and always report `0L`, ignoring `Content-Length`.
+   * - `1xx`, `204`, and `304` responses report `0L` unless a parseable `Content-Length` header
+   *   (other than `-1`) or HTTP/1.x `Transfer-Encoding: chunked` header is present, in which case
+   *   the framing header is honored (e.g., `304` with `Content-Length` reporting the selected
+   *   representation's length, or `204` with a positive `Content-Length` subsequently rejected with
+   *   `ProtocolException`).
+   * - Non-`HEAD` HTTP/1.x responses with `Transfer-Encoding: chunked` report `-1L`, overriding any
+   *   conflicting `Content-Length` header (RFC 9112 §6.3).
+   * - All other responses (including `205 Reset Content`, which OkHttp frames normally) report the
+   *   parsed `Content-Length` header value, or `-1L` if absent or unparseable.
+   */
+  private fun reportedContentLength(
+    request: Request,
+    httpStatusCode: Int,
+    contentLengthString: String?,
+    isChunked: Boolean,
+  ): Long {
+    // HEAD requests never yield a body regardless of the response headers (consistency with
+    // OkHttp's Response.promisesBody()).
+    if (request.method == "HEAD") {
+      return 0L
+    }
+
+    // TODO: add logging on NumberFormatException
+    val headerContentLength: Long = contentLengthString?.toLongOrNull() ?: -1L
+    val isBodylessStatusCode =
+      httpStatusCode in HTTP_CONTINUE until HTTP_OK ||
+        httpStatusCode == HTTP_NO_CONTENT ||
+        httpStatusCode == HTTP_NOT_MODIFIED
+    val promisesBody = !isBodylessStatusCode || headerContentLength != -1L || isChunked
+
+    return when {
+      !promisesBody -> 0L
+      isChunked -> -1L
+      else -> headerContentLength
+    }
   }
 
   /** Converts HttpEngine's negotiated protocol string to OkHttp's [Protocol]. */

@@ -21,13 +21,16 @@ import android.net.http.UrlResponseInfo
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.google.common.truth.Truth.assertThat
 import com.google.common.truth.Truth.assertWithMessage
+import java.net.ProtocolException
 import java.nio.charset.StandardCharsets.UTF_8
 import java.util.AbstractMap
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Protocol
 import okhttp3.Request
 import okio.Buffer
+import okio.ForwardingSource
 import okio.Source
+import org.junit.Assert.assertThrows
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -183,6 +186,279 @@ class ResponseConverterTest {
       assertConvertedProtocol(negotiatedProtocol, Protocol.HTTP_1_1)
     }
   }
+
+  @Test
+  fun testBodylessStatus_204WithoutContentLength_reportsZeroContentLength() {
+    for (negotiatedProtocol in listOf("http/1.1", "h2")) {
+      val responseInfo =
+        createResponseInfo(statusCode = 204, negotiatedProtocol = negotiatedProtocol) { headers ->
+          headers.remove("content-length")
+        }
+
+      ResponseConverter.toResponse(GOOGLE_COM_REQUEST, responseInfo, Buffer()).use { response ->
+        assertWithMessage("negotiatedProtocol=%s", negotiatedProtocol)
+          .that(response.body.contentLength())
+          .isEqualTo(0L)
+        assertThat(response.header("Content-Length")).isNull()
+        assertThat(response.body.string()).isEmpty()
+      }
+    }
+  }
+
+  @Test
+  fun testBodylessStatus_304WithoutContentLength_reportsZeroContentLength() {
+    for (negotiatedProtocol in listOf("http/1.1", "h2")) {
+      val responseInfo =
+        createResponseInfo(statusCode = 304, negotiatedProtocol = negotiatedProtocol) { headers ->
+          headers.remove("content-length")
+        }
+
+      ResponseConverter.toResponse(GOOGLE_COM_REQUEST, responseInfo, Buffer()).use { response ->
+        assertWithMessage("negotiatedProtocol=%s", negotiatedProtocol)
+          .that(response.body.contentLength())
+          .isEqualTo(0L)
+        assertThat(response.header("Content-Length")).isNull()
+        assertThat(response.body.string()).isEmpty()
+      }
+    }
+  }
+
+  @Test
+  fun testBodylessStatus_1xxWithoutContentLength_reportsZeroContentLength() {
+    for (statusCode in listOf(100, 101, 102, 103, 199)) {
+      val responseInfo =
+        createResponseInfo(statusCode = statusCode, negotiatedProtocol = "http/1.1") { headers ->
+          headers.remove("content-length")
+        }
+
+      ResponseConverter.toResponse(GOOGLE_COM_REQUEST, responseInfo, Buffer()).use { response ->
+        assertWithMessage("statusCode=%s", statusCode)
+          .that(response.body.contentLength())
+          .isEqualTo(0L)
+      }
+    }
+  }
+
+  @Test
+  fun testBodylessStatus_invalidOrNegativeOneContentLength_reportsZeroContentLength() {
+    for (statusCode in listOf(101, 204, 304)) {
+      for (contentLengthValue in listOf("abc", "-1")) {
+        val responseInfo =
+          createResponseInfo(statusCode = statusCode) { headers ->
+            headers["content-length"] = mutableListOf(contentLengthValue)
+          }
+
+        ResponseConverter.toResponse(GOOGLE_COM_REQUEST, responseInfo, Buffer()).use { response ->
+          assertWithMessage("statusCode=%s contentLength=%s", statusCode, contentLengthValue)
+            .that(response.body.contentLength())
+            .isEqualTo(0L)
+        }
+      }
+    }
+  }
+
+  @Test
+  fun testBodylessStatus_204WithZeroContentLength_reportsZeroContentLength() {
+    val responseInfo =
+      createResponseInfo(statusCode = 204) { headers ->
+        headers["content-length"] = mutableListOf("0")
+      }
+
+    ResponseConverter.toResponse(GOOGLE_COM_REQUEST, responseInfo, Buffer()).use { response ->
+      assertThat(response.body.contentLength()).isEqualTo(0L)
+      assertThat(response.header("Content-Length")).isEqualTo("0")
+    }
+  }
+
+  @Test
+  fun testBodylessStatus_204WithNonZeroContentLength_throwsProtocolException() {
+    val responseInfo =
+      createResponseInfo(statusCode = 204) { headers ->
+        headers["content-length"] = mutableListOf("100")
+      }
+    var closed = false
+    val bodySource =
+      object : ForwardingSource(Buffer()) {
+        override fun close() {
+          closed = true
+          super.close()
+        }
+      }
+
+    val thrown =
+      assertThrows(ProtocolException::class.java) {
+        ResponseConverter.toResponse(GOOGLE_COM_REQUEST, responseInfo, bodySource)
+      }
+    assertThat(thrown).hasMessageThat().isEqualTo("HTTP 204 had non-zero Content-Length: 100")
+    assertThat(closed).isTrue()
+  }
+
+  @Test
+  fun testStatus205_withoutContentLength_reportsUnknownContentLength() {
+    val responseInfo =
+      createResponseInfo(statusCode = 205) { headers -> headers.remove("content-length") }
+
+    ResponseConverter.toResponse(GOOGLE_COM_REQUEST, responseInfo, Buffer()).use { response ->
+      assertThat(response.body.contentLength()).isEqualTo(-1L)
+    }
+  }
+
+  @Test
+  fun testStatus205_withZeroContentLength_reportsZeroContentLength() {
+    val responseInfo =
+      createResponseInfo(statusCode = 205) { headers ->
+        headers["content-length"] = mutableListOf("0")
+      }
+
+    ResponseConverter.toResponse(GOOGLE_COM_REQUEST, responseInfo, Buffer()).use { response ->
+      assertThat(response.body.contentLength()).isEqualTo(0L)
+    }
+  }
+
+  @Test
+  fun testStatus205_withNonZeroContentLength_throwsProtocolException() {
+    val responseInfo =
+      createResponseInfo(statusCode = 205) { headers ->
+        headers["content-length"] = mutableListOf("100")
+      }
+    var closed = false
+    val bodySource =
+      object : ForwardingSource(Buffer()) {
+        override fun close() {
+          closed = true
+          super.close()
+        }
+      }
+
+    val thrown =
+      assertThrows(ProtocolException::class.java) {
+        ResponseConverter.toResponse(GOOGLE_COM_REQUEST, responseInfo, bodySource)
+      }
+    assertThat(thrown).hasMessageThat().isEqualTo("HTTP 205 had non-zero Content-Length: 100")
+    assertThat(closed).isTrue()
+  }
+
+  @Test
+  fun testBodylessStatus_304And1xxWithPositiveContentLength_preservesContentLength() {
+    for (statusCode in listOf(101, 304)) {
+      val responseInfo =
+        createResponseInfo(statusCode = statusCode) { headers ->
+          headers["content-length"] = mutableListOf("100")
+        }
+
+      ResponseConverter.toResponse(GOOGLE_COM_REQUEST, responseInfo, Buffer()).use { response ->
+        assertWithMessage("statusCode=%s", statusCode)
+          .that(response.body.contentLength())
+          .isEqualTo(100L)
+        assertThat(response.header("Content-Length")).isEqualTo("100")
+      }
+    }
+  }
+
+  @Test
+  fun testHeadRequest_alwaysReportsZeroContentLengthAndDoesNotThrowFor204Or205() {
+    val headRequest = Request.Builder().head().url("http://www.google.com").build()
+    for (statusCode in listOf(101, 200, 204, 205, 304)) {
+      for (contentLengthValue in listOf(null, "0", "100")) {
+        val responseInfo =
+          createResponseInfo(statusCode = statusCode) { headers ->
+            if (contentLengthValue == null) {
+              headers.remove("content-length")
+            } else {
+              headers["content-length"] = mutableListOf(contentLengthValue)
+            }
+          }
+
+        ResponseConverter.toResponse(headRequest, responseInfo, Buffer()).use { response ->
+          assertWithMessage("statusCode=%s contentLength=%s", statusCode, contentLengthValue)
+            .that(response.body.contentLength())
+            .isEqualTo(0L)
+          assertThat(response.header("Content-Length")).isEqualTo(contentLengthValue)
+        }
+      }
+    }
+  }
+
+  @Test
+  fun testChunkedTransferEncoding_http1_reportsUnknownContentLengthExceptHead() {
+    val headRequest = Request.Builder().head().url("http://www.google.com").build()
+    for (negotiatedProtocol in listOf("http/1.0", "http/1.1", "unknown")) {
+      // 200 with both Transfer-Encoding: chunked and Content-Length: 100 -> -1L (RFC 9112 §6.3)
+      val response200 =
+        createResponseInfo(statusCode = 200, negotiatedProtocol = negotiatedProtocol) { headers ->
+          headers["transfer-encoding"] = mutableListOf("CHUNKED")
+          headers["content-length"] = mutableListOf("100")
+        }
+      ResponseConverter.toResponse(GOOGLE_COM_REQUEST, response200, createGoogleComBodySource())
+        .use { response ->
+          assertWithMessage("200 protocol=%s", negotiatedProtocol)
+            .that(response.body.contentLength())
+            .isEqualTo(-1L)
+        }
+
+      // 204 / 304 / 101 with Transfer-Encoding: chunked (no Content-Length) -> -1L (matches OkHttp)
+      for (statusCode in listOf(101, 204, 304)) {
+        val responseInfo =
+          createResponseInfo(statusCode = statusCode, negotiatedProtocol = negotiatedProtocol) {
+            headers ->
+            headers.remove("content-length")
+            headers["transfer-encoding"] = mutableListOf("chunked")
+          }
+        ResponseConverter.toResponse(GOOGLE_COM_REQUEST, responseInfo, Buffer()).use { response ->
+          assertWithMessage("statusCode=%s protocol=%s", statusCode, negotiatedProtocol)
+            .that(response.body.contentLength())
+            .isEqualTo(-1L)
+        }
+      }
+
+      // HEAD with Transfer-Encoding: chunked -> 0L (HEAD never promises a body)
+      val headResponseInfo =
+        createResponseInfo(statusCode = 200, negotiatedProtocol = negotiatedProtocol) { headers ->
+          headers.remove("content-length")
+          headers["transfer-encoding"] = mutableListOf("chunked")
+        }
+      ResponseConverter.toResponse(headRequest, headResponseInfo, Buffer()).use { response ->
+        assertWithMessage("HEAD protocol=%s", negotiatedProtocol)
+          .that(response.body.contentLength())
+          .isEqualTo(0L)
+      }
+    }
+  }
+
+  @Test
+  fun testChunkedTransferEncoding_http2_ignoredInFavorOfContentLengthAndStatus() {
+    val response200 =
+      createResponseInfo(statusCode = 200, negotiatedProtocol = "h2") { headers ->
+        headers["transfer-encoding"] = mutableListOf("chunked")
+        headers["content-length"] = mutableListOf("100")
+      }
+    ResponseConverter.toResponse(GOOGLE_COM_REQUEST, response200, createGoogleComBodySource())
+      .use { response -> assertThat(response.body.contentLength()).isEqualTo(100L) }
+
+    val response204 =
+      createResponseInfo(statusCode = 204, negotiatedProtocol = "h2") { headers ->
+        headers.remove("content-length")
+        headers["transfer-encoding"] = mutableListOf("chunked")
+      }
+    ResponseConverter.toResponse(GOOGLE_COM_REQUEST, response204, Buffer()).use { response ->
+      assertThat(response.body.contentLength()).isEqualTo(0L)
+    }
+  }
+
+  private fun createResponseInfo(
+    statusCode: Int = 200,
+    negotiatedProtocol: String = "h2",
+    customize: (MutableMap<String, MutableList<String>>) -> Unit = {},
+  ): UrlResponseInfo =
+    object : GoogleComResponseInfo() {
+      override fun getHttpStatusCode(): Int = statusCode
+
+      override fun getNegotiatedProtocol(): String = negotiatedProtocol
+
+      override fun customizeHeaders(headers: MutableMap<String, MutableList<String>>) {
+        customize(headers)
+      }
+    }
 
   private fun assertConvertedProtocol(negotiatedProtocol: String, expectedProtocol: Protocol) {
     val responseInfo =
