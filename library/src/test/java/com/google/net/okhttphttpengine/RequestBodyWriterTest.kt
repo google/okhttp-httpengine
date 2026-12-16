@@ -1135,7 +1135,6 @@ class RequestBodyWriterTest {
     assertThat(error).hasMessageThat().isEqualTo("OOM in finally")
     cancelEnqueued.get()
     assertThat(eventQueue.finished).isTrue()
-    assertThat(eventQueue.canceled).isTrue()
   }
 
   @Test

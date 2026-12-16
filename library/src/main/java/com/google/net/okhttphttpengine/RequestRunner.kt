@@ -20,6 +20,7 @@ import android.net.http.UrlRequest
 import android.net.http.UrlResponseInfo
 import android.os.Build
 import androidx.annotation.RequiresExtension
+import androidx.annotation.VisibleForTesting
 import java.io.IOException
 import java.io.InterruptedIOException
 import java.net.SocketTimeoutException
@@ -177,31 +178,48 @@ internal class RequestRunner(
     }
   }
 
-  private inner class HttpEngineBodySource : Source {
+  private sealed interface BodySourceState {
+    /** Source is open and holds the direct [buffer] for reading response data. */
+    class Open(val buffer: ByteBuffer) : BodySourceState
+
+    /** Terminal states after which the direct buffer has been released and no network reads run. */
+    sealed interface Terminal : BodySourceState
+
+    /** Normal EOF (`Event.Succeeded`) reached; repeated reads return `-1` until `close()`. */
+    data object Exhausted : Terminal
+
+    /** Source has been closed or terminated on error; further reads throw `"closed"`. */
+    data object Closed : Terminal
+  }
+
+  @VisibleForTesting
+  internal inner class HttpEngineBodySource : Source {
 
     // Exposed via Source.timeout() as a mutable okio.Timeout so callers can inspect or dynamically
     // adjust per-read timeouts and deadlines (an immutable Duration cannot satisfy
     // Source.timeout()).
     private val timeout: Timeout = readTimeout.toOkioTimeout()
 
-    /** This buffer is used for reading data from the network and for writing it downstream. */
-    private var buffer: ByteBuffer? = ByteBuffer.allocateDirect(HTTP_ENGINE_BYTE_BUFFER_CAPACITY)
+    private var state: BodySourceState =
+      BodySourceState.Open(ByteBuffer.allocateDirect(HTTP_ENGINE_BYTE_BUFFER_CAPACITY))
 
-    /** Whether the close() method has been called. */
-    @Volatile private var closed = false
+    /** Direct buffer currently held by this source, or `null` once exhausted or closed. */
+    @VisibleForTesting
+    internal val buffer: ByteBuffer?
+      get() = (state as? BodySourceState.Open)?.buffer
 
     @Throws(IOException::class)
     override fun read(sink: Buffer, byteCount: Long): Long {
-      if (eventQueue.canceled) {
-        throw IOException("The request was canceled!")
-      }
-
       require(byteCount >= 0) { "byteCount < 0: $byteCount" }
-      check(!closed) { "closed" }
 
-      if (eventQueue.finished) {
-        return -1
-      }
+      val localBuffer =
+        when (val currentState = state) {
+          is BodySourceState.Open -> currentState.buffer
+          // Return -1 on repeated reads after normal EOF (required by Okio Source / InputStream,
+          // e.g. BufferedSource.exhausted()) until close() is called.
+          BodySourceState.Exhausted -> return -1
+          BodySourceState.Closed -> throw IllegalStateException("closed")
+        }
 
       // If the caller requested 0 bytes, then we don't need to read from the network. Technically,
       // reading 0 bytes doesn't make sense, but we'll still support this case.
@@ -210,18 +228,14 @@ internal class RequestRunner(
       }
 
       if (Thread.currentThread().isInterrupted) {
-        buffer = null
-        cancelAndDrain()
+        close()
         throw InterruptedIOException("interrupted")
       }
 
       if (timeout.isDeadlineExpired(clock)) {
-        buffer = null
-        cancelAndDrain()
+        close()
         throw SocketTimeoutException("timeout")
       }
-
-      val localBuffer = buffer!!
 
       // Attempt to read from the network to fill the empty buffer.
       //
@@ -239,7 +253,7 @@ internal class RequestRunner(
       // either be > 0 if there's still data in the buffer, so we can't read from the network yet.
       // Or it will be 0 if the buffer was emptied in one read, so we need to read from the network.
       if (localBuffer.position() == 0) {
-        if (fillBuffer()) {
+        if (fillBuffer(localBuffer)) {
           localBuffer.flip() // Flip the buffer so that it can be used for writing downstream.
           check(localBuffer.hasRemaining()) { "Buffer should have remaining bytes after flip" }
         } else {
@@ -277,45 +291,49 @@ internal class RequestRunner(
      *   UrlRequest.Callback.onReadCompleted(). Returns false for any other outcome: onCanceled(),
      *   onFailed(), onSucceeded() callbacks, or timeout.
      */
-    private fun fillBuffer(): Boolean {
-      val localBuffer = buffer!!
+    private fun fillBuffer(localBuffer: ByteBuffer): Boolean {
       check(localBuffer.position() == 0) { "Buffer position is not 0" }
       check(localBuffer.limit() == localBuffer.capacity()) { "Buffer limit is not capacity" }
 
       urlRequest.read(localBuffer)
 
-      var readCompleted = false
+      var terminalState: BodySourceState.Terminal? = BodySourceState.Closed
       try {
         while (true) {
           val event = eventQueue.pollAndThrowOnTimeout(timeout, clock)
           when (event) {
             is Event.Failed -> throw HttpExceptionMapper.toOkHttpIOException(event.exception)
-            is Event.Succeeded -> return false
+            is Event.Succeeded -> {
+              terminalState = BodySourceState.Exhausted
+              return false
+            }
             is Event.Canceled -> throw IOException("The request was canceled!")
             is Event.ReadCompleted -> {
-              readCompleted = true
+              terminalState = null
               return true
             }
             else -> error("Unexpected event while reading body: $event")
           }
         }
       } finally {
-        if (!readCompleted) {
-          // We null the buffer in final statuses to allow fast GC of the buffer even if the
-          // source is still referenced.
-          buffer = null
-          cancelAndDrain()
-        }
+        terminalState?.let(::terminate)
       }
     }
 
     override fun timeout(): Timeout = timeout
 
     override fun close() {
-      if (closed) {
+      terminate(BodySourceState.Closed)
+    }
+
+    private fun terminate(terminalState: BodySourceState.Terminal) {
+      val wasOpen = state is BodySourceState.Open
+      // One beneficial side effect of resetting `state` is it removes the reference to
+      // `Open.buffer`, allowing the large chunk of memory it holds to be rapidly garbage collected.
+      state = terminalState
+      if (!wasOpen) {
         return
       }
-      closed = true
       cancelAndDrain()
     }
   }

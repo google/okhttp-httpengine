@@ -65,8 +65,8 @@ internal sealed interface Event {
  * 1. The [UrlRequest.Callback] and [UploadDataProvider] methods run on the HttpEngine thread (via a
  *    direct executor), hold no mutable state, and only enqueue [Event]s onto [events].
  * 2. The dequeue methods ([take], [takeUninterruptibly], [poll], [pollWithTimeout],
- *    [pollAndThrowOnTimeout]) and state properties ([finished], [canceled]) are accessed
- *    exclusively on the user thread.
+ *    [pollAndThrowOnTimeout]) and state property ([finished]) are accessed exclusively on the user
+ *    thread.
  */
 @RequiresExtension(extension = Build.VERSION_CODES.S, version = 7)
 internal class CallbackEventQueue : UrlRequest.Callback {
@@ -83,10 +83,6 @@ internal class CallbackEventQueue : UrlRequest.Callback {
 
   /** Signal whether the request is finished and no further callbacks will be emitted. */
   var finished = false
-    private set
-
-  /** Signal whether the request was canceled. */
-  var canceled = false
     private set
 
   /**
@@ -190,9 +186,6 @@ internal class CallbackEventQueue : UrlRequest.Callback {
   private fun onEventDequeued(event: Event) {
     if (event is Event.Terminal) {
       finished = true
-    }
-    if (event is Event.Canceled) {
-      canceled = true
     }
   }
 
