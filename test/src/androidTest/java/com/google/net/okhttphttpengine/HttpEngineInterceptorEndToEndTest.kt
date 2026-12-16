@@ -60,6 +60,7 @@ import okhttp3.Call
 import okhttp3.Callback
 import okhttp3.Cookie
 import okhttp3.CookieJar
+import okhttp3.EventListener
 import okhttp3.HttpUrl
 import okhttp3.MediaType
 import okhttp3.MediaType.Companion.toMediaType
@@ -961,6 +962,70 @@ class HttpEngineInterceptorEndToEndTest(private val transportMode: TransportMode
       val thrown = assertThrows(InterruptedIOException::class.java) { response.body.string() }
       assertThat(thrown).hasMessageThat().containsMatch("(?i)timeout")
       assertThat(call.isCanceled()).isTrue()
+    }
+  }
+
+  @Test
+  fun testCallTimeout_emptyBodyResponses_doNotCancelOrFailAfterCallTimeoutElapses() {
+    val cases =
+      listOf(
+        Triple(
+          Request.Builder().head().url(server.url("/empty-head")).build(),
+          MockResponse().setResponseCode(200).setHeader("Content-Length", "1024"),
+          200,
+        ),
+        Triple(
+          Request.Builder().url(server.url("/empty-204")).build(),
+          MockResponse().setResponseCode(204).removeHeader("Content-Length"),
+          204,
+        ),
+        Triple(
+          Request.Builder().url(server.url("/empty-304")).build(),
+          MockResponse().setResponseCode(304).removeHeader("Content-Length"),
+          304,
+        ),
+        Triple(
+          Request.Builder().url(server.url("/empty-200-cl0")).build(),
+          MockResponse().setResponseCode(200).setBody(""),
+          200,
+        ),
+      )
+
+    for ((request, mockResponse, expectedCode) in cases) {
+      val canceledCalled = AtomicBoolean(false)
+      val client =
+        OkHttpClient.Builder()
+          .callTimeout(150, MILLISECONDS)
+          .readTimeout(10, SECONDS)
+          .eventListener(
+            object : EventListener() {
+              override fun canceled(call: Call) {
+                canceledCalled.set(true)
+              }
+            }
+          )
+          .addInterceptor(underTest)
+          .build()
+
+      server.enqueue(mockResponse)
+      server.enqueue(MockResponse().setResponseCode(200).setBody("follow-up ok"))
+
+      val call = client.newCall(request)
+      call.execute().use { response ->
+        assertThat(response.code).isEqualTo(expectedCode)
+        // Sleep past the 150ms callTimeout before reading/closing the empty body.
+        Thread.sleep(300)
+        assertThat(call.isCanceled()).isFalse()
+        assertThat(canceledCalled.get()).isFalse()
+        assertThat(response.body.string()).isEmpty()
+      }
+
+      // Verify a follow-up request succeeds cleanly on the same client.
+      client.newCall(Request.Builder().url(server.url("/follow-up")).build()).execute().use {
+        followUpResponse ->
+        assertThat(followUpResponse.code).isEqualTo(200)
+        assertThat(followUpResponse.body.string()).isEqualTo("follow-up ok")
+      }
     }
   }
 

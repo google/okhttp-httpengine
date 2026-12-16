@@ -28,6 +28,7 @@ import com.google.common.truth.Truth.assertThat
 import java.io.IOException
 import java.io.InterruptedIOException
 import java.net.ConnectException
+import java.net.ProtocolException
 import java.net.SocketException
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
@@ -1405,6 +1406,434 @@ class RequestRunnerTest {
     assertThat(thrown).isSameInstanceAs(cancelFailure)
     assertThat(thrown.suppressed).isEmpty()
     assertThat(fakeRequest.cancelCount.get()).isEqualTo(1)
+  }
+
+  @Test
+  fun testEmptyResponse_happyPath_readsOneByteCompletesWithoutWatcherOrBufferAllocation() {
+    val call = newCall()
+    call.timeout().timeout(80, MILLISECONDS)
+    val watcherCanceled = CountDownLatch(1)
+    call.addEventListener(
+      object : EventListener() {
+        override fun canceled(call: Call) {
+          watcherCanceled.countDown()
+        }
+      }
+    )
+    val responseInfo = FakeResponseInfo(204)
+    val readBuffers = mutableListOf<ByteBuffer>()
+    val fakeRequest =
+      FakeUrlRequestHandle(
+        eventQueue = eventQueue,
+        onRead = { buffer ->
+          readBuffers.add(buffer)
+          eventQueue.onSucceeded(dummyUrlRequest, responseInfo)
+        },
+      )
+    eventQueue.onResponseStarted(dummyUrlRequest, responseInfo)
+    val runner =
+      RequestRunner(
+        urlRequest = fakeRequest,
+        connectTimeout = 10.seconds,
+        readTimeout = 7.seconds,
+        writeTimeout = 10.seconds,
+        eventQueue = eventQueue,
+        requestBodyWriter = null,
+        callTimeout = CallTimeout.from(call),
+        allocateBuffer = { throw AssertionError("32 KiB buffer must not be allocated") },
+        expectsEmptyBody = { true },
+      )
+
+    val (info, source) = runner.execute()
+    assertThat(info).isSameInstanceAs(responseInfo)
+    assertThat(readBuffers).hasSize(1)
+    assertThat(readBuffers.single().isDirect).isTrue()
+    assertThat(readBuffers.single().capacity()).isEqualTo(1)
+    assertThat(fakeRequest.cancelCount.get()).isEqualTo(0)
+    assertThat(eventQueue.finished).isTrue()
+
+    // Wait past the 80ms call timeout to verify no CallTimeout.Watcher was armed.
+    assertThat(watcherCanceled.await(200, MILLISECONDS)).isFalse()
+    assertThat(call.isCanceled()).isFalse()
+
+    assertThat(source.timeout().timeoutNanos()).isEqualTo(SECONDS.toNanos(7))
+    assertThat(source.read(Buffer(), 16)).isEqualTo(-1L)
+    assertThat(source.read(Buffer(), 16)).isEqualTo(-1L)
+    assertThrows(IllegalArgumentException::class.java) { source.read(Buffer(), -1L) }
+
+    source.close()
+    source.close()
+    val postClose = assertThrows(IllegalStateException::class.java) { source.read(Buffer(), 16) }
+    assertThat(postClose).hasMessageThat().isEqualTo("closed")
+  }
+
+  @Test
+  fun testEmptyResponse_earlyResponseDuringUpload_failsDeferredActiveUploadRead() {
+    val responseInfo = FakeResponseInfo(204)
+    val fakeRequest =
+      FakeUrlRequestHandle(
+        eventQueue = eventQueue,
+        onRead = { eventQueue.onSucceeded(dummyUrlRequest, responseInfo) },
+      )
+    val uploadSink = FakeUploadDataSink()
+    val body =
+      object : RequestBody() {
+        private val bytes = "hello".toByteArray(UTF_8)
+
+        override fun contentType(): MediaType? = null
+
+        override fun contentLength(): Long = bytes.size.toLong()
+
+        override fun writeTo(sink: BufferedSink) {
+          sink.write(bytes)
+          sink.flush()
+          eventQueue.onResponseStarted(dummyUrlRequest, responseInfo)
+          sink.close()
+        }
+      }
+    val writer =
+      RequestBodyWriter(body, body.contentLength(), 10.seconds, eventQueue, CallTimeout.NONE)
+    val runner =
+      RequestRunner(
+        urlRequest = fakeRequest,
+        connectTimeout = 10.seconds,
+        readTimeout = 10.seconds,
+        writeTimeout = 10.seconds,
+        eventQueue = eventQueue,
+        requestBodyWriter = writer,
+        callTimeout = CallTimeout.NONE,
+        expectsEmptyBody = { true },
+      )
+    uploadDataProvider.read(uploadSink, ByteBuffer.allocateDirect(64))
+
+    val (info, source) = runner.execute()
+    assertThat(info).isSameInstanceAs(responseInfo)
+    assertThat(source.read(Buffer(), 16)).isEqualTo(-1L)
+    assertThat(fakeRequest.cancelCount.get()).isEqualTo(0)
+    assertThat(eventQueue.finished).isTrue()
+    assertThat(uploadSink.readError.get()).isInstanceOf(IOException::class.java)
+  }
+
+  @Test
+  fun testEmptyResponse_failed_throwsIOException() {
+    val call = newCall()
+    call.timeout().timeout(10, SECONDS)
+    val httpException = HttpException("net::ERR_CONNECTION_RESET", null)
+    val fakeRequest =
+      FakeUrlRequestHandle(
+        eventQueue = eventQueue,
+        onRead = { eventQueue.onFailed(dummyUrlRequest, null, httpException) },
+      )
+    eventQueue.onResponseStarted(dummyUrlRequest, FakeResponseInfo(200))
+    val runner =
+      RequestRunner(
+        urlRequest = fakeRequest,
+        connectTimeout = 10.seconds,
+        readTimeout = 10.seconds,
+        writeTimeout = 10.seconds,
+        eventQueue = eventQueue,
+        requestBodyWriter = null,
+        callTimeout = CallTimeout.from(call),
+        expectsEmptyBody = { true },
+      )
+
+    val thrown = assertThrows(IOException::class.java) { runner.execute() }
+    assertThat(thrown).isNotInstanceOf(InterruptedIOException::class.java)
+    assertThat(thrown).hasCauseThat().isSameInstanceAs(httpException)
+    assertThat(call.isCanceled()).isFalse()
+    assertThat(eventQueue.finished).isTrue()
+  }
+
+  @Test
+  fun testEmptyResponse_failedWithConnectionReset_throwsSocketException() {
+    val failure = FakeNetworkException(NetworkException.ERROR_CONNECTION_RESET, "reset on empty")
+    val fakeRequest =
+      FakeUrlRequestHandle(
+        eventQueue = eventQueue,
+        onRead = { eventQueue.onFailed(dummyUrlRequest, null, failure) },
+      )
+    eventQueue.onResponseStarted(dummyUrlRequest, FakeResponseInfo(200))
+    val runner =
+      RequestRunner(
+        urlRequest = fakeRequest,
+        connectTimeout = 10.seconds,
+        readTimeout = 10.seconds,
+        writeTimeout = 10.seconds,
+        eventQueue = eventQueue,
+        requestBodyWriter = null,
+        callTimeout = CallTimeout.NONE,
+        expectsEmptyBody = { true },
+      )
+
+    val thrown = assertThrows(SocketException::class.java) { runner.execute() }
+    assertThat(thrown.javaClass).isEqualTo(SocketException::class.java)
+    assertThat(thrown).hasMessageThat().isEqualTo("reset on empty")
+    assertThat(thrown).hasCauseThat().isSameInstanceAs(failure)
+    assertThat(eventQueue.finished).isTrue()
+  }
+
+  @Test
+  fun testEmptyResponse_failedAfterCallTimeoutExpiry_throwsInterruptedIOExceptionWithCause() {
+    val readIssued = AtomicBoolean(false)
+    val postReadClockChecks = AtomicInteger(0)
+    val clock = MonotonicClock {
+      // First check after read() runs inside pollAndThrowOnTimeout() so Event.Failed is dequeued;
+      // the next check inside Event.Failed handling observes the expired deadline.
+      if (readIssued.get() && postReadClockChecks.incrementAndGet() > 1) {
+        MonotonicTimestamp(5_000L)
+      } else {
+        MonotonicTimestamp(1_000L)
+      }
+    }
+    val call = newCall()
+    call.timeout().deadlineNanoTime(2_000L)
+    val httpException = HttpException("net::ERR_CONNECTION_RESET", null)
+    val fakeRequest =
+      FakeUrlRequestHandle(
+        eventQueue = eventQueue,
+        onRead = {
+          readIssued.set(true)
+          eventQueue.onFailed(dummyUrlRequest, null, httpException)
+        },
+      )
+    eventQueue.onResponseStarted(dummyUrlRequest, FakeResponseInfo(200))
+    val runner =
+      RequestRunner(
+        urlRequest = fakeRequest,
+        connectTimeout = 10.seconds,
+        readTimeout = 10.seconds,
+        writeTimeout = 10.seconds,
+        eventQueue = eventQueue,
+        requestBodyWriter = null,
+        callTimeout = CallTimeout.from(call, clock),
+        clock = clock,
+        expectsEmptyBody = { true },
+      )
+
+    val thrown = assertThrows(InterruptedIOException::class.java) { runner.execute() }
+    assertThat(thrown).hasMessageThat().isEqualTo("timeout")
+    assertThat(thrown.cause).isInstanceOf(IOException::class.java)
+    assertThat(thrown.cause?.cause).isSameInstanceAs(httpException)
+    assertThat(call.isCanceled()).isTrue()
+    assertThat(eventQueue.finished).isTrue()
+  }
+
+  @Test
+  fun testEmptyResponse_canceled_throwsCanceled() {
+    val call = newCall()
+    call.timeout().timeout(10, SECONDS)
+    val fakeRequest =
+      FakeUrlRequestHandle(
+        eventQueue = eventQueue,
+        onRead = { eventQueue.onCanceled(dummyUrlRequest, null) },
+      )
+    eventQueue.onResponseStarted(dummyUrlRequest, FakeResponseInfo(200))
+    val runner =
+      RequestRunner(
+        urlRequest = fakeRequest,
+        connectTimeout = 10.seconds,
+        readTimeout = 10.seconds,
+        writeTimeout = 10.seconds,
+        eventQueue = eventQueue,
+        requestBodyWriter = null,
+        callTimeout = CallTimeout.from(call),
+        expectsEmptyBody = { true },
+      )
+
+    val thrown = assertThrows(IOException::class.java) { runner.execute() }
+    assertThat(thrown).isNotInstanceOf(InterruptedIOException::class.java)
+    assertThat(thrown).hasMessageThat().contains("canceled")
+    assertThat(call.isCanceled()).isFalse()
+    assertThat(eventQueue.finished).isTrue()
+  }
+
+  @Test
+  fun testEmptyResponse_canceledAfterCallTimeoutExpiry_throwsInterruptedIOException() {
+    val readIssued = AtomicBoolean(false)
+    val postReadClockChecks = AtomicInteger(0)
+    val clock = MonotonicClock {
+      // First check after read() runs inside pollAndThrowOnTimeout() so Event.Canceled is
+      // dequeued; the next check inside Event.Canceled handling observes the expired deadline.
+      if (readIssued.get() && postReadClockChecks.incrementAndGet() > 1) {
+        MonotonicTimestamp(5_000L)
+      } else {
+        MonotonicTimestamp(1_000L)
+      }
+    }
+    val call = newCall()
+    call.timeout().deadlineNanoTime(2_000L)
+    val fakeRequest =
+      FakeUrlRequestHandle(
+        eventQueue = eventQueue,
+        onRead = {
+          readIssued.set(true)
+          eventQueue.onCanceled(dummyUrlRequest, null)
+        },
+      )
+    eventQueue.onResponseStarted(dummyUrlRequest, FakeResponseInfo(200))
+    val runner =
+      RequestRunner(
+        urlRequest = fakeRequest,
+        connectTimeout = 10.seconds,
+        readTimeout = 10.seconds,
+        writeTimeout = 10.seconds,
+        eventQueue = eventQueue,
+        requestBodyWriter = null,
+        callTimeout = CallTimeout.from(call, clock),
+        clock = clock,
+        expectsEmptyBody = { true },
+      )
+
+    val thrown = assertThrows(InterruptedIOException::class.java) { runner.execute() }
+    assertThat(thrown).hasMessageThat().isEqualTo("timeout")
+    assertThat(thrown.cause).isNull()
+    assertThat(call.isCanceled()).isTrue()
+    assertThat(eventQueue.finished).isTrue()
+  }
+
+  @Test
+  fun testEmptyResponse_stalledEndStream_throwsSocketTimeoutAndCancels() {
+    val fakeRequest = FakeUrlRequestHandle(eventQueue)
+    eventQueue.onResponseStarted(dummyUrlRequest, FakeResponseInfo(200))
+    val runner =
+      RequestRunner(
+        urlRequest = fakeRequest,
+        connectTimeout = 10.seconds,
+        readTimeout = 40.milliseconds,
+        writeTimeout = 10.seconds,
+        eventQueue = eventQueue,
+        requestBodyWriter = null,
+        callTimeout = CallTimeout.NONE,
+        expectsEmptyBody = { true },
+      )
+
+    assertThrows(SocketTimeoutException::class.java) { runner.execute() }
+    assertThat(fakeRequest.cancelCount.get()).isEqualTo(1)
+    assertThat(eventQueue.finished).isTrue()
+  }
+
+  @Test
+  fun testEmptyResponse_callTimeoutExpiredBeforeCompletion_throwsWithoutReadingAndCancels() {
+    val nowNanos = AtomicLong(1_000L)
+    val clock = MonotonicClock { MonotonicTimestamp(nowNanos.get()) }
+    val call = newCall()
+    call.timeout().deadlineNanoTime(2_000L)
+    val readCount = AtomicInteger()
+    val fakeRequest =
+      FakeUrlRequestHandle(eventQueue = eventQueue, onRead = { readCount.incrementAndGet() })
+    eventQueue.onResponseStarted(dummyUrlRequest, FakeResponseInfo(204))
+    val runner =
+      RequestRunner(
+        urlRequest = fakeRequest,
+        connectTimeout = 10.seconds,
+        readTimeout = 10.seconds,
+        writeTimeout = 10.seconds,
+        eventQueue = eventQueue,
+        requestBodyWriter = null,
+        callTimeout = CallTimeout.from(call, clock),
+        clock = clock,
+        expectsEmptyBody = {
+          nowNanos.set(5_000L)
+          true
+        },
+      )
+
+    val thrown = assertThrows(InterruptedIOException::class.java) { runner.execute() }
+    assertThat(thrown).hasMessageThat().isEqualTo("timeout")
+    assertThat(readCount.get()).isEqualTo(0)
+    assertThat(call.isCanceled()).isTrue()
+    assertThat(fakeRequest.cancelCount.get()).isEqualTo(1)
+    assertThat(eventQueue.finished).isTrue()
+  }
+
+  @Test
+  fun testEmptyResponse_callTimeoutExpiresDuringCompletion_throwsInterruptedIOExceptionAndCancels() {
+    val call = newCall()
+    call.timeout().timeout(40, MILLISECONDS)
+    val fakeRequest = FakeUrlRequestHandle(eventQueue)
+    eventQueue.onResponseStarted(dummyUrlRequest, FakeResponseInfo(200))
+    val runner =
+      RequestRunner(
+        urlRequest = fakeRequest,
+        connectTimeout = 10.seconds,
+        readTimeout = 10.seconds,
+        writeTimeout = 10.seconds,
+        eventQueue = eventQueue,
+        requestBodyWriter = null,
+        callTimeout = CallTimeout.from(call),
+        expectsEmptyBody = { true },
+      )
+
+    val thrown = assertThrows(InterruptedIOException::class.java) { runner.execute() }
+    assertThat(thrown).hasMessageThat().isEqualTo("timeout")
+    assertThat(call.isCanceled()).isTrue()
+    assertThat(fakeRequest.cancelCount.get()).isEqualTo(1)
+    assertThat(eventQueue.finished).isTrue()
+  }
+
+  @Test
+  fun testEmptyResponse_preInterruptedThread_throwsInterruptedIOExceptionAndCancels() {
+    val readCount = AtomicInteger()
+    val fakeRequest =
+      FakeUrlRequestHandle(eventQueue = eventQueue, onRead = { readCount.incrementAndGet() })
+    eventQueue.onResponseStarted(dummyUrlRequest, FakeResponseInfo(204))
+    val runner =
+      RequestRunner(
+        urlRequest = fakeRequest,
+        connectTimeout = 10.seconds,
+        readTimeout = 10.seconds,
+        writeTimeout = 10.seconds,
+        eventQueue = eventQueue,
+        requestBodyWriter = null,
+        callTimeout = CallTimeout.NONE,
+        expectsEmptyBody = {
+          Thread.currentThread().interrupt()
+          true
+        },
+      )
+
+    try {
+      val thrown = assertThrows(InterruptedIOException::class.java) { runner.execute() }
+      assertThat(thrown).hasMessageThat().isEqualTo("interrupted")
+      assertThat(readCount.get()).isEqualTo(0)
+      assertThat(Thread.interrupted()).isTrue()
+      assertThat(fakeRequest.cancelCount.get()).isEqualTo(1)
+      assertThat(eventQueue.finished).isTrue()
+    } finally {
+      Thread.interrupted()
+    }
+  }
+
+  @Test
+  fun testEmptyResponse_unexpectedReadCompleted_throwsProtocolExceptionAndCancelsAndDrains() {
+    val responseInfo = FakeResponseInfo(204)
+    val fakeRequest =
+      FakeUrlRequestHandle(
+        eventQueue = eventQueue,
+        onRead = { buffer ->
+          buffer.put('x'.code.toByte())
+          eventQueue.onReadCompleted(dummyUrlRequest, responseInfo, buffer)
+        },
+      )
+    eventQueue.onResponseStarted(dummyUrlRequest, responseInfo)
+    val runner =
+      RequestRunner(
+        urlRequest = fakeRequest,
+        connectTimeout = 10.seconds,
+        readTimeout = 10.seconds,
+        writeTimeout = 10.seconds,
+        eventQueue = eventQueue,
+        requestBodyWriter = null,
+        callTimeout = CallTimeout.NONE,
+        expectsEmptyBody = { true },
+      )
+
+    val thrown = assertThrows(ProtocolException::class.java) { runner.execute() }
+    assertThat(thrown)
+      .hasMessageThat()
+      .isEqualTo("Expected empty response body (HTTP 204) but received data")
+    assertThat(fakeRequest.cancelCount.get()).isEqualTo(1)
+    assertThat(eventQueue.finished).isTrue()
   }
 
   private fun newCall() =

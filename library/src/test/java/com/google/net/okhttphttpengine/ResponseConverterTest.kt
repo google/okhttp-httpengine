@@ -460,6 +460,246 @@ class ResponseConverterTest {
       }
     }
 
+  @Test
+  fun testExpectsEmptyBody_head_alwaysReturnsTrue() {
+    val headRequest = Request.Builder().head().url("https://example.test/resource").build()
+    assertThat(
+        ResponseConverter.expectsEmptyBody(
+          headRequest,
+          responseInfo(200, "http/1.1", mapOf("Content-Length" to listOf("1024"))),
+        )
+      )
+      .isTrue()
+    assertThat(
+        ResponseConverter.expectsEmptyBody(
+          headRequest,
+          responseInfo(200, "http/1.1", mapOf("Transfer-Encoding" to listOf("chunked"))),
+        )
+      )
+      .isTrue()
+    assertThat(
+        ResponseConverter.expectsEmptyBody(
+          headRequest,
+          responseInfo(
+            200,
+            "h2",
+            mapOf("Content-Encoding" to listOf("gzip"), "Content-Length" to listOf("512")),
+          ),
+        )
+      )
+      .isTrue()
+  }
+
+  @Test
+  fun testExpectsEmptyBody_bodylessStatusCodes_1xx_204_304() {
+    for (statusCode in listOf(101, 204, 304)) {
+      assertWithMessage("status=%s without Content-Length", statusCode)
+        .that(ResponseConverter.expectsEmptyBody(GOOGLE_COM_REQUEST, responseInfo(statusCode)))
+        .isTrue()
+      assertWithMessage("status=%s with Content-Length: 0", statusCode)
+        .that(
+          ResponseConverter.expectsEmptyBody(
+            GOOGLE_COM_REQUEST,
+            responseInfo(statusCode, headers = mapOf("Content-Length" to listOf("0"))),
+          )
+        )
+        .isTrue()
+      assertWithMessage("status=%s with unparseable Content-Length", statusCode)
+        .that(
+          ResponseConverter.expectsEmptyBody(
+            GOOGLE_COM_REQUEST,
+            responseInfo(statusCode, headers = mapOf("Content-Length" to listOf("invalid"))),
+          )
+        )
+        .isTrue()
+      assertWithMessage("status=%s with positive Content-Length", statusCode)
+        .that(
+          ResponseConverter.expectsEmptyBody(
+            GOOGLE_COM_REQUEST,
+            responseInfo(statusCode, headers = mapOf("Content-Length" to listOf("10"))),
+          )
+        )
+        .isFalse()
+      assertWithMessage(
+          "status=%s with Content-Length: -1 (matches OkHttp promisesBody)",
+          statusCode,
+        )
+        .that(
+          ResponseConverter.expectsEmptyBody(
+            GOOGLE_COM_REQUEST,
+            responseInfo(statusCode, headers = mapOf("Content-Length" to listOf("-1"))),
+          )
+        )
+        .isTrue()
+      assertWithMessage("status=%s with negative Content-Length (-5)", statusCode)
+        .that(
+          ResponseConverter.expectsEmptyBody(
+            GOOGLE_COM_REQUEST,
+            responseInfo(statusCode, headers = mapOf("Content-Length" to listOf("-5"))),
+          )
+        )
+        .isFalse()
+      assertWithMessage("status=%s with HTTP/1.1 Transfer-Encoding: chunked", statusCode)
+        .that(
+          ResponseConverter.expectsEmptyBody(
+            GOOGLE_COM_REQUEST,
+            responseInfo(
+              statusCode,
+              negotiatedProtocol = "http/1.1",
+              headers = mapOf("Transfer-Encoding" to listOf("chunked")),
+            ),
+          )
+        )
+        .isFalse()
+      assertWithMessage("status=%s with HTTP/2 Transfer-Encoding: chunked", statusCode)
+        .that(
+          ResponseConverter.expectsEmptyBody(
+            GOOGLE_COM_REQUEST,
+            responseInfo(
+              statusCode,
+              negotiatedProtocol = "h2",
+              headers = mapOf("Transfer-Encoding" to listOf("chunked")),
+            ),
+          )
+        )
+        .isTrue()
+    }
+  }
+
+  @Test
+  fun testExpectsEmptyBody_standardStatusCodes_200_205_404() {
+    for (statusCode in listOf(200, 205, 404)) {
+      assertWithMessage("status=%s with Content-Length: 0", statusCode)
+        .that(
+          ResponseConverter.expectsEmptyBody(
+            GOOGLE_COM_REQUEST,
+            responseInfo(statusCode, headers = mapOf("Content-Length" to listOf("0"))),
+          )
+        )
+        .isTrue()
+      assertWithMessage("status=%s with Content-Length: 0 and unknown Content-Encoding", statusCode)
+        .that(
+          ResponseConverter.expectsEmptyBody(
+            GOOGLE_COM_REQUEST,
+            responseInfo(
+              statusCode,
+              headers =
+                mapOf(
+                  "Content-Length" to listOf("0"),
+                  "Content-Encoding" to listOf("custom-encoding"),
+                ),
+            ),
+          )
+        )
+        .isTrue()
+      assertWithMessage("status=%s with Content-Length: 0 and HTTP/1.1 chunked", statusCode)
+        .that(
+          ResponseConverter.expectsEmptyBody(
+            GOOGLE_COM_REQUEST,
+            responseInfo(
+              statusCode,
+              negotiatedProtocol = "http/1.1",
+              headers =
+                mapOf("Content-Length" to listOf("0"), "Transfer-Encoding" to listOf("chunked")),
+            ),
+          )
+        )
+        .isFalse()
+      assertWithMessage("status=%s with Content-Length: 0 and HTTP/2 chunked", statusCode)
+        .that(
+          ResponseConverter.expectsEmptyBody(
+            GOOGLE_COM_REQUEST,
+            responseInfo(
+              statusCode,
+              negotiatedProtocol = "h2",
+              headers =
+                mapOf("Content-Length" to listOf("0"), "Transfer-Encoding" to listOf("chunked")),
+            ),
+          )
+        )
+        .isTrue()
+      assertWithMessage("status=%s with Content-Length: 0 and gzip Content-Encoding", statusCode)
+        .that(
+          ResponseConverter.expectsEmptyBody(
+            GOOGLE_COM_REQUEST,
+            responseInfo(
+              statusCode,
+              headers = mapOf("Content-Length" to listOf("0"), "Content-Encoding" to listOf("gzip")),
+            ),
+          )
+        )
+        .isFalse()
+      assertWithMessage("status=%s without Content-Length", statusCode)
+        .that(ResponseConverter.expectsEmptyBody(GOOGLE_COM_REQUEST, responseInfo(statusCode)))
+        .isFalse()
+      assertWithMessage("status=%s with positive Content-Length", statusCode)
+        .that(
+          ResponseConverter.expectsEmptyBody(
+            GOOGLE_COM_REQUEST,
+            responseInfo(statusCode, headers = mapOf("Content-Length" to listOf("42"))),
+          )
+        )
+        .isFalse()
+    }
+  }
+
+  @Test
+  fun testExpectsEmptyBody_caseInsensitiveHeaders() {
+    assertThat(
+        ResponseConverter.expectsEmptyBody(
+          GOOGLE_COM_REQUEST,
+          responseInfo(200, "http/1.1", mapOf("cOnTeNt-LeNgTh" to listOf("0"))),
+        )
+      )
+      .isTrue()
+    assertThat(
+        ResponseConverter.expectsEmptyBody(
+          GOOGLE_COM_REQUEST,
+          responseInfo(
+            200,
+            "http/1.1",
+            mapOf("cOnTeNt-LeNgTh" to listOf("0"), "tRaNsFeR-eNcOdInG" to listOf("CHUNKED")),
+          ),
+        )
+      )
+      .isFalse()
+    assertThat(
+        ResponseConverter.expectsEmptyBody(
+          GOOGLE_COM_REQUEST,
+          responseInfo(
+            200,
+            "h2",
+            mapOf("cOnTeNt-LeNgTh" to listOf("0"), "cOnTeNt-EnCoDiNg" to listOf("gzip")),
+          ),
+        )
+      )
+      .isFalse()
+  }
+
+  private fun responseInfo(
+    statusCode: Int,
+    negotiatedProtocol: String = "http/1.1",
+    headers: Map<String, List<String>> = emptyMap(),
+  ): UrlResponseInfo {
+    val caseInsensitiveHeaders =
+      sortedMapOf<String, List<String>>(String.CASE_INSENSITIVE_ORDER).apply { putAll(headers) }
+    return object : GoogleComResponseInfo() {
+      override fun getHttpStatusCode(): Int = statusCode
+
+      override fun getNegotiatedProtocol(): String = negotiatedProtocol
+
+      override fun getHeaders(): HeaderBlock =
+        object : HeaderBlock() {
+          override fun getAsList(): List<Map.Entry<String, String>> =
+            caseInsensitiveHeaders.flatMap { (key, values) ->
+              values.map { value -> AbstractMap.SimpleImmutableEntry(key, value) }
+            }
+
+          override fun getAsMap(): Map<String, List<String>> = caseInsensitiveHeaders
+        }
+    }
+  }
+
   private fun assertConvertedProtocol(negotiatedProtocol: String, expectedProtocol: Protocol) {
     val responseInfo =
       object : GoogleComResponseInfo() {

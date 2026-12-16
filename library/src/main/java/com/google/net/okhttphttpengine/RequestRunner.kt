@@ -23,6 +23,7 @@ import androidx.annotation.RequiresExtension
 import androidx.annotation.VisibleForTesting
 import java.io.IOException
 import java.io.InterruptedIOException
+import java.net.ProtocolException
 import java.net.SocketTimeoutException
 import java.nio.ByteBuffer
 import kotlin.time.Duration
@@ -91,6 +92,12 @@ internal class RequestRunner(
   private val allocateBuffer: () -> ByteBuffer = {
     ByteBuffer.allocateDirect(HTTP_ENGINE_BYTE_BUFFER_CAPACITY)
   },
+  /**
+   * Predicate identifying responses known from headers to have an empty body (such as `HEAD`,
+   * `1xx`, `204`, `304`, or `Content-Length: 0`) so [execute] can complete them immediately without
+   * allocating a read buffer or arming [CallTimeout.Watcher].
+   */
+  private val expectsEmptyBody: (UrlResponseInfo) -> Boolean = { false },
 ) {
   constructor(
     urlRequest: UrlRequest,
@@ -100,6 +107,7 @@ internal class RequestRunner(
     eventQueue: CallbackEventQueue,
     requestBodyWriter: RequestBodyWriter?,
     callTimeout: CallTimeout,
+    expectsEmptyBody: (UrlResponseInfo) -> Boolean = { false },
   ) : this(
     urlRequest =
       object : UrlRequestHandle {
@@ -115,6 +123,7 @@ internal class RequestRunner(
     eventQueue = eventQueue,
     requestBodyWriter = requestBodyWriter,
     callTimeout = callTimeout,
+    expectsEmptyBody = expectsEmptyBody,
   )
 
   init {
@@ -133,15 +142,19 @@ internal class RequestRunner(
     when (val event = cancelAndDrainOnThrow { awaitResponseHeaders() }) {
       is Event.ResponseStarted -> {
         val bodySource = cancelAndDrainOnThrow {
-          HttpEngineBodySource(
-            urlRequest = urlRequest,
-            readTimeout = readTimeout,
-            eventQueue = eventQueue,
-            requestBodyWriter = requestBodyWriter,
-            callTimeout = callTimeout,
-            clock = clock,
-            allocateBuffer = allocateBuffer,
-          )
+          if (expectsEmptyBody(event.info)) {
+            completeEmptyResponse(event.info)
+          } else {
+            HttpEngineBodySource(
+              urlRequest = urlRequest,
+              readTimeout = readTimeout,
+              eventQueue = eventQueue,
+              requestBodyWriter = requestBodyWriter,
+              callTimeout = callTimeout,
+              clock = clock,
+              allocateBuffer = allocateBuffer,
+            )
+          }
         }
         bodySource.closeQuietlyOnThrow { Pair(event.info, bodySource) }
       }
@@ -199,6 +212,51 @@ internal class RequestRunner(
       }
       throw t
     }
+
+  /**
+   * Completes an HttpEngine response known from its headers to have an empty body (`HEAD`, `1xx`,
+   * `204`, `304`, or `Content-Length: 0`) before returning to the caller.
+   *
+   * A caller that receives an empty response may close `response.body` (or drop it without reading)
+   * without ever calling `read()`. Without completing the stream here, `HttpEngineBodySource.close`
+   * (or an expiring [CallTimeout.Watcher]) would cancel the underlying `UrlRequest` instead of
+   * letting it reach `onSucceeded()` (see
+   * https://github.com/google/cronet-transport-for-okhttp/issues/56). Issuing a minimal `read()` up
+   * front lets `UrlRequest` reach `onSucceeded()` cleanly (preserving HttpEngine connection reuse,
+   * cache commits, and `SUCCEEDED` telemetry) while avoiding both the 32 KiB direct buffer
+   * allocation and arming [CallTimeout.Watcher] (matching OkHttp's `Exchange.ResponseBodySource`,
+   * which exits `call.timeout()` immediately for zero-length responses).
+   */
+  @Throws(IOException::class)
+  private fun completeEmptyResponse(info: UrlResponseInfo): Source {
+    if (Thread.currentThread().isInterrupted) {
+      throw InterruptedIOException("interrupted")
+    }
+    callTimeout.checkNotExpired()
+    urlRequest.read(ByteBuffer.allocateDirect(1))
+    while (true) {
+      when (val event = eventQueue.pollAndThrowOnTimeout(readTimeout, callTimeout)) {
+        is Event.Succeeded -> {
+          requestBodyWriter?.onTerminalEvent()
+          return EmptyBodySource(readTimeout)
+        }
+        is Event.Failed -> {
+          val ioException = HttpExceptionMapper.toOkHttpIOException(event.exception)
+          callTimeout.checkNotExpired(ioException)
+          throw ioException
+        }
+        is Event.Canceled -> {
+          callTimeout.checkNotExpired()
+          throw IOException("The request was canceled!")
+        }
+        is Event.ReadCompleted ->
+          throw ProtocolException(
+            "Expected empty response body (HTTP ${info.httpStatusCode}) but received data"
+          )
+        else -> error("Unexpected event while completing empty response: $event")
+      }
+    }
+  }
 
   @VisibleForTesting
   internal class HttpEngineBodySource(
@@ -406,6 +464,23 @@ internal class RequestRunner(
       }
       callTimeoutWatcher?.exit()
       cancelAndDrain(urlRequest, eventQueue, requestBodyWriter)
+    }
+  }
+
+  private class EmptyBodySource(readTimeout: Duration) : Source {
+    private val readTimeout: Timeout = readTimeout.toOkioTimeout()
+    private var closed = false
+
+    override fun read(sink: Buffer, byteCount: Long): Long {
+      require(byteCount >= 0) { "byteCount < 0: $byteCount" }
+      check(!closed) { "closed" }
+      return -1
+    }
+
+    override fun timeout(): Timeout = readTimeout
+
+    override fun close() {
+      closed = true
     }
   }
 

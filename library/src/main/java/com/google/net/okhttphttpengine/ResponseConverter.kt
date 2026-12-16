@@ -50,6 +50,32 @@ internal object ResponseConverter {
   private val ENCODINGS_HANDLED_BY_HTTP_ENGINE = setOf("br", "deflate", "gzip", "x-gzip")
 
   /**
+   * Returns `true` if the response is known from the request method and response headers to have an
+   * empty body (`HEAD`, `1xx`, `204`, `304`, or `Content-Length: 0`), matching OkHttp's
+   * `promisesBody()` / `reportedContentLength() == 0L` semantics.
+   *
+   * Returns `false` for invalid combinations that must fail later during response conversion (such
+   * as `204`/`205` with positive `Content-Length`), HTTP/1.x `Transfer-Encoding: chunked`, and
+   * responses whose `Content-Length` applies to a compressed stream decoded by HttpEngine.
+   */
+  fun expectsEmptyBody(request: Request, responseInfo: UrlResponseInfo): Boolean {
+    val protocol = convertProtocol(responseInfo.negotiatedProtocol)
+    val isChunked = isHttp1Chunked(protocol, responseInfo)
+    val contentLengthString =
+      if (keepEncodingAffectedHeaders(responseInfo)) {
+        getLastHeaderValue(CONTENT_LENGTH_HEADER_NAME, responseInfo)
+      } else {
+        null
+      }
+    return reportedContentLength(
+      request,
+      responseInfo.httpStatusCode,
+      contentLengthString,
+      isChunked,
+    ) == 0L
+  }
+
+  /**
    * Creates an OkHttp's Response from the HttpEngine [UrlResponseInfo] and body [Source].
    *
    * This method doesn't fetch the entire body response. As a result, subsequent calls to the
@@ -67,23 +93,7 @@ internal object ResponseConverter {
 
     val contentType = getLastHeaderValue(CONTENT_TYPE_HEADER_NAME, responseInfo)
 
-    // If all content encodings are those known to HttpEngine natively, HttpEngine decodes the body
-    // stream. Otherwise, it's sent to the callbacks verbatim. For consistency with OkHttp, we
-    // only leave the Content-Encoding headers if HttpEngine didn't decode the request. Similarly,
-    // for consistency, we strip the Content-Length header of decoded responses.
-
-    // Theoretically, the content encodings can be scattered across multiple comma separated
-    // Content-Encoding headers. This list contains individual encodings.
-    val contentEncodingItems =
-      responseInfo.headers.asMap[CONTENT_ENCODING_HEADER_NAME]
-        .orEmpty()
-        .flatMap { it.split(',') }
-        .map { it.trim() }
-        .filter { it.isNotEmpty() }
-
-    val keepEncodingAffectedHeaders =
-      contentEncodingItems.isEmpty() ||
-        !ENCODINGS_HANDLED_BY_HTTP_ENGINE.containsAll(contentEncodingItems)
+    val keepEncodingAffectedHeaders = keepEncodingAffectedHeaders(responseInfo)
 
     val contentLengthString =
       if (keepEncodingAffectedHeaders) {
@@ -93,10 +103,7 @@ internal object ResponseConverter {
       }
 
     val protocol = convertProtocol(responseInfo.negotiatedProtocol)
-    val isChunked =
-      (protocol == Protocol.HTTP_1_0 || protocol == Protocol.HTTP_1_1) &&
-        getLastHeaderValue(TRANSFER_ENCODING_HEADER_NAME, responseInfo)
-          .equals("chunked", ignoreCase = true)
+    val isChunked = isHttp1Chunked(protocol, responseInfo)
 
     responseBuilder
       .request(request)
@@ -226,6 +233,30 @@ internal object ResponseConverter {
       // default to HTTP_1_1 to match OkHttp's behavior when ALPN is absent.
       else -> Protocol.HTTP_1_1
     }
+
+  private fun keepEncodingAffectedHeaders(responseInfo: UrlResponseInfo): Boolean {
+    // If all content encodings are those known to HttpEngine natively, HttpEngine decodes the body
+    // stream. Otherwise, it's sent to the callbacks verbatim. For consistency with OkHttp, we
+    // only leave the Content-Encoding headers if HttpEngine didn't decode the request. Similarly,
+    // for consistency, we strip the Content-Length header of decoded responses.
+
+    // Theoretically, the content encodings can be scattered across multiple comma separated
+    // Content-Encoding headers. This list contains individual encodings.
+    val contentEncodingItems =
+      responseInfo.headers.asMap[CONTENT_ENCODING_HEADER_NAME]
+        .orEmpty()
+        .flatMap { it.split(',') }
+        .map { it.trim() }
+        .filter { it.isNotEmpty() }
+
+    return contentEncodingItems.isEmpty() ||
+      !ENCODINGS_HANDLED_BY_HTTP_ENGINE.containsAll(contentEncodingItems)
+  }
+
+  private fun isHttp1Chunked(protocol: Protocol, responseInfo: UrlResponseInfo): Boolean =
+    (protocol == Protocol.HTTP_1_0 || protocol == Protocol.HTTP_1_1) &&
+      getLastHeaderValue(TRANSFER_ENCODING_HEADER_NAME, responseInfo)
+        .equals("chunked", ignoreCase = true)
 
   /** Returns the last header value for the given name, or null if the header isn't present. */
   private fun getLastHeaderValue(name: String, responseInfo: UrlResponseInfo): String? =

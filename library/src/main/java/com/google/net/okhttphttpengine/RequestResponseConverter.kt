@@ -101,6 +101,7 @@ internal class RequestResponseConverter(private val httpEngine: HttpEngine) {
           eventQueue,
           requestBodyWriter,
           callTimeout,
+          expectsEmptyBody = { ResponseConverter.expectsEmptyBody(okHttpRequest, it) },
         )
         .execute()
     return bodySource.closeQuietlyOnThrow {
