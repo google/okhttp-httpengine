@@ -89,8 +89,7 @@ private constructor(
    * which intentionally throw `InterruptedIOException("timeout")` rather than
    * `SocketTimeoutException` to represent overall call-level timeouts.
    */
-  @Throws(InterruptedIOException::class)
-  fun throwTimedOut(cause: IOException? = null): Nothing {
+  private fun throwTimedOut(cause: IOException?): Nothing {
     call?.cancel()
     throw InterruptedIOException("timeout").apply {
       if (cause != null) {
