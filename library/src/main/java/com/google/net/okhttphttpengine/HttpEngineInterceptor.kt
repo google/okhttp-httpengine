@@ -298,8 +298,8 @@ class HttpEngineInterceptor private constructor(private val onIntercept: OnInter
       CookieHandler.execute(request, chain.cookieJar) { requestWithCookies ->
         RequestResponseConverter.execute(
           requestWithCookies,
-          chain.readTimeoutMillis(),
-          chain.writeTimeoutMillis(),
+          chain.readTimeoutMillis().fromOkHttpTimeoutToDuration(),
+          chain.writeTimeoutMillis().fromOkHttpTimeoutToDuration(),
           chain.call(),
         )
       }

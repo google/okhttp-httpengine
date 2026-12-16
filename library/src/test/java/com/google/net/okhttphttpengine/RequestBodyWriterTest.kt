@@ -35,9 +35,14 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit.MILLISECONDS
 import java.util.concurrent.TimeUnit.SECONDS
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.Duration.Companion.seconds
 import okhttp3.MediaType
 import okhttp3.RequestBody
 import okio.Buffer
@@ -404,10 +409,67 @@ class RequestBodyWriterTest {
   }
 
   @Test
+  fun testAwaitingUpload_transitionsAcrossWriteInterruptAndRewind() {
+    // 1. Interrupted by HttpEngine (e.g. early response) during write -> awaitingUpload is false.
+    val interruptedWriter =
+      createWriter(TestRequestBody(TestUtils.generateRandomBytesArray(16 * 1024)))
+    assertThat(interruptedWriter.awaitingUpload).isTrue()
+    val interruptedSink = TestUploadDataSink()
+    uploadDataProvider.read(interruptedSink, ByteBuffer.allocateDirect(8 * 1024))
+    val interruptedRead = eventQueue.takeUninterruptibly() as Event.UploadRead
+    val responseInfo = TestResponseInfo(413)
+    enqueueEvent(Event.ResponseStarted(responseInfo))
+    assertThat(interruptedWriter.handleUploadEvent(interruptedRead))
+      .isEqualTo(Event.ResponseStarted(responseInfo))
+    assertThat(interruptedWriter.awaitingUpload).isFalse()
+
+    // 2. Interrupted mid-upload by UploadRewind after first chunk completes -> awaitingUpload
+    // becomes false on writeBody() return, then resets to true on repeatable rewind.
+    val rewindWriter = createWriter(TestRequestBody(TestUtils.generateRandomBytesArray(16 * 1024)))
+    assertThat(rewindWriter.awaitingUpload).isTrue()
+    val rewindSink = TestUploadDataSink()
+    val chunk1Sink = TestUploadDataSink()
+    val rewindProducer = executor.submit {
+      uploadDataProvider.read(chunk1Sink, ByteBuffer.allocateDirect(8 * 1024))
+      assertThat(chunk1Sink.waitForCallback()).isFalse()
+      uploadDataProvider.rewind(rewindSink)
+      rewindSink.waitForRewindCallback()
+    }
+    val chunk1Read = eventQueue.takeUninterruptibly() as Event.UploadRead
+    val rewindEvent = rewindWriter.handleUploadEvent(chunk1Read)
+    assertThat(rewindEvent).isEqualTo(Event.UploadRewind(rewindSink))
+    assertThat(rewindWriter.awaitingUpload).isFalse()
+    assertThat(rewindWriter.handleUploadEvent(rewindEvent as Event.UploadRewind)).isNull()
+    assertThat(rewindWriter.awaitingUpload).isTrue()
+    rewindProducer.get(5, SECONDS)
+
+    // 3. Normal upload completion -> awaitingUpload becomes false.
+    val smallWriter = createWriter(TestRequestBody(ByteArray(16)))
+    assertThat(smallWriter.awaitingUpload).isTrue()
+    val completeSink = TestUploadDataSink()
+    uploadDataProvider.read(completeSink, ByteBuffer.allocateDirect(64))
+    val completeRead = eventQueue.takeUninterruptibly() as Event.UploadRead
+    assertThat(smallWriter.handleUploadEvent(completeRead)).isNull()
+    assertThat(smallWriter.awaitingUpload).isFalse()
+
+    // 4. One-shot rewind fails -> awaitingUpload becomes false.
+    val oneShotWriter = createWriter(TestRequestBody(ByteArray(16), isOneShot = true))
+    assertThat(oneShotWriter.awaitingUpload).isTrue()
+    val oneShotRewindSink = TestUploadDataSink()
+    uploadDataProvider.rewind(oneShotRewindSink)
+    val oneShotRewind = eventQueue.takeUninterruptibly() as Event.UploadRewind
+    assertThat(oneShotWriter.handleUploadEvent(oneShotRewind)).isNull()
+    assertThrows(UnsupportedOperationException::class.java) {
+      oneShotRewindSink.waitForRewindCallback()
+    }
+    assertThat(oneShotWriter.awaitingUpload).isFalse()
+  }
+
+  @Test
   fun testWriteTimeout() {
     val content = TestUtils.generateRandomBytesArray(16 * 1024)
     val requestBody = TestRequestBody(content)
-    val writer = createWriter(requestBody, writeTimeoutMillis = 100)
+    val writer = createWriter(requestBody, writeTimeout = 100.milliseconds)
 
     val firstSink = TestUploadDataSink()
     uploadDataProvider.read(firstSink, ByteBuffer.allocateDirect(8 * 1024))
@@ -421,6 +483,67 @@ class RequestBodyWriterTest {
     assertThat(thrown.suppressed).isEmpty()
     assertThat(firstSink.waitForCallback()).isFalse()
     assertThat(Thread.currentThread().isInterrupted).isFalse()
+  }
+
+  @Test
+  fun testSinkTimeout_reflectsWriteTimeoutMillisAndCanBeOverridden() {
+    var observedTimeoutNanos = -1L
+    val requestBody =
+      object : RequestBody() {
+        override fun contentType(): MediaType? = null
+
+        override fun contentLength(): Long = 16 * 1024L
+
+        override fun writeTo(sink: BufferedSink) {
+          observedTimeoutNanos = sink.timeout().timeoutNanos()
+          sink.timeout().timeout(50, MILLISECONDS)
+          sink.write(ByteArray(8 * 1024))
+          sink.flush()
+          sink.write(ByteArray(8 * 1024))
+          sink.flush()
+        }
+      }
+    val writer = createWriter(requestBody, writeTimeout = 10.seconds)
+
+    val firstSink = TestUploadDataSink()
+    uploadDataProvider.read(firstSink, ByteBuffer.allocateDirect(8 * 1024))
+    val firstRead = eventQueue.takeUninterruptibly() as Event.UploadRead
+
+    assertThrows(SocketTimeoutException::class.java) { writer.handleUploadEvent(firstRead) }
+    assertThat(observedTimeoutNanos).isEqualTo(MILLISECONDS.toNanos(10_000))
+    assertThat(firstSink.waitForCallback()).isFalse()
+  }
+
+  @Test
+  fun testSinkTimeout_deadlineExceededWhileActiveReadHeld_failsUpload() {
+    val nowNanos = AtomicLong(1_000_000_000L)
+    val requestBody =
+      object : RequestBody() {
+        override fun contentType(): MediaType? = null
+
+        override fun contentLength(): Long = 8 * 1024L
+
+        override fun writeTo(sink: BufferedSink) {
+          sink.timeout().deadlineNanoTime(nowNanos.get() - 1L)
+          sink.write(ByteArray(8 * 1024))
+          sink.flush()
+        }
+      }
+    val writer =
+      RequestBodyWriter(
+        requestBody,
+        requestBody.contentLength(),
+        writeTimeout = 10.seconds,
+        eventQueue = eventQueue,
+        clock = MonotonicClock { MonotonicTimestamp(nowNanos.get()) },
+      )
+
+    val firstSink = TestUploadDataSink()
+    uploadDataProvider.read(firstSink, ByteBuffer.allocateDirect(8 * 1024))
+    val firstRead = eventQueue.takeUninterruptibly() as Event.UploadRead
+
+    assertThrows(SocketTimeoutException::class.java) { writer.handleUploadEvent(firstRead) }
+    assertThat(firstSink.isDone()).isFalse()
   }
 
   @Test
@@ -443,7 +566,7 @@ class RequestBodyWriterTest {
           } catch (_: Throwable) {}
         }
       }
-    val writer = createWriter(requestBody, writeTimeoutMillis = 100)
+    val writer = createWriter(requestBody, writeTimeout = 100.milliseconds)
     val firstSink = TestUploadDataSink()
     uploadDataProvider.read(firstSink, ByteBuffer.allocateDirect(8 * 1024))
     val firstRead = eventQueue.takeUninterruptibly() as Event.UploadRead
@@ -476,7 +599,7 @@ class RequestBodyWriterTest {
           }
         }
       }
-    val writer = createWriter(requestBody, writeTimeoutMillis = 100)
+    val writer = createWriter(requestBody, writeTimeout = 100.milliseconds)
     val firstSink = TestUploadDataSink()
     uploadDataProvider.read(firstSink, ByteBuffer.allocateDirect(8 * 1024))
     val firstRead = eventQueue.takeUninterruptibly() as Event.UploadRead
@@ -512,7 +635,7 @@ class RequestBodyWriterTest {
           }
         }
       }
-    val writer = createWriter(requestBody, writeTimeoutMillis = 100)
+    val writer = createWriter(requestBody, writeTimeout = 100.milliseconds)
     val firstSink = TestUploadDataSink()
     uploadDataProvider.read(firstSink, ByteBuffer.allocateDirect(8 * 1024))
     val firstRead = eventQueue.takeUninterruptibly() as Event.UploadRead
@@ -542,7 +665,7 @@ class RequestBodyWriterTest {
           sink.flush()
         }
       }
-    val writer = createWriter(requestBody, writeTimeoutMillis = 60_000)
+    val writer = createWriter(requestBody, writeTimeout = 60.seconds)
     val firstSink = TestUploadDataSink()
     uploadDataProvider.read(firstSink, ByteBuffer.allocateDirect(8 * 1024))
     val firstRead = eventQueue.takeUninterruptibly() as Event.UploadRead
@@ -1226,7 +1349,7 @@ class RequestBodyWriterTest {
           sink.flush()
         }
       }
-    val writer = createWriter(requestBody, writeTimeoutMillis = 60_000)
+    val writer = createWriter(requestBody, writeTimeout = 60.seconds)
     val firstSink = TestUploadDataSink()
     uploadDataProvider.read(firstSink, ByteBuffer.allocateDirect(8192))
     val firstRead = eventQueue.takeUninterruptibly() as Event.UploadRead
@@ -1278,7 +1401,7 @@ class RequestBodyWriterTest {
           throw FileNotFoundException("Disk read failure with buffered bytes")
         }
       }
-    val writer1 = createWriter(body1, writeTimeoutMillis = 60_000)
+    val writer1 = createWriter(body1, writeTimeout = 60.seconds)
     val firstSink1 = TestUploadDataSink()
     val firstBuffer1 = ByteBuffer.allocateDirect(8 * 1024)
     uploadDataProvider.read(firstSink1, firstBuffer1)
@@ -1309,7 +1432,7 @@ class RequestBodyWriterTest {
           throw FileNotFoundException("Disk read failure between chunks")
         }
       }
-    val writer2 = createWriter(body2, writeTimeoutMillis = 60_000)
+    val writer2 = createWriter(body2, writeTimeout = 60.seconds)
     val firstSink2 = TestUploadDataSink()
     uploadDataProvider.read(firstSink2, ByteBuffer.allocateDirect(8 * 1024))
     val firstRead2 = eventQueue.takeUninterruptibly() as Event.UploadRead
@@ -1377,11 +1500,11 @@ class RequestBodyWriterTest {
 
   private fun createWriter(
     requestBody: RequestBody,
-    writeTimeoutMillis: Long = NO_TIMEOUT,
+    writeTimeout: Duration = Duration.INFINITE,
     contentLength: Long = requestBody.contentLength(),
   ): RequestBodyWriter {
     uploadDataProvider = eventQueue.UploadDataProvider(contentLength)
-    return RequestBodyWriter(requestBody, contentLength, writeTimeoutMillis, eventQueue)
+    return RequestBodyWriter(requestBody, contentLength, writeTimeout, eventQueue)
   }
 
   private fun enqueueEvent(event: Event) {
@@ -1579,7 +1702,6 @@ class RequestBodyWriterTest {
 
   companion object {
     private const val KB_56 = 56 * 1024
-    private const val NO_TIMEOUT = 0L
 
     // Lazy so loading RequestBodyWriterTest on devices without HttpEngine does not initialize
     // android.net.http.UrlRequest before RequiresHttpEngineRule skips the test.

@@ -22,7 +22,9 @@ import android.os.Build
 import androidx.annotation.RequiresExtension
 import java.io.IOException
 import java.io.InterruptedIOException
+import java.net.SocketTimeoutException
 import java.nio.ByteBuffer
+import kotlin.time.Duration
 import okio.Buffer
 import okio.Source
 import okio.Timeout
@@ -51,6 +53,16 @@ internal inline fun <T> ByteBuffer.withMaxRemaining(
 }
 
 /**
+ * Minimal handle over HttpEngine's [UrlRequest] operations needed by [RequestRunner], enabling
+ * deterministic unit testing without mocking platform [UrlRequest] instances.
+ */
+internal interface UrlRequestHandle {
+  fun read(buffer: ByteBuffer)
+
+  fun cancel()
+}
+
+/**
  * Drives an HttpEngine [UrlRequest] on the calling (user) thread by consuming [Event]s from
  * [eventQueue], translating HttpEngine's asynchronous callbacks into synchronous OkHttp execution:
  * 1. [execute] streams any request body via [requestBodyWriter] and blocks until the
@@ -60,13 +72,36 @@ internal inline fun <T> ByteBuffer.withMaxRemaining(
  */
 @RequiresExtension(extension = Build.VERSION_CODES.S, version = 7)
 internal class RequestRunner(
-  private val urlRequest: UrlRequest,
-  private val readTimeoutMillis: Long,
+  private val urlRequest: UrlRequestHandle,
+  private val readTimeout: Duration,
+  private val writeTimeout: Duration,
   private val eventQueue: CallbackEventQueue,
   private val requestBodyWriter: RequestBodyWriter?,
+  /** Monotonic clock used to evaluate deadlines on [HttpEngineBodySource.timeout]. */
+  private val clock: MonotonicClock = MonotonicClock.SYSTEM,
 ) {
+  constructor(
+    urlRequest: UrlRequest,
+    readTimeout: Duration,
+    writeTimeout: Duration,
+    eventQueue: CallbackEventQueue,
+    requestBodyWriter: RequestBodyWriter?,
+  ) : this(
+    urlRequest =
+      object : UrlRequestHandle {
+        override fun read(buffer: ByteBuffer) = urlRequest.read(buffer)
+
+        override fun cancel() = urlRequest.cancel()
+      },
+    readTimeout = readTimeout,
+    writeTimeout = writeTimeout,
+    eventQueue = eventQueue,
+    requestBodyWriter = requestBodyWriter,
+  )
+
   init {
-    require(readTimeoutMillis >= 0)
+    require(readTimeout > Duration.ZERO) { "readTimeout must be positive: $readTimeout" }
+    require(writeTimeout > Duration.ZERO) { "writeTimeout must be positive: $writeTimeout" }
   }
 
   /**
@@ -80,7 +115,16 @@ internal class RequestRunner(
     try {
       var nextEvent: Event? = null
       while (true) {
-        val event = nextEvent ?: eventQueue.take()
+        // Note: HttpEngine does not expose connection lifecycle events, so any connection setup
+        // time (DNS, TCP/QUIC connect, TLS handshake) before the first upload read or response
+        // headers is charged against writeTimeout / readTimeout here.
+        val event =
+          when {
+            nextEvent != null -> nextEvent
+            requestBodyWriter?.awaitingUpload == true ->
+              eventQueue.pollAndThrowOnTimeout(writeTimeout)
+            else -> eventQueue.pollAndThrowOnTimeout(readTimeout)
+          }
         nextEvent = null
         when (event) {
           is Event.Upload -> nextEvent = checkNotNull(requestBodyWriter).handleUploadEvent(event)
@@ -135,6 +179,11 @@ internal class RequestRunner(
 
   private inner class HttpEngineBodySource : Source {
 
+    // Exposed via Source.timeout() as a mutable okio.Timeout so callers can inspect or dynamically
+    // adjust per-read timeouts and deadlines (an immutable Duration cannot satisfy
+    // Source.timeout()).
+    private val timeout: Timeout = readTimeout.toOkioTimeout()
+
     /** This buffer is used for reading data from the network and for writing it downstream. */
     private var buffer: ByteBuffer? = ByteBuffer.allocateDirect(HTTP_ENGINE_BYTE_BUFFER_CAPACITY)
 
@@ -164,6 +213,12 @@ internal class RequestRunner(
         buffer = null
         cancelAndDrain()
         throw InterruptedIOException("interrupted")
+      }
+
+      if (timeout.isDeadlineExpired(clock)) {
+        buffer = null
+        cancelAndDrain()
+        throw SocketTimeoutException("timeout")
       }
 
       val localBuffer = buffer!!
@@ -232,7 +287,7 @@ internal class RequestRunner(
       var readCompleted = false
       try {
         while (true) {
-          val event = eventQueue.pollWithTimeout(readTimeoutMillis)
+          val event = eventQueue.pollAndThrowOnTimeout(timeout, clock)
           when (event) {
             is Event.Failed -> throw HttpExceptionMapper.toOkHttpIOException(event.exception)
             is Event.Succeeded -> return false
@@ -254,9 +309,7 @@ internal class RequestRunner(
       }
     }
 
-    override fun timeout(): Timeout =
-      // TODO: This should likely respect the OkHttp timeout somehow
-      Timeout.NONE
+    override fun timeout(): Timeout = timeout
 
     override fun close() {
       if (closed) {

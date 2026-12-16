@@ -19,6 +19,7 @@ package com.google.net.okhttphttpengine
 import android.net.http.CallbackException
 import android.net.http.HeaderBlock
 import android.net.http.NetworkException
+import android.net.http.UploadDataSink
 import android.net.http.UrlRequest
 import android.net.http.UrlResponseInfo
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -28,7 +29,27 @@ import java.net.ConnectException
 import java.net.SocketException
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
+import java.nio.ByteBuffer
+import java.nio.charset.StandardCharsets.UTF_8
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.Future
+import java.util.concurrent.TimeUnit.MILLISECONDS
+import java.util.concurrent.TimeUnit.SECONDS
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.Duration.Companion.seconds
+import okhttp3.MediaType
+import okhttp3.RequestBody
 import okio.Buffer
+import okio.BufferedSink
+import okio.buffer
+import org.junit.After
 import org.junit.Assert.assertThrows
 import org.junit.Before
 import org.junit.Rule
@@ -38,30 +59,34 @@ import org.junit.runner.RunWith
 import org.mockito.Mockito.mock
 
 @RunWith(AndroidJUnit4::class)
-@RequiresHttpEngine("Directly uses RequestRunner with android.net.http types")
+@RequiresHttpEngine("Directly uses android.net.http.UrlResponseInfo and UploadDataSink")
 class RequestRunnerTest {
 
   @get:Rule val requiresHttpEngine = RequiresHttpEngineRule()
 
-  @get:Rule val globalTimeout = Timeout.seconds(5)
+  @get:Rule val globalTimeout = Timeout.seconds(10)
 
+  private lateinit var executor: ExecutorService
   private lateinit var eventQueue: CallbackEventQueue
-  private lateinit var runner: RequestRunner
+  private lateinit var uploadDataProvider: CallbackEventQueue.UploadDataProvider
 
   @Before
   fun setUp() {
+    executor = Executors.newSingleThreadExecutor()
     eventQueue = CallbackEventQueue()
-    runner =
-      RequestRunner(
-        urlRequest = dummyUrlRequest,
-        readTimeoutMillis = 1_000,
-        eventQueue = eventQueue,
-        requestBodyWriter = null,
-      )
+    uploadDataProvider = eventQueue.UploadDataProvider(-1)
+  }
+
+  @After
+  fun tearDown() {
+    if (::executor.isInitialized) {
+      executor.shutdownNow()
+    }
   }
 
   @Test
   fun execute_failedWithHostnameNotResolved_throwsUnknownHostException() {
+    val runner = newErrorMappingRunner()
     val failure = FakeNetworkException(NetworkException.ERROR_HOSTNAME_NOT_RESOLVED, "dns failed")
     eventQueue.onFailed(dummyUrlRequest, null, failure)
 
@@ -73,6 +98,7 @@ class RequestRunnerTest {
 
   @Test
   fun execute_failedWithConnectionRefused_throwsConnectException() {
+    val runner = newErrorMappingRunner()
     val failure = FakeNetworkException(NetworkException.ERROR_CONNECTION_REFUSED, "refused")
     eventQueue.onFailed(dummyUrlRequest, null, failure)
 
@@ -84,6 +110,7 @@ class RequestRunnerTest {
 
   @Test
   fun execute_failedWithOther_throwsIOExceptionWithOriginalCause() {
+    val runner = newErrorMappingRunner()
     val failure = FakeNetworkException(NetworkException.ERROR_OTHER, "net::ERR_CERT_INVALID")
     eventQueue.onFailed(dummyUrlRequest, null, failure)
 
@@ -96,6 +123,7 @@ class RequestRunnerTest {
 
   @Test
   fun execute_failedWithCallbackException_throwsIOExceptionPreservingCauseChain() {
+    val runner = newErrorMappingRunner()
     val rootCause = UnsupportedOperationException("Body is one-shot")
     val failure = FakeCallbackException("Exception received from UploadDataProvider", rootCause)
     eventQueue.onFailed(dummyUrlRequest, null, failure)
@@ -110,7 +138,8 @@ class RequestRunnerTest {
 
   @Test
   fun bodyRead_failedWithConnectionReset_throwsSocketException() {
-    val responseInfo = FakeUrlResponseInfo()
+    val runner = newErrorMappingRunner()
+    val responseInfo = FakeResponseInfo(200)
     eventQueue.onResponseStarted(dummyUrlRequest, responseInfo)
     val (_, source) = runner.execute()
 
@@ -126,7 +155,8 @@ class RequestRunnerTest {
 
   @Test
   fun bodyRead_failedWithTimedOut_throwsSocketTimeoutException() {
-    val responseInfo = FakeUrlResponseInfo()
+    val runner = newErrorMappingRunner()
+    val responseInfo = FakeResponseInfo(200)
     eventQueue.onResponseStarted(dummyUrlRequest, responseInfo)
     val (_, source) = runner.execute()
 
@@ -141,7 +171,8 @@ class RequestRunnerTest {
 
   @Test
   fun bodyRead_failedWithOther_throwsIOExceptionWithOriginalCause() {
-    val responseInfo = FakeUrlResponseInfo()
+    val runner = newErrorMappingRunner()
+    val responseInfo = FakeResponseInfo(200)
     eventQueue.onResponseStarted(dummyUrlRequest, responseInfo)
     val (_, source) = runner.execute()
 
@@ -156,6 +187,296 @@ class RequestRunnerTest {
     assertThat(thrown).hasCauseThat().isSameInstanceAs(failure)
   }
 
+  @Test
+  fun testExecute_noBody_timesOutWaitingForResponseHeaders() {
+    val fakeRequest = FakeUrlRequestHandle(eventQueue)
+    val runner =
+      RequestRunner(
+        urlRequest = fakeRequest,
+        readTimeout = 50.milliseconds,
+        writeTimeout = 10.seconds,
+        eventQueue = eventQueue,
+        requestBodyWriter = null,
+      )
+
+    assertThrows(SocketTimeoutException::class.java) { runner.execute() }
+    assertThat(fakeRequest.cancelCount.get()).isEqualTo(1)
+    assertThat(eventQueue.finished).isTrue()
+  }
+
+  @Test
+  fun testExecute_noBody_zeroReadTimeout_waitsForDelayedHeaders() {
+    val fakeRequest = FakeUrlRequestHandle(eventQueue)
+    val responseInfo = FakeResponseInfo(200)
+    val runner =
+      RequestRunner(
+        urlRequest = fakeRequest,
+        readTimeout = Duration.INFINITE,
+        writeTimeout = 50.milliseconds,
+        eventQueue = eventQueue,
+        requestBodyWriter = null,
+      )
+
+    val producer = executor.submit {
+      Thread.sleep(100)
+      eventQueue.onResponseStarted(dummyUrlRequest, responseInfo)
+    }
+
+    val (info, source) = runner.execute()
+    try {
+      assertThat(info).isSameInstanceAs(responseInfo)
+      assertThat(fakeRequest.cancelCount.get()).isEqualTo(0)
+    } finally {
+      source.close()
+      producer.get()
+    }
+  }
+
+  @Test
+  fun testExecute_withBody_timesOutWaitingForFirstUploadReadUsingWriteTimeout() {
+    val fakeRequest = FakeUrlRequestHandle(eventQueue)
+    val body = fixedBody("hello")
+    val writer = RequestBodyWriter(body, body.contentLength(), 50.milliseconds, eventQueue)
+    val runner =
+      RequestRunner(
+        urlRequest = fakeRequest,
+        readTimeout = 10.seconds,
+        writeTimeout = 50.milliseconds,
+        eventQueue = eventQueue,
+        requestBodyWriter = writer,
+      )
+
+    assertThrows(SocketTimeoutException::class.java) { runner.execute() }
+    assertThat(fakeRequest.cancelCount.get()).isEqualTo(1)
+    assertThat(eventQueue.finished).isTrue()
+  }
+
+  @Test
+  fun testExecute_withBody_waitsForResponseHeadersUsingReadTimeoutAfterUploadCompletes() {
+    val fakeRequest = FakeUrlRequestHandle(eventQueue)
+    val body = fixedBody("hello")
+    val writer = RequestBodyWriter(body, body.contentLength(), 10.seconds, eventQueue)
+    val runner =
+      RequestRunner(
+        urlRequest = fakeRequest,
+        readTimeout = 50.milliseconds,
+        writeTimeout = 10.seconds,
+        eventQueue = eventQueue,
+        requestBodyWriter = writer,
+      )
+
+    val uploadSink = FakeUploadDataSink()
+    uploadDataProvider.read(uploadSink, ByteBuffer.allocateDirect(64))
+
+    // Upload finishes immediately, then response headers never arrive -> readTimeout (50ms) fires.
+    assertThrows(SocketTimeoutException::class.java) { runner.execute() }
+    assertThat(uploadSink.readSucceeded.get()).isTrue()
+    assertThat(fakeRequest.cancelCount.get()).isEqualTo(1)
+    assertThat(eventQueue.finished).isTrue()
+  }
+
+  @Test
+  fun testExecute_withBody_afterUploadRewind_waitsForNextUploadReadUsingWriteTimeout() {
+    val fakeRequest = FakeUrlRequestHandle(eventQueue)
+    val body = fixedBody("hello")
+    val writer = RequestBodyWriter(body, body.contentLength(), 50.milliseconds, eventQueue)
+    val runner =
+      RequestRunner(
+        urlRequest = fakeRequest,
+        readTimeout = 10.seconds,
+        writeTimeout = 50.milliseconds,
+        eventQueue = eventQueue,
+        requestBodyWriter = writer,
+      )
+
+    val rewindSink = FakeUploadDataSink()
+    val firstSink =
+      FakeUploadDataSink(onReadSucceededCallback = { uploadDataProvider.rewind(rewindSink) })
+    uploadDataProvider.read(firstSink, ByteBuffer.allocateDirect(64))
+
+    // First upload completes, HttpEngine requests rewind, then stalls before the rewound
+    // UploadRead -> writeTimeout (50ms) fires instead of readTimeout (10s).
+    assertThrows(SocketTimeoutException::class.java) { runner.execute() }
+    assertThat(firstSink.readSucceeded.get()).isTrue()
+    assertThat(rewindSink.rewindSucceeded.get()).isTrue()
+    assertThat(fakeRequest.cancelCount.get()).isEqualTo(1)
+  }
+
+  @Test
+  fun testExecute_withOneShotBody_afterUploadRewind_waitsForFailureUsingReadTimeout() {
+    val fakeRequest = FakeUrlRequestHandle(eventQueue)
+    val body = fixedBody("hello", isOneShot = true)
+    val writer = RequestBodyWriter(body, body.contentLength(), 10.seconds, eventQueue)
+    val runner =
+      RequestRunner(
+        urlRequest = fakeRequest,
+        readTimeout = 50.milliseconds,
+        writeTimeout = 10.seconds,
+        eventQueue = eventQueue,
+        requestBodyWriter = writer,
+      )
+
+    val rewindSink = FakeUploadDataSink()
+    val firstSink =
+      FakeUploadDataSink(onReadSucceededCallback = { uploadDataProvider.rewind(rewindSink) })
+    uploadDataProvider.read(firstSink, ByteBuffer.allocateDirect(64))
+
+    // First upload completes, HttpEngine requests rewind, RequestBodyWriter fails the rewind
+    // because the body is one-shot (next expected event is Failed, not UploadRead), then HttpEngine
+    // stalls -> readTimeout (50ms) fires instead of writeTimeout (10s).
+    assertThrows(SocketTimeoutException::class.java) { runner.execute() }
+    assertThat(firstSink.readSucceeded.get()).isTrue()
+    assertThat(rewindSink.rewindSucceeded.get()).isFalse()
+    assertThat(rewindSink.rewindError.get()).isInstanceOf(UnsupportedOperationException::class.java)
+    assertThat(fakeRequest.cancelCount.get()).isEqualTo(1)
+  }
+
+  @Test
+  fun testBodySource_timeout_reflectsReadTimeoutAndCanBeOverridden() {
+    val fakeRequest = FakeUrlRequestHandle(eventQueue)
+    eventQueue.onResponseStarted(dummyUrlRequest, FakeResponseInfo(200))
+    val runner =
+      RequestRunner(
+        urlRequest = fakeRequest,
+        readTimeout = 10.seconds,
+        writeTimeout = 10.seconds,
+        eventQueue = eventQueue,
+        requestBodyWriter = null,
+      )
+
+    val (_, source) = runner.execute()
+    source.use {
+      assertThat(source.timeout().timeoutNanos()).isEqualTo(MILLISECONDS.toNanos(10_000))
+      assertThat(source.timeout().hasDeadline()).isFalse()
+
+      // Shorten the per-read timeout dynamically via Source.timeout().
+      source.timeout().timeout(50, MILLISECONDS)
+      assertThrows(SocketTimeoutException::class.java) { source.read(Buffer(), 16) }
+      assertThat(fakeRequest.cancelCount.get()).isEqualTo(1)
+    }
+  }
+
+  @Test
+  fun testBodySource_timeout_clearTimeoutDisablesReadTimeout() {
+    val readStarted = CountDownLatch(1)
+    var producerFuture: Future<*>? = null
+    val responseInfo = FakeResponseInfo(200)
+    val fakeRequest =
+      FakeUrlRequestHandle(eventQueue) { buffer ->
+        readStarted.countDown()
+        producerFuture = executor.submit {
+          Thread.sleep(120)
+          buffer.put("ok".toByteArray(UTF_8))
+          eventQueue.onReadCompleted(dummyUrlRequest, responseInfo, buffer)
+        }
+      }
+    eventQueue.onResponseStarted(dummyUrlRequest, responseInfo)
+    val runner =
+      RequestRunner(
+        urlRequest = fakeRequest,
+        readTimeout = 30.milliseconds,
+        writeTimeout = 10.seconds,
+        eventQueue = eventQueue,
+        requestBodyWriter = null,
+      )
+
+    val (_, source) = runner.execute()
+    try {
+      source.use {
+        source.timeout().clearTimeout()
+        assertThat(source.timeout().timeoutNanos()).isEqualTo(0L)
+
+        val sink = Buffer()
+        assertThat(source.read(sink, 16)).isEqualTo(2L)
+        assertThat(readStarted.await(5, SECONDS)).isTrue()
+        assertThat(sink.readUtf8()).isEqualTo("ok")
+      }
+    } finally {
+      producerFuture?.get(5, SECONDS)
+    }
+  }
+
+  @Test
+  fun testBodySource_timeout_deadlineExceededWithBufferedData_cancelsAndThrows() {
+    val nowNanos = AtomicLong(1_000_000_000L)
+    val responseInfo = FakeResponseInfo(200)
+    val fakeRequest =
+      FakeUrlRequestHandle(eventQueue) { buffer ->
+        buffer.put("0123456789abcdef".toByteArray(UTF_8))
+        eventQueue.onReadCompleted(dummyUrlRequest, responseInfo, buffer)
+      }
+    eventQueue.onResponseStarted(dummyUrlRequest, responseInfo)
+    val runner =
+      RequestRunner(
+        urlRequest = fakeRequest,
+        readTimeout = 10.seconds,
+        writeTimeout = 10.seconds,
+        eventQueue = eventQueue,
+        requestBodyWriter = null,
+        clock = MonotonicClock { MonotonicTimestamp(nowNanos.get()) },
+      )
+
+    val (_, source) = runner.execute()
+    source.use {
+      source.timeout().deadlineNanoTime(nowNanos.get() + MILLISECONDS.toNanos(100))
+
+      // First read fills the internal 32 KiB direct buffer and consumes only 4 bytes.
+      val firstChunk = Buffer()
+      assertThat(source.read(firstChunk, 4)).isEqualTo(4L)
+      assertThat(firstChunk.readUtf8()).isEqualTo("0123")
+
+      // Advance clock past the source deadline while 12 bytes remain buffered.
+      nowNanos.addAndGet(MILLISECONDS.toNanos(100))
+      assertThrows(SocketTimeoutException::class.java) { source.read(Buffer(), 4) }
+      assertThat(fakeRequest.cancelCount.get()).isEqualTo(1)
+    }
+  }
+
+  @Test
+  fun testBodySource_timeout_deadlineLimitsBlockingRead() {
+    val fakeRequest = FakeUrlRequestHandle(eventQueue)
+    eventQueue.onResponseStarted(dummyUrlRequest, FakeResponseInfo(200))
+    val runner =
+      RequestRunner(
+        urlRequest = fakeRequest,
+        readTimeout = 10.seconds,
+        writeTimeout = 10.seconds,
+        eventQueue = eventQueue,
+        requestBodyWriter = null,
+      )
+
+    val (_, source) = runner.execute()
+    source.use {
+      source.timeout().deadline(50, MILLISECONDS)
+      assertThrows(SocketTimeoutException::class.java) { source.buffer().readByte() }
+      assertThat(fakeRequest.cancelCount.get()).isEqualTo(1)
+    }
+  }
+
+  private fun newErrorMappingRunner(): RequestRunner =
+    RequestRunner(
+      urlRequest = FakeUrlRequestHandle(eventQueue),
+      readTimeout = 1.seconds,
+      writeTimeout = 1.seconds,
+      eventQueue = eventQueue,
+      requestBodyWriter = null,
+    )
+
+  private fun fixedBody(text: String, isOneShot: Boolean = false): RequestBody =
+    object : RequestBody() {
+      private val bytes = text.toByteArray(UTF_8)
+
+      override fun contentType(): MediaType? = null
+
+      override fun contentLength(): Long = bytes.size.toLong()
+
+      override fun isOneShot(): Boolean = isOneShot
+
+      override fun writeTo(sink: BufferedSink) {
+        sink.write(bytes)
+      }
+    }
+
   private class FakeNetworkException(private val code: Int, message: String?) :
     NetworkException(message, null) {
     override fun getErrorCode(): Int = code
@@ -166,12 +487,51 @@ class RequestRunnerTest {
   private class FakeCallbackException(message: String?, cause: Throwable?) :
     CallbackException(message, cause)
 
-  private class FakeUrlResponseInfo : UrlResponseInfo() {
-    override fun getUrl(): String = "https://example.test/"
+  private class FakeUrlRequestHandle(
+    private val eventQueue: CallbackEventQueue,
+    private val onRead: (ByteBuffer) -> Unit = {},
+  ) : UrlRequestHandle {
+    val cancelCount = AtomicInteger()
 
-    override fun getUrlChain(): List<String> = listOf("https://example.test/")
+    override fun read(buffer: ByteBuffer) {
+      onRead(buffer)
+    }
 
-    override fun getHttpStatusCode(): Int = 200
+    override fun cancel() {
+      if (cancelCount.incrementAndGet() == 1) {
+        eventQueue.onCanceled(dummyUrlRequest, null)
+      }
+    }
+  }
+
+  private class FakeUploadDataSink(private val onReadSucceededCallback: () -> Unit = {}) :
+    UploadDataSink() {
+    val readSucceeded = AtomicBoolean()
+    val rewindSucceeded = AtomicBoolean()
+    val rewindError = AtomicReference<Exception?>()
+
+    override fun onReadSucceeded(finalChunk: Boolean) {
+      readSucceeded.set(true)
+      onReadSucceededCallback()
+    }
+
+    override fun onReadError(exception: Exception) {}
+
+    override fun onRewindSucceeded() {
+      rewindSucceeded.set(true)
+    }
+
+    override fun onRewindError(exception: Exception) {
+      rewindError.set(exception)
+    }
+  }
+
+  private class FakeResponseInfo(private val statusCode: Int) : UrlResponseInfo() {
+    override fun getUrl(): String = "https://example.test"
+
+    override fun getUrlChain(): List<String> = listOf("https://example.test")
+
+    override fun getHttpStatusCode(): Int = statusCode
 
     override fun getHttpStatusText(): String = "OK"
 
@@ -184,7 +544,7 @@ class RequestRunnerTest {
 
     override fun wasCached(): Boolean = false
 
-    override fun getNegotiatedProtocol(): String = "http/1.1"
+    override fun getNegotiatedProtocol(): String = "h2"
 
     override fun getReceivedByteCount(): Long = 0
   }

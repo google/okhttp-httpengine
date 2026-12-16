@@ -24,6 +24,7 @@ import androidx.annotation.RequiresExtension
 import androidx.annotation.VisibleForTesting
 import java.io.IOException
 import java.util.concurrent.Executor
+import kotlin.time.Duration
 import okhttp3.Call
 import okhttp3.EventListener
 import okhttp3.Headers
@@ -42,8 +43,8 @@ internal class RequestResponseConverter(private val httpEngine: HttpEngine) {
   @Throws(IOException::class)
   fun convert(
     okHttpRequest: Request,
-    readTimeoutMillis: Int,
-    writeTimeoutMillis: Int,
+    readTimeout: Duration,
+    writeTimeout: Duration,
     call: Call,
   ): Response {
     if (call.isCanceled()) {
@@ -60,8 +61,7 @@ internal class RequestResponseConverter(private val httpEngine: HttpEngine) {
         .newUrlRequestBuilder(okHttpRequest.url.toString(), DIRECT_EXECUTOR, eventQueue)
         .setDirectExecutorAllowed(true)
 
-    val requestBodyWriter =
-      configureRequest(builder, okHttpRequest, writeTimeoutMillis.toLong(), eventQueue)
+    val requestBodyWriter = configureRequest(builder, okHttpRequest, writeTimeout, eventQueue)
 
     val urlRequest = builder.build()
     if (call.isCanceled()) {
@@ -88,7 +88,7 @@ internal class RequestResponseConverter(private val httpEngine: HttpEngine) {
       urlRequest.cancel()
     }
     val (responseInfo, bodySource) =
-      RequestRunner(urlRequest, readTimeoutMillis.toLong(), eventQueue, requestBodyWriter).execute()
+      RequestRunner(urlRequest, readTimeout, writeTimeout, eventQueue, requestBodyWriter).execute()
     return ResponseConverter.toResponse(okHttpRequest, responseInfo, bodySource)
   }
 
@@ -112,7 +112,7 @@ internal class RequestResponseConverter(private val httpEngine: HttpEngine) {
     private fun configureRequest(
       builder: UrlRequest.Builder,
       okHttpRequest: Request,
-      writeTimeoutMillis: Long,
+      writeTimeout: Duration,
       eventQueue: CallbackEventQueue,
     ): RequestBodyWriter? {
       builder.setHttpMethod(okHttpRequest.method)
@@ -137,7 +137,7 @@ internal class RequestResponseConverter(private val httpEngine: HttpEngine) {
       // the actual RequestBody reading runs on the caller's thread. Use a direct executor to
       // avoid extra thread hops.
       builder.setUploadDataProvider(eventQueue.UploadDataProvider(contentLength), DIRECT_EXECUTOR)
-      return RequestBodyWriter(body, contentLength, writeTimeoutMillis, eventQueue)
+      return RequestBodyWriter(body, contentLength, writeTimeout, eventQueue)
     }
 
     private fun addHeaders(builder: UrlRequest.Builder, headers: Headers) {
@@ -239,11 +239,11 @@ internal class RequestResponseConverter(private val httpEngine: HttpEngine) {
     @Throws(IOException::class)
     fun execute(
       okHttpRequest: Request,
-      readTimeoutMillis: Int,
-      writeTimeoutMillis: Int,
+      readTimeout: Duration,
+      writeTimeout: Duration,
       call: Call,
     ): Response =
       RequestResponseConverter(globalHttpEngine)
-        .convert(okHttpRequest, readTimeoutMillis, writeTimeoutMillis, call)
+        .convert(okHttpRequest, readTimeout, writeTimeout, call)
   }
 }

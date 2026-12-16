@@ -27,7 +27,9 @@ import java.io.InterruptedIOException
 import java.net.SocketTimeoutException
 import java.nio.ByteBuffer
 import java.util.concurrent.LinkedBlockingQueue
-import java.util.concurrent.TimeUnit.MILLISECONDS
+import java.util.concurrent.TimeUnit.NANOSECONDS
+import kotlin.time.Duration
+import okio.Timeout
 
 /** Events posted from HttpEngine callbacks to the user thread. */
 @RequiresExtension(extension = Build.VERSION_CODES.S, version = 7)
@@ -62,8 +64,9 @@ internal sealed interface Event {
  * [Event] queue connecting the HttpEngine thread to the user thread:
  * 1. The [UrlRequest.Callback] and [UploadDataProvider] methods run on the HttpEngine thread (via a
  *    direct executor), hold no mutable state, and only enqueue [Event]s onto [events].
- * 2. The dequeue methods ([take], [takeUninterruptibly], [poll], [pollWithTimeout]) and state
- *    properties ([finished], [canceled]) are accessed exclusively on the user thread.
+ * 2. The dequeue methods ([take], [takeUninterruptibly], [poll], [pollWithTimeout],
+ *    [pollAndThrowOnTimeout]) and state properties ([finished], [canceled]) are accessed
+ *    exclusively on the user thread.
  */
 @RequiresExtension(extension = Build.VERSION_CODES.S, version = 7)
 internal class CallbackEventQueue : UrlRequest.Callback {
@@ -120,17 +123,60 @@ internal class CallbackEventQueue : UrlRequest.Callback {
   fun poll(): Event? = events.poll()?.also(::onEventDequeued)
 
   /**
-   * Dequeues the next [Event] using an OkHttp timeout (`0L` means no timeout), throwing
-   * [SocketTimeoutException] if the poll times out or [InterruptedIOException] if the calling
-   * thread is interrupted.
+   * Dequeues the next [Event] waiting at most [timeout] ([Duration.INFINITE] waits indefinitely),
+   * returning `null` if the timeout expires or [timeout] `<= Duration.ZERO`. Throws
+   * [InterruptedIOException] if the calling thread is interrupted.
    */
-  @Throws(SocketTimeoutException::class, InterruptedIOException::class)
-  fun pollWithTimeout(timeoutMillis: Long): Event {
-    if (timeoutMillis == 0L) {
+  @Throws(InterruptedIOException::class)
+  fun pollWithTimeout(timeout: Duration): Event? {
+    if (Thread.currentThread().isInterrupted) {
+      throw InterruptedIOException("interrupted")
+    }
+    if (timeout <= Duration.ZERO) {
+      return null
+    }
+    if (timeout.isInfinite()) {
       return take()
     }
-    return runInterruptibly { events.poll(timeoutMillis, MILLISECONDS)?.also(::onEventDequeued) }
-      ?: throw SocketTimeoutException("timeout")
+    return runInterruptibly {
+      events.poll(timeout.inWholeNanoseconds, NANOSECONDS)?.also(::onEventDequeued)
+    }
+  }
+
+  /**
+   * Dequeues the next [Event] waiting at most [timeout] ([Duration.INFINITE] means no timeout),
+   * throwing [SocketTimeoutException] if the wait elapses or [InterruptedIOException] if the
+   * calling thread is interrupted.
+   */
+  @Throws(SocketTimeoutException::class, InterruptedIOException::class)
+  fun pollAndThrowOnTimeout(timeout: Duration): Event =
+    pollWithTimeout(timeout) ?: throw SocketTimeoutException("timeout")
+
+  /**
+   * Dequeues the next [Event] honoring [timeout]'s per-operation timeout and deadline as measured
+   * by [clock], throwing [SocketTimeoutException] if either elapses or [InterruptedIOException] if
+   * the calling thread is interrupted.
+   */
+  @Throws(SocketTimeoutException::class, InterruptedIOException::class)
+  fun pollAndThrowOnTimeout(
+    timeout: Timeout,
+    clock: MonotonicClock = MonotonicClock.SYSTEM,
+  ): Event = pollAndThrowOnTimeout(remainingWait(timeout, clock))
+
+  /**
+   * Computes the effective wait duration for a single blocking operation under [timeout] as of
+   * [clock]'s current timestamp.
+   *
+   * An Okio [Timeout] may configure both a relative per-operation timeout ([Timeout.timeoutNanos])
+   * and an absolute deadline ([Timeout.deadlineNanoTime]). Returns whichever expires first (or
+   * [Duration.INFINITE] if neither is configured; a value `<= Duration.ZERO` if the deadline has
+   * already elapsed).
+   */
+  private fun remainingWait(timeout: Timeout, clock: MonotonicClock): Duration {
+    val perOperationTimeout = timeout.toDuration()
+    val remainingUntilDeadline =
+      timeout.deadlineTimestampOrNull()?.let { it - clock.now() } ?: Duration.INFINITE
+    return minOf(perOperationTimeout, remainingUntilDeadline)
   }
 
   private inline fun <T> runInterruptibly(block: () -> T): T =

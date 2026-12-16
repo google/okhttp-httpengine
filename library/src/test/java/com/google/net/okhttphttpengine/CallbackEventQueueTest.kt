@@ -22,6 +22,9 @@ import com.google.common.truth.Truth.assertThat
 import java.io.InterruptedIOException
 import java.net.SocketTimeoutException
 import java.util.concurrent.Executors
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.Duration.Companion.seconds
 import org.junit.Assert.assertThrows
 import org.junit.Before
 import org.junit.Rule
@@ -45,15 +48,18 @@ class CallbackEventQueueTest {
   }
 
   @Test
-  fun pollWithTimeout_timesOut_throwsSocketTimeoutException() {
-    val thrown = assertThrows(SocketTimeoutException::class.java) { eventQueue.pollWithTimeout(50) }
+  fun pollAndThrowOnTimeout_timesOut_throwsSocketTimeoutException() {
+    val thrown =
+      assertThrows(SocketTimeoutException::class.java) {
+        eventQueue.pollAndThrowOnTimeout(50.milliseconds)
+      }
 
     assertThat(thrown).hasMessageThat().isEqualTo("timeout")
     assertThat(Thread.currentThread().isInterrupted).isFalse()
   }
 
   @Test
-  fun pollWithTimeout_zeroTimeout_waitsUntilEventArrives() {
+  fun pollAndThrowOnTimeout_infiniteTimeout_waitsUntilEventArrives() {
     val uploadDataProvider = eventQueue.UploadDataProvider(-1)
     val sink = NoOpUploadDataSink()
     val executor = Executors.newSingleThreadExecutor()
@@ -62,7 +68,7 @@ class CallbackEventQueueTest {
         Thread.sleep(50)
         uploadDataProvider.rewind(sink)
       }
-      val event = eventQueue.pollWithTimeout(0)
+      val event = eventQueue.pollAndThrowOnTimeout(Duration.INFINITE)
       assertThat(event).isEqualTo(Event.UploadRewind(sink))
       future.get()
     } finally {
@@ -71,7 +77,7 @@ class CallbackEventQueueTest {
   }
 
   @Test
-  fun pollWithTimeout_interrupted_throwsInterruptedIOExceptionAndPreservesInterruptFlag() {
+  fun pollAndThrowOnTimeout_interrupted_throwsInterruptedIOExceptionAndPreservesInterruptFlag() {
     val callerThread = Thread.currentThread()
     val executor = Executors.newSingleThreadExecutor()
     try {
@@ -80,7 +86,9 @@ class CallbackEventQueueTest {
         callerThread.interrupt()
       }
       val thrown =
-        assertThrows(InterruptedIOException::class.java) { eventQueue.pollWithTimeout(5_000) }
+        assertThrows(InterruptedIOException::class.java) {
+          eventQueue.pollAndThrowOnTimeout(5.seconds)
+        }
       assertThat(thrown).isNotInstanceOf(SocketTimeoutException::class.java)
       assertThat(thrown).hasMessageThat().isEqualTo("interrupted")
       assertThat(thrown).hasCauseThat().isInstanceOf(InterruptedException::class.java)

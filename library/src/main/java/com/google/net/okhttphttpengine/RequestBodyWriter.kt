@@ -21,6 +21,8 @@ import android.os.Build
 import androidx.annotation.RequiresExtension
 import java.io.IOException
 import java.io.InterruptedIOException
+import java.net.SocketTimeoutException
+import kotlin.time.Duration
 import okhttp3.RequestBody
 import okio.Buffer
 import okio.Sink
@@ -40,13 +42,22 @@ import okio.buffer
 internal class RequestBodyWriter(
   private val okHttpRequestBody: RequestBody,
   private val contentLength: Long,
-  private val writeTimeoutMillis: Long,
+  private val writeTimeout: Duration,
   private val eventQueue: CallbackEventQueue,
+  /** Monotonic clock used to evaluate deadlines on [RequestBodySink.timeout]. */
+  private val clock: MonotonicClock = MonotonicClock.SYSTEM,
 ) {
   private var activeUploadEvent: Event.Upload? = null
 
+  /**
+   * Whether the next event from HttpEngine is expected to be an [Event.UploadRead] (initially and
+   * after a successful rewind), rather than response headers or a failure.
+   */
+  var awaitingUpload: Boolean = true
+    private set
+
   init {
-    require(writeTimeoutMillis >= 0)
+    require(writeTimeout > Duration.ZERO) { "writeTimeout must be positive: $writeTimeout" }
   }
 
   /**
@@ -137,6 +148,7 @@ internal class RequestBodyWriter(
       // this by calling close() themselves instead of letting us do it.
     }
 
+    awaitingUpload = false
     return when (val state = finalState) {
       SinkState.Closed -> null
       is SinkState.InterruptedByHttpEngine -> state.event
@@ -150,8 +162,10 @@ internal class RequestBodyWriter(
     val isOneShot = okHttpRequestBody.isOneShot()
     activeUploadEvent = null
     if (isOneShot) {
+      awaitingUpload = false
       rewind.sink.onRewindError(UnsupportedOperationException("Body is one-shot"))
     } else {
+      awaitingUpload = true
       // No need to do anything else here, because this method is only called after writeBody() is
       // done already (either normally, or through an InterruptedByHttpEngineException caused by the
       // UploadRewind event). On the next UploadRead event, writeBody() will be called again and
@@ -258,6 +272,10 @@ internal class RequestBodyWriter(
   }
 
   private inner class RequestBodySink : Sink {
+    // Exposed via Sink.timeout() as a mutable okio.Timeout so callers can inspect or dynamically
+    // adjust per-write timeouts and deadlines (an immutable Duration cannot satisfy
+    // Sink.timeout()).
+    private val timeout: Timeout = writeTimeout.toOkioTimeout()
     private var totalBytesWritten: Long = 0
     var state: SinkState = SinkState.Open
 
@@ -313,9 +331,17 @@ internal class RequestBodyWriter(
       }
     }
 
-    @Throws(IOException::class) override fun flush() = runSinkOperation {}
+    @Throws(IOException::class)
+    override fun flush() = runSinkOperation {
+      if (Thread.currentThread().isInterrupted) {
+        throw InterruptedIOException("interrupted")
+      }
+      if (timeout.isDeadlineExpired(clock)) {
+        throw SocketTimeoutException("timeout")
+      }
+    }
 
-    override fun timeout(): Timeout = Timeout.NONE
+    override fun timeout(): Timeout = timeout
 
     @Throws(IOException::class)
     override fun close() {
@@ -335,6 +361,9 @@ internal class RequestBodyWriter(
     private fun obtainActiveRead(): Event.UploadRead {
       if (Thread.currentThread().isInterrupted) {
         throw InterruptedIOException("interrupted")
+      }
+      if (timeout.isDeadlineExpired(clock)) {
+        throw SocketTimeoutException("timeout")
       }
       val read =
         when (val current = activeUploadEvent) {
@@ -358,7 +387,7 @@ internal class RequestBodyWriter(
     }
 
     private fun pollNextRead(): Event.UploadRead {
-      val event = eventQueue.pollWithTimeout(writeTimeoutMillis)
+      val event = eventQueue.pollAndThrowOnTimeout(timeout, clock)
       // We expect to only receive UploadRead events until we have uploaded the entire request body.
       // If we get anything else, it can mean something went wrong, or the server started responding
       // before the upload finished. Note in the latter case, standard OkHttp behavior is to keep

@@ -764,6 +764,47 @@ class HttpEngineInterceptorEndToEndTest(private val transportMode: TransportMode
   }
 
   @Test
+  fun testReadTimeout_delayedResponseHeaders_timesOutAndCancelsRequest() {
+    val releaseServer = CountDownLatch(1)
+    server.dispatcher =
+      object : Dispatcher() {
+        override fun dispatch(request: RecordedRequest): MockResponse {
+          releaseServer.await(10, SECONDS)
+          return MockResponse().setResponseCode(200).setBody("late")
+        }
+      }
+
+    val client =
+      OkHttpClient.Builder().readTimeout(200, MILLISECONDS).addInterceptor(underTest).build()
+    val request = Request.Builder().url(server.url("/slow-headers")).build()
+
+    try {
+      assertThrows(SocketTimeoutException::class.java) { client.newCall(request).execute() }
+      assertThat(Thread.currentThread().isInterrupted).isFalse()
+    } finally {
+      releaseServer.countDown()
+    }
+  }
+
+  @Test
+  fun testReadTimeout_bodySourceTimeoutReflectsAndOverridesReadTimeout() {
+    server.enqueue(
+      MockResponse().setResponseCode(200).setBody("slow body").setBodyDelay(5, SECONDS)
+    )
+
+    val client = OkHttpClient.Builder().readTimeout(10, SECONDS).addInterceptor(underTest).build()
+    val request = Request.Builder().url(server.url("/slow-body")).build()
+
+    client.newCall(request).execute().use { response ->
+      val source = response.body.source()
+      assertThat(source.timeout().timeoutNanos()).isEqualTo(SECONDS.toNanos(10))
+
+      source.timeout().timeout(200, MILLISECONDS)
+      assertThrows(SocketTimeoutException::class.java) { source.readUtf8() }
+    }
+  }
+
+  @Test
   @RequiresHttpEngine("Standard OkHttp blocking socket I/O is not reliably interruptible")
   fun testInterrupt_whileWaitingForResponseHeaders_cancelsRequestAndThrowsInterruptedIOException() {
     val releaseServer = CountDownLatch(1)
@@ -1872,7 +1913,13 @@ class HttpEngineInterceptorEndToEndTest(private val transportMode: TransportMode
 
   @Test
   fun testErrorMapping_hostnameNotResolved_throwsUnknownHostException() {
-    val client = OkHttpClient.Builder().addInterceptor(underTest).build()
+    // Resolving a nonexistent hostname on hermetic Android emulators can take ~19s before netd
+    // fails DNS, exceeding OkHttp's default 10s readTimeout (which RequestRunner enforces on
+    // initial pre-header waits). Disable readTimeout so this verifies DNS error mapping rather
+    // than hitting a read timeout; leave connectTimeout at default because custom connectTimeout
+    // still triggers fallback to standard OkHttp.
+    val client =
+      OkHttpClient.Builder().readTimeout(0, MILLISECONDS).addInterceptor(underTest).build()
     val request = Request.Builder().url("http://nonexistent.invalid/").build()
 
     val thrown =
