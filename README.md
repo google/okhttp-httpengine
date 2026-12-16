@@ -219,22 +219,36 @@ limitations and features that are not provided by the bridge:
         trigger automatic fallback to standard OkHttp.
 -   `connectTimeout` is emulated in the bridge using `UrlRequest.getStatus()`
     because `HttpEngine` does not expose a native per-request connect timeout or
-    status-change notifications. When `connectTimeout` elapses before a
-    pre-header event arrives, the bridge queries `UrlRequest.getStatus()` and
-    only aborts if the request is still in the same pre-request stage (`IDLE`
-    through `SSL_HANDSHAKE`, including socket-pool waits, proxy/PAC resolution,
-    DNS resolution, TCP/QUIC connection establishment, and TLS handshake) as on
-    the previous check; advancing to a different pre-request stage resets the
-    full `connectTimeout`, and reaching `SENDING_REQUEST`,
-    `WAITING_FOR_RESPONSE`, or `READING_RESPONSE` switches to the per-phase
-    read/write timeout. Compared to standard OkHttp, this means:
+    status-change notifications. While waiting for a pre-header event before
+    connection completes, each wait is bounded by
+    `min(remaining in stage, read/write timeout)` and queries
+    `UrlRequest.getStatus()` when it elapses:
+
+    -   Pre-request stages (`IDLE` through `SSL_HANDSHAKE`, including
+        socket-pool waits, proxy/PAC resolution, DNS resolution, TCP/QUIC
+        connection establishment, and TLS handshake) are bounded only by
+        `connectTimeout` (never aborted by a shorter read/write timeout): the
+        bridge only aborts if the request stays in the same pre-request stage
+        for a full `connectTimeout`, and advancing to a different pre-request
+        stage resets the full `connectTimeout`.
+    -   Reaching a post-connect request/response stage (`SENDING_REQUEST`,
+        `WAITING_FOR_RESPONSE`, or `READING_RESPONSE`) switches permanently to
+        the per-phase read/write timeout.
+
+    Compared to standard OkHttp, this means:
+
     -   Pre-request stages beyond TCP socket establishment (such as DNS, proxy
         resolution, and TLS handshake) are each bounded by `connectTimeout`.
     -   Because timeouts reset when checked rather than at the exact instant a
         stage changes, a request stalled in a single stage from the start times
-        out after ~`2x` `connectTimeout` (guaranteeing at least `1x`
-        `connectTimeout` in that stage), and multiple consecutive slow stages
-        each receive a fresh `connectTimeout`.
+        out after `connectTimeout + min(connectTimeout, read/write timeout)` (at
+        most ~`2x` `connectTimeout`, guaranteeing at least `1x` `connectTimeout`
+        in that stage), multiple consecutive slow stages each receive a fresh
+        `connectTimeout`, and a post-connect stall can take up to ~`2x` the
+        read/write timeout after the transition.
+    -   When the read/write timeout is shorter than `connectTimeout`,
+        `UrlRequest.getStatus()` is polled at the read/write timeout cadence
+        while connection setup exceeds that duration.
     -   Individual Happy Eyeballs connection attempts are not tracked
         separately.
 -   Intermediate `EventListener` stages are not being reported. In addition,

@@ -197,7 +197,7 @@ class RequestRunnerTest {
     val runner =
       RequestRunner(
         urlRequest = fakeRequest,
-        connectTimeout = 50.milliseconds,
+        connectTimeout = 10.seconds,
         readTimeout = 50.milliseconds,
         writeTimeout = 10.seconds,
         eventQueue = eventQueue,
@@ -249,7 +249,7 @@ class RequestRunnerTest {
     val runner =
       RequestRunner(
         urlRequest = fakeRequest,
-        connectTimeout = 50.milliseconds,
+        connectTimeout = 10.seconds,
         readTimeout = 10.seconds,
         writeTimeout = 50.milliseconds,
         eventQueue = eventQueue,
@@ -271,7 +271,7 @@ class RequestRunnerTest {
     val runner =
       RequestRunner(
         urlRequest = fakeRequest,
-        connectTimeout = 50.milliseconds,
+        connectTimeout = 10.seconds,
         readTimeout = 50.milliseconds,
         writeTimeout = 10.seconds,
         eventQueue = eventQueue,
@@ -298,7 +298,7 @@ class RequestRunnerTest {
     val runner =
       RequestRunner(
         urlRequest = fakeRequest,
-        connectTimeout = 50.milliseconds,
+        connectTimeout = 10.seconds,
         readTimeout = 10.seconds,
         writeTimeout = 50.milliseconds,
         eventQueue = eventQueue,
@@ -328,7 +328,7 @@ class RequestRunnerTest {
     val runner =
       RequestRunner(
         urlRequest = fakeRequest,
-        connectTimeout = 50.milliseconds,
+        connectTimeout = 10.seconds,
         readTimeout = 50.milliseconds,
         writeTimeout = 10.seconds,
         eventQueue = eventQueue,

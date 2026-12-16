@@ -775,11 +775,7 @@ class HttpEngineInterceptorEndToEndTest(private val transportMode: TransportMode
       }
 
     val client =
-      OkHttpClient.Builder()
-        .connectTimeout(200, MILLISECONDS)
-        .readTimeout(200, MILLISECONDS)
-        .addInterceptor(underTest)
-        .build()
+      OkHttpClient.Builder().readTimeout(200, MILLISECONDS).addInterceptor(underTest).build()
     val request = Request.Builder().url(server.url("/slow-headers")).build()
 
     try {

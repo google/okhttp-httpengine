@@ -343,6 +343,260 @@ class PreHeaderEventPollerTest {
   }
 
   @Test
+  fun testConnectTimeout_shorterPhaseTimeout_doesNotAbortWhileConnecting() {
+    val responseInfo = FakeResponseInfo(200)
+    val polls = AtomicInteger()
+    var producerFuture: Future<*>? = null
+    val fakeRequest =
+      FakeUrlRequestHandle(
+        onGetStatus = { onStatus ->
+          val count = polls.incrementAndGet()
+          onStatus(UrlRequest.Status.CONNECTING)
+          if (count == 3) {
+            producerFuture = executor.submit {
+              Thread.sleep(10)
+              eventQueue.onResponseStarted(dummyUrlRequest, responseInfo)
+            }
+          }
+        }
+      )
+    val poller =
+      PreHeaderEventPoller(
+        urlRequest = fakeRequest,
+        eventQueue = eventQueue,
+        connectTimeout = 10.seconds,
+        callTimeout = CallTimeout.NONE,
+      )
+
+    try {
+      // Poller checks status at each phaseTimeout (200ms) while still CONNECTING without aborting
+      // on phaseTimeout, then returns the response once it arrives.
+      val event = poller.pollNextEvent(200.milliseconds)
+      assertThat(event).isEqualTo(Event.ResponseStarted(responseInfo))
+      assertThat(fakeRequest.statusQueryCount.get()).isEqualTo(3)
+    } finally {
+      producerFuture?.get(5, SECONDS)
+    }
+  }
+
+  @Test
+  fun testConnectTimeout_shorterPhaseTimeout_stillEnforcesLongerConnectTimeout() {
+    var nowNanos = 0L
+    val fakeClock = MonotonicClock { MonotonicTimestamp(nowNanos) }
+    val polls = AtomicInteger()
+    val fakeRequest =
+      FakeUrlRequestHandle(
+        onGetStatus = { onStatus ->
+          when (polls.incrementAndGet()) {
+            1 -> onStatus(UrlRequest.Status.CONNECTING)
+            2 -> {
+              nowNanos += 200.milliseconds.inWholeNanoseconds
+              onStatus(UrlRequest.Status.CONNECTING)
+            }
+            3 -> {
+              nowNanos += 200.milliseconds.inWholeNanoseconds
+              onStatus(UrlRequest.Status.CONNECTING)
+            }
+            else -> {
+              nowNanos += 100.milliseconds.inWholeNanoseconds
+              onStatus(UrlRequest.Status.CONNECTING)
+            }
+          }
+        }
+      )
+    val poller =
+      PreHeaderEventPoller(
+        urlRequest = fakeRequest,
+        eventQueue = eventQueue,
+        connectTimeout = 500.milliseconds,
+        callTimeout = CallTimeout.NONE,
+        clock = fakeClock,
+      )
+
+    // Polls 1-3 stay within the 500ms connectTimeout; poll 4 hits stageDeadline (500ms) and aborts.
+    assertThrows(SocketTimeoutException::class.java) { poller.pollNextEvent(10.milliseconds) }
+    assertThat(fakeRequest.statusQueryCount.get()).isEqualTo(4)
+  }
+
+  @Test
+  fun testConnectTimeout_shorterPhaseTimeout_slowDnsThenSlowTtfb_switchesToPhaseTimeoutPromptly() {
+    val polls = AtomicInteger()
+    val fakeRequest =
+      FakeUrlRequestHandle(
+        onGetStatus = { onStatus ->
+          if (polls.incrementAndGet() <= 2) {
+            onStatus(UrlRequest.Status.RESOLVING_HOST)
+          } else {
+            onStatus(UrlRequest.Status.WAITING_FOR_RESPONSE)
+          }
+        }
+      )
+    val poller =
+      PreHeaderEventPoller(
+        urlRequest = fakeRequest,
+        eventQueue = eventQueue,
+        connectTimeout = 10.seconds,
+        callTimeout = CallTimeout.NONE,
+      )
+
+    // DNS takes >2x phaseTimeout (20ms), then transitions to WAITING_FOR_RESPONSE with slow TTFB;
+    // poller detects the transition on poll 3 and enforces phaseTimeout instead of waiting 10s.
+    assertThrows(SocketTimeoutException::class.java) { poller.pollNextEvent(20.milliseconds) }
+    assertThat(fakeRequest.statusQueryCount.get()).isEqualTo(3)
+  }
+
+  @Test
+  fun testConnectTimeout_shorterPhaseTimeout_stageProgressResetsStageDeadline() {
+    val responseInfo = FakeResponseInfo(200)
+    var nowNanos = 0L
+    val fakeClock = MonotonicClock { MonotonicTimestamp(nowNanos) }
+    val polls = AtomicInteger()
+    val fakeRequest =
+      FakeUrlRequestHandle(
+        onGetStatus = { onStatus ->
+          when (polls.incrementAndGet()) {
+            1 -> onStatus(UrlRequest.Status.RESOLVING_HOST)
+            2 -> {
+              nowNanos += 300.milliseconds.inWholeNanoseconds
+              onStatus(UrlRequest.Status.RESOLVING_HOST)
+            }
+            3 -> {
+              nowNanos += 150.milliseconds.inWholeNanoseconds
+              // 450ms in RESOLVING_HOST (< 500ms connectTimeout); advancing to CONNECTING resets
+              // stageDeadline to 950ms.
+              onStatus(UrlRequest.Status.CONNECTING)
+            }
+            4 -> {
+              nowNanos += 300.milliseconds.inWholeNanoseconds
+              // 750ms total (> original 500ms deadline), but only 300ms in CONNECTING.
+              onStatus(UrlRequest.Status.CONNECTING)
+            }
+            else -> {
+              nowNanos += 150.milliseconds.inWholeNanoseconds
+              onStatus(UrlRequest.Status.WAITING_FOR_RESPONSE)
+              eventQueue.onResponseStarted(dummyUrlRequest, responseInfo)
+            }
+          }
+        }
+      )
+    val poller =
+      PreHeaderEventPoller(
+        urlRequest = fakeRequest,
+        eventQueue = eventQueue,
+        connectTimeout = 500.milliseconds,
+        callTimeout = CallTimeout.NONE,
+        clock = fakeClock,
+      )
+
+    val event = poller.pollNextEvent(5.milliseconds)
+    assertThat(event).isEqualTo(Event.ResponseStarted(responseInfo))
+    assertThat(fakeRequest.statusQueryCount.get()).isEqualTo(5)
+  }
+
+  @Test
+  fun testConnectTimeout_shorterPhaseTimeout_postConnectTimesOutUsingPhaseTimeout() {
+    val fakeRequest =
+      FakeUrlRequestHandle(
+        onGetStatus = { onStatus -> onStatus(UrlRequest.Status.WAITING_FOR_RESPONSE) }
+      )
+    val poller =
+      PreHeaderEventPoller(
+        urlRequest = fakeRequest,
+        eventQueue = eventQueue,
+        connectTimeout = 10.seconds,
+        callTimeout = CallTimeout.NONE,
+      )
+
+    // First check at phaseTimeout (30ms) observes WAITING_FOR_RESPONSE and switches directly to
+    // phaseTimeout (30ms), timing out promptly rather than waiting connectTimeout (10s).
+    assertThrows(SocketTimeoutException::class.java) { poller.pollNextEvent(30.milliseconds) }
+    assertThat(fakeRequest.statusQueryCount.get()).isEqualTo(1)
+  }
+
+  @Test
+  fun testConnectTimeout_infiniteConnectTimeout_waitsThroughConnectingThenEnforcesPhaseTimeout() {
+    val polls = AtomicInteger()
+    val fakeRequest =
+      FakeUrlRequestHandle(
+        onGetStatus = { onStatus ->
+          if (polls.incrementAndGet() <= 2) {
+            onStatus(UrlRequest.Status.CONNECTING)
+          } else {
+            onStatus(UrlRequest.Status.WAITING_FOR_RESPONSE)
+          }
+        }
+      )
+    val poller =
+      PreHeaderEventPoller(
+        urlRequest = fakeRequest,
+        eventQueue = eventQueue,
+        connectTimeout = Duration.INFINITE,
+        callTimeout = CallTimeout.NONE,
+      )
+
+    // Polls 1 and 2 see CONNECTING without aborting because connectTimeout is infinite; poll 3
+    // sees WAITING_FOR_RESPONSE and enforces phaseTimeout.
+    assertThrows(SocketTimeoutException::class.java) { poller.pollNextEvent(25.milliseconds) }
+    assertThat(fakeRequest.statusQueryCount.get()).isEqualTo(3)
+  }
+
+  @Test
+  fun testConnectTimeout_eventArrivalDuringPreConnect_clearsPreConnectStateForNextCall() {
+    val responseInfo = FakeResponseInfo(200)
+    var nowNanos = 0L
+    val fakeClock = MonotonicClock { MonotonicTimestamp(nowNanos) }
+    val polls = AtomicInteger()
+    var producerFuture: Future<*>? = null
+    val fakeRequest =
+      FakeUrlRequestHandle(
+        onGetStatus = { onStatus ->
+          when (polls.incrementAndGet()) {
+            1 -> {
+              onStatus(UrlRequest.Status.CONNECTING)
+              producerFuture = executor.submit {
+                Thread.sleep(10)
+                eventQueue.onResponseStarted(dummyUrlRequest, responseInfo)
+              }
+            }
+            2 -> {
+              // Advance well past Call 1's 10s connectTimeout; stale state from Call 1 must have
+              // been cleared when the event arrived, so this check starts a fresh stage deadline.
+              nowNanos += 15.seconds.inWholeNanoseconds
+              onStatus(UrlRequest.Status.CONNECTING)
+            }
+            else -> {
+              nowNanos += 20.milliseconds.inWholeNanoseconds
+              onStatus(UrlRequest.Status.WAITING_FOR_RESPONSE)
+            }
+          }
+        }
+      )
+    val poller =
+      PreHeaderEventPoller(
+        urlRequest = fakeRequest,
+        eventQueue = eventQueue,
+        connectTimeout = 10.seconds,
+        callTimeout = CallTimeout.NONE,
+        clock = fakeClock,
+      )
+
+    try {
+      // Call 1 observes CONNECTING, then receives an event and clears pre-connect state.
+      assertThat(poller.pollNextEvent(200.milliseconds))
+        .isEqualTo(Event.ResponseStarted(responseInfo))
+      assertThat(fakeRequest.statusQueryCount.get()).isEqualTo(1)
+    } finally {
+      producerFuture?.get(5, SECONDS)
+    }
+
+    // Call 2 must not time out immediately on poll 2 from Call 1's stale CONNECTING deadline; it
+    // records CONNECTING fresh on poll 2, then sees WAITING_FOR_RESPONSE on poll 3 and times out
+    // on phaseTimeout.
+    assertThrows(SocketTimeoutException::class.java) { poller.pollNextEvent(25.milliseconds) }
+    assertThat(fakeRequest.statusQueryCount.get()).isEqualTo(3)
+  }
+
+  @Test
   fun testConnectTimeout_postConnectStatusPersistsAcrossCalls() {
     val responseInfo = FakeResponseInfo(200)
     var producerFuture: Future<*>? = null

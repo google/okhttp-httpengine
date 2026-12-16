@@ -82,7 +82,10 @@ internal class RequestRunner(
   private val eventQueue: CallbackEventQueue,
   private val requestBodyWriter: RequestBodyWriter?,
   private val callTimeout: CallTimeout,
-  /** Monotonic clock used to evaluate deadlines on [HttpEngineBodySource.readTimeout]. */
+  /**
+   * Monotonic clock used to evaluate deadlines on [PreHeaderEventPoller] and
+   * [HttpEngineBodySource.readTimeout].
+   */
   private val clock: MonotonicClock = MonotonicClock.SYSTEM,
 ) {
   constructor(
@@ -125,7 +128,8 @@ internal class RequestRunner(
   fun execute(): Pair<UrlResponseInfo, Source> {
     var responseStarted = false
     try {
-      val eventPoller = PreHeaderEventPoller(urlRequest, eventQueue, connectTimeout, callTimeout)
+      val eventPoller =
+        PreHeaderEventPoller(urlRequest, eventQueue, connectTimeout, callTimeout, clock)
       var nextEvent: Event? = null
       while (true) {
         val event =
