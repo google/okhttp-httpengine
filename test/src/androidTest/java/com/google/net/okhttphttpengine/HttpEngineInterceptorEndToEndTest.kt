@@ -2486,6 +2486,11 @@ class HttpEngineInterceptorEndToEndTest(private val transportMode: TransportMode
   private fun assertBodylessResponsesWithContentLength(http2: Boolean) {
     val client = OkHttpClient.Builder().addInterceptor(underTest).build()
     val expectedProtocol = if (http2) Protocol.HTTP_2 else Protocol.HTTP_1_1
+    // On HTTP/1.1, closing the socket prevents reusing a desynced connection after bodyless
+    // Content-Length > 0 responses and signals EOF for 205 without Content-Length. On HTTP/2,
+    // streams terminate via END_STREAM on HEADERS, whereas DISCONNECT_AT_END triggers an
+    // asynchronous GOAWAY/shutdown() that races with subsequent requests on the pooled connection.
+    val socketPolicy = if (http2) SocketPolicy.KEEP_OPEN else SocketPolicy.DISCONNECT_AT_END
 
     // 204 and 205 with Content-Length: 0 succeed and report 0L.
     for (statusCode in listOf(204, 205)) {
@@ -2517,7 +2522,7 @@ class HttpEngineInterceptorEndToEndTest(private val transportMode: TransportMode
           .setResponseCode(statusCode)
           .clearHeaders()
           .addHeader("Content-Length", "100")
-          .setSocketPolicy(SocketPolicy.DISCONNECT_AT_END)
+          .setSocketPolicy(socketPolicy)
       )
       val thrown =
         assertThrows(ProtocolException::class.java) {
@@ -2530,12 +2535,7 @@ class HttpEngineInterceptorEndToEndTest(private val transportMode: TransportMode
     }
 
     // 205 without Content-Length reports -1L (OkHttp frames 205 normally).
-    server.enqueue(
-      MockResponse()
-        .setResponseCode(205)
-        .clearHeaders()
-        .setSocketPolicy(SocketPolicy.DISCONNECT_AT_END)
-    )
+    server.enqueue(MockResponse().setResponseCode(205).clearHeaders().setSocketPolicy(socketPolicy))
     client.newCall(Request.Builder().url(server.url("/205-no-cl")).build()).execute().use { response
       ->
       assertThat(response.protocol).isEqualTo(expectedProtocol)
@@ -2565,7 +2565,7 @@ class HttpEngineInterceptorEndToEndTest(private val transportMode: TransportMode
         .setResponseCode(304)
         .clearHeaders()
         .addHeader("Content-Length", "100")
-        .setSocketPolicy(SocketPolicy.DISCONNECT_AT_END)
+        .setSocketPolicy(socketPolicy)
     )
     client.newCall(Request.Builder().url(server.url("/304-cl-100")).build()).execute().use {
       response ->
