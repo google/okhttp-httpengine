@@ -87,6 +87,10 @@ internal class RequestRunner(
    * [HttpEngineBodySource.readTimeout].
    */
   private val clock: MonotonicClock = MonotonicClock.SYSTEM,
+  /** Allocator for [HttpEngineBodySource]'s direct read buffer (injectable for testing). */
+  private val allocateBuffer: () -> ByteBuffer = {
+    ByteBuffer.allocateDirect(HTTP_ENGINE_BYTE_BUFFER_CAPACITY)
+  },
 ) {
   constructor(
     urlRequest: UrlRequest,
@@ -125,66 +129,76 @@ internal class RequestRunner(
    * response body [Source].
    */
   @Throws(IOException::class)
-  fun execute(): Pair<UrlResponseInfo, Source> {
-    var responseStarted = false
-    try {
-      val eventPoller =
-        PreHeaderEventPoller(urlRequest, eventQueue, connectTimeout, callTimeout, clock)
-      var nextEvent: Event? = null
-      while (true) {
-        val event =
-          when {
-            nextEvent != null -> nextEvent
-            requestBodyWriter?.awaitingUpload == true -> eventPoller.pollNextEvent(writeTimeout)
-            else -> eventPoller.pollNextEvent(readTimeout)
-          }
-        nextEvent = null
-        when (event) {
-          is Event.Upload -> nextEvent = checkNotNull(requestBodyWriter).handleUploadEvent(event)
-          is Event.ResponseStarted -> {
-            responseStarted = true
-            return Pair(
-              event.info,
-              HttpEngineBodySource(
-                urlRequest = urlRequest,
-                readTimeout = readTimeout,
-                eventQueue = eventQueue,
-                requestBodyWriter = requestBodyWriter,
-                callTimeout = callTimeout,
-                clock = clock,
-              ),
-            )
-          }
-          is Event.RedirectReceived -> {
-            // We want to bypass the HttpEngine redirect logic and handle redirects ourselves in
-            // FollowUpHandler. Surface the redirect result and let the finally block cancel the
-            // HttpEngine request.
-            return Pair(event.info, RedirectBodySource)
-          }
-          is Event.Failed -> {
-            val ioException = HttpExceptionMapper.toOkHttpIOException(event.exception)
-            callTimeout.checkNotExpired(ioException)
-            throw ioException
-          }
-          is Event.Canceled -> {
-            callTimeout.checkNotExpired()
-            throw IOException("The request was canceled!")
-          }
-          else -> error("Unexpected event before response headers: $event")
+  fun execute(): Pair<UrlResponseInfo, Source> =
+    when (val event = cancelAndDrainOnThrow { awaitResponseHeaders() }) {
+      is Event.ResponseStarted -> {
+        val bodySource = cancelAndDrainOnThrow {
+          HttpEngineBodySource(
+            urlRequest = urlRequest,
+            readTimeout = readTimeout,
+            eventQueue = eventQueue,
+            requestBodyWriter = requestBodyWriter,
+            callTimeout = callTimeout,
+            clock = clock,
+            allocateBuffer = allocateBuffer,
+          )
         }
+        bodySource.closeQuietlyOnThrow { Pair(event.info, bodySource) }
       }
-    } finally {
-      if (!responseStarted) {
-        // Make sure the request is cancelled if anything unexpected occurs, especially if the user
-        // throws during upload in handleUploadEvent(). (There is no point in letting the request
-        // continue if upload fails because HttpEngine does not support continuing on a failed
-        // upload - it will immediately fail the request anyway. Cancelling allows us to fail
-        // faster: the alternative would be to wait for the next UploadRead event and fail that,
-        // which could take an unbounded amount of time.)
+      is Event.RedirectReceived -> {
+        // We want to bypass the HttpEngine redirect logic and handle redirects ourselves in
+        // FollowUpHandler. Cancel and drain the HttpEngine request before returning the redirect.
         cancelAndDrain(urlRequest, eventQueue, requestBodyWriter)
+        Pair(event.info, RedirectBodySource)
+      }
+    }
+
+  private fun awaitResponseHeaders(): Event.ResponseHeaders {
+    val eventPoller =
+      PreHeaderEventPoller(urlRequest, eventQueue, connectTimeout, callTimeout, clock)
+    var nextEvent: Event? = null
+    while (true) {
+      val event =
+        when {
+          nextEvent != null -> nextEvent
+          requestBodyWriter?.awaitingUpload == true -> eventPoller.pollNextEvent(writeTimeout)
+          else -> eventPoller.pollNextEvent(readTimeout)
+        }
+      nextEvent = null
+      when (event) {
+        is Event.Upload -> nextEvent = checkNotNull(requestBodyWriter).handleUploadEvent(event)
+        is Event.ResponseHeaders -> return event
+        is Event.Failed -> {
+          val ioException = HttpExceptionMapper.toOkHttpIOException(event.exception)
+          callTimeout.checkNotExpired(ioException)
+          throw ioException
+        }
+        is Event.Canceled -> {
+          callTimeout.checkNotExpired()
+          throw IOException("The request was canceled!")
+        }
+        else -> error("Unexpected event before response headers: $event")
       }
     }
   }
+
+  private inline fun <R> cancelAndDrainOnThrow(block: () -> R): R =
+    try {
+      block()
+    } catch (t: Throwable) {
+      // Make sure the request is cancelled if anything unexpected occurs, especially if the user
+      // throws during upload in handleUploadEvent() or while constructing HttpEngineBodySource.
+      // (There is no point in letting the request continue if upload fails because HttpEngine
+      // does not support continuing on a failed upload - it will immediately fail the request
+      // anyway. Cancelling allows us to fail faster: the alternative would be to wait for the
+      // next UploadRead event and fail that, which could take an unbounded amount of time.)
+      try {
+        cancelAndDrain(urlRequest, eventQueue, requestBodyWriter)
+      } catch (suppressed: Throwable) {
+        t.addSuppressed(suppressed)
+      }
+      throw t
+    }
 
   @VisibleForTesting
   internal class HttpEngineBodySource(
@@ -194,6 +208,9 @@ internal class RequestRunner(
     private val requestBodyWriter: RequestBodyWriter?,
     private val callTimeout: CallTimeout,
     private val clock: MonotonicClock,
+    allocateBuffer: () -> ByteBuffer = {
+      ByteBuffer.allocateDirect(HTTP_ENGINE_BYTE_BUFFER_CAPACITY)
+    },
   ) : Source {
 
     private sealed interface State {
@@ -223,14 +240,22 @@ internal class RequestRunner(
     // Source.timeout()).
     private val readTimeout: Timeout = readTimeout.toOkioTimeout()
 
+    // Allocate the direct read buffer before starting callTimeoutWatcher, and keep
+    // callTimeoutWatcher initialized last:
+    // - If allocateBuffer() throws (e.g., OutOfMemoryError), startWatcher() has not run, so no
+    //   AsyncTimeout watcher is leaked into Okio's watchdog queue.
+    // - If startWatcher() throws synchronously (when callTimeout has already elapsed and
+    //   call.cancel() invokes a user EventListener.canceled() that throws), AsyncTimeout.enter()
+    //   was never called, the direct buffer is immediately eligible for GC, and execute() runs
+    //   cancelAndDrain().
+    private var state: State = State.Open(allocateBuffer())
+
     // Watchdog enforcing Call.timeout() after HttpEngineInterceptor.intercept() returns headers
-    // (when OkHttp's RealCall has already exited its own AsyncTimeout).
+    // (when OkHttp's RealCall has already exited its own AsyncTimeout). Must remain last so no
+    // earlier initializer failure can leak an armed watcher.
     private val callTimeoutWatcher: CallTimeout.Watcher? = callTimeout.startWatcher {
       urlRequest.cancel()
     }
-
-    private var state: State =
-      State.Open(ByteBuffer.allocateDirect(HTTP_ENGINE_BYTE_BUFFER_CAPACITY))
 
     /** Direct buffer currently held by this source, or `null` once exhausted, failed, or closed. */
     @VisibleForTesting

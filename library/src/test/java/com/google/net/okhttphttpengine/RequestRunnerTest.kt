@@ -46,6 +46,8 @@ import java.util.concurrent.atomic.AtomicReference
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
+import okhttp3.Call
+import okhttp3.EventListener
 import okhttp3.MediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -1198,6 +1200,213 @@ class RequestRunnerTest {
     assertThat(eventQueue.finished).isTrue()
   }
 
+  @Test
+  fun testExecute_bodySourceConstruction_eventListenerThrowsOnExpiredCallTimeout_cancelsAndDrains() {
+    val nowNanos = AtomicLong(1_000L)
+    val clock = MonotonicClock { MonotonicTimestamp(nowNanos.get()) }
+    val call = newCall()
+    call.timeout().deadlineNanoTime(2_000L)
+    val listenerFailure = RuntimeException("listener canceled failed")
+    call.addEventListener(
+      object : EventListener() {
+        override fun canceled(call: Call) {
+          throw listenerFailure
+        }
+      }
+    )
+    val callTimeout = CallTimeout.from(call, clock)
+    val fakeRequest = FakeUrlRequestHandle(eventQueue)
+    val uploadSink = FakeUploadDataSink()
+    val body =
+      object : RequestBody() {
+        private val bytes = "hello".toByteArray(UTF_8)
+
+        override fun contentType(): MediaType? = null
+
+        override fun contentLength(): Long = bytes.size.toLong()
+
+        override fun writeTo(sink: BufferedSink) {
+          sink.write(bytes)
+          sink.flush()
+          eventQueue.onResponseStarted(dummyUrlRequest, FakeResponseInfo(200))
+          try {
+            sink.close()
+          } finally {
+            // Simulate Call.timeout() elapsing right before HttpEngineBodySource starts its
+            // watcher.
+            nowNanos.set(5_000L)
+          }
+        }
+      }
+    val writer =
+      RequestBodyWriter(body, body.contentLength(), 10.seconds, eventQueue, callTimeout, clock)
+    val runner =
+      RequestRunner(
+        urlRequest = fakeRequest,
+        connectTimeout = 10.seconds,
+        readTimeout = 10.seconds,
+        writeTimeout = 10.seconds,
+        eventQueue = eventQueue,
+        requestBodyWriter = writer,
+        callTimeout = callTimeout,
+        clock = clock,
+      )
+    uploadDataProvider.read(uploadSink, ByteBuffer.allocateDirect(64))
+
+    val thrown = assertThrows(RuntimeException::class.java) { runner.execute() }
+    assertThat(thrown).isSameInstanceAs(listenerFailure)
+    assertThat(thrown.suppressed).isEmpty()
+    assertThat(fakeRequest.cancelCount.get()).isEqualTo(1)
+    assertThat(eventQueue.finished).isTrue()
+    assertThat(uploadSink.readError.get()).isInstanceOf(IOException::class.java)
+  }
+
+  @Test
+  fun testExecute_bodySourceConstruction_cancelAndDrainThrows_attachesSuppressed() {
+    val nowNanos = AtomicLong(1_000L)
+    val clock = MonotonicClock { MonotonicTimestamp(nowNanos.get()) }
+    val call = newCall()
+    call.timeout().deadlineNanoTime(2_000L)
+    val listenerFailure = RuntimeException("listener canceled failed")
+    call.addEventListener(
+      object : EventListener() {
+        override fun canceled(call: Call) {
+          throw listenerFailure
+        }
+      }
+    )
+    val callTimeout = CallTimeout.from(call, clock)
+    val cancelFailure = IllegalStateException("urlRequest cancel failed")
+    val fakeRequest = FakeUrlRequestHandle(eventQueue, onCancel = { throw cancelFailure })
+    val uploadSink = FakeUploadDataSink()
+    val body =
+      object : RequestBody() {
+        private val bytes = "hello".toByteArray(UTF_8)
+
+        override fun contentType(): MediaType? = null
+
+        override fun contentLength(): Long = bytes.size.toLong()
+
+        override fun writeTo(sink: BufferedSink) {
+          sink.write(bytes)
+          sink.flush()
+          eventQueue.onResponseStarted(dummyUrlRequest, FakeResponseInfo(200))
+          try {
+            sink.close()
+          } finally {
+            nowNanos.set(5_000L)
+          }
+        }
+      }
+    val writer =
+      RequestBodyWriter(body, body.contentLength(), 10.seconds, eventQueue, callTimeout, clock)
+    val runner =
+      RequestRunner(
+        urlRequest = fakeRequest,
+        connectTimeout = 10.seconds,
+        readTimeout = 10.seconds,
+        writeTimeout = 10.seconds,
+        eventQueue = eventQueue,
+        requestBodyWriter = writer,
+        callTimeout = callTimeout,
+        clock = clock,
+      )
+    uploadDataProvider.read(uploadSink, ByteBuffer.allocateDirect(64))
+
+    val thrown = assertThrows(RuntimeException::class.java) { runner.execute() }
+    assertThat(thrown).isSameInstanceAs(listenerFailure)
+    assertThat(thrown.suppressed.toList()).containsExactly(cancelFailure)
+    assertThat(fakeRequest.cancelCount.get()).isEqualTo(1)
+    assertThat(uploadSink.readError.get()).isInstanceOf(IOException::class.java)
+  }
+
+  @Test
+  fun testExecute_bodySourceConstruction_bufferAllocationOom_cancelsAndDrainsWithoutStartingWatcher() {
+    val call = newCall()
+    call.timeout().timeout(80, MILLISECONDS)
+    val watcherCanceled = CountDownLatch(1)
+    call.addEventListener(
+      object : EventListener() {
+        override fun canceled(call: Call) {
+          watcherCanceled.countDown()
+        }
+      }
+    )
+    val fakeRequest = FakeUrlRequestHandle(eventQueue)
+    eventQueue.onResponseStarted(dummyUrlRequest, FakeResponseInfo(200))
+    val oom = OutOfMemoryError("direct buffer allocation failed")
+    val runner =
+      RequestRunner(
+        urlRequest = fakeRequest,
+        connectTimeout = 10.seconds,
+        readTimeout = 10.seconds,
+        writeTimeout = 10.seconds,
+        eventQueue = eventQueue,
+        requestBodyWriter = null,
+        callTimeout = CallTimeout.from(call),
+        allocateBuffer = { throw oom },
+      )
+
+    val thrown = assertThrows(OutOfMemoryError::class.java) { runner.execute() }
+    assertThat(thrown).isSameInstanceAs(oom)
+    assertThat(fakeRequest.cancelCount.get()).isEqualTo(1)
+    assertThat(eventQueue.finished).isTrue()
+
+    // Wait past the 80ms call timeout to verify no CallTimeout.Watcher was armed before OOM.
+    assertThat(watcherCanceled.await(200, MILLISECONDS)).isFalse()
+    assertThat(call.isCanceled()).isFalse()
+    assertThat(fakeRequest.cancelCount.get()).isEqualTo(1)
+  }
+
+  @Test
+  fun testExecute_redirectReceived_cancelsAndDrainsBeforeReturning() {
+    val responseInfo = FakeResponseInfo(302)
+    val fakeRequest = FakeUrlRequestHandle(eventQueue)
+    eventQueue.onRedirectReceived(dummyUrlRequest, responseInfo, "https://example.test/next")
+    val runner =
+      RequestRunner(
+        urlRequest = fakeRequest,
+        connectTimeout = 10.seconds,
+        readTimeout = 10.seconds,
+        writeTimeout = 10.seconds,
+        eventQueue = eventQueue,
+        requestBodyWriter = null,
+        callTimeout = CallTimeout.NONE,
+      )
+
+    val (info, source) = runner.execute()
+    assertThat(info).isSameInstanceAs(responseInfo)
+    assertThat(fakeRequest.cancelCount.get()).isEqualTo(1)
+    assertThat(eventQueue.finished).isTrue()
+    assertThrows(IllegalStateException::class.java) { source.read(Buffer(), 16) }
+  }
+
+  @Test
+  fun testExecute_redirectReceived_cancelThrows_propagatesDirectlyWithoutDoubleCancel() {
+    val cancelFailure = IllegalStateException("redirect cancel failed")
+    val fakeRequest = FakeUrlRequestHandle(eventQueue, onCancel = { throw cancelFailure })
+    eventQueue.onRedirectReceived(
+      dummyUrlRequest,
+      FakeResponseInfo(302),
+      "https://example.test/next",
+    )
+    val runner =
+      RequestRunner(
+        urlRequest = fakeRequest,
+        connectTimeout = 10.seconds,
+        readTimeout = 10.seconds,
+        writeTimeout = 10.seconds,
+        eventQueue = eventQueue,
+        requestBodyWriter = null,
+        callTimeout = CallTimeout.NONE,
+      )
+
+    val thrown = assertThrows(IllegalStateException::class.java) { runner.execute() }
+    assertThat(thrown).isSameInstanceAs(cancelFailure)
+    assertThat(thrown.suppressed).isEmpty()
+    assertThat(fakeRequest.cancelCount.get()).isEqualTo(1)
+  }
+
   private fun newCall() =
     OkHttpClient().newCall(Request.Builder().url("https://example.test/path").build())
 
@@ -1267,6 +1476,7 @@ class RequestRunnerTest {
   private class FakeUploadDataSink(private val onReadSucceededCallback: () -> Unit = {}) :
     UploadDataSink() {
     val readSucceeded = AtomicBoolean()
+    val readError = AtomicReference<Exception?>()
     val rewindSucceeded = AtomicBoolean()
     val rewindError = AtomicReference<Exception?>()
 
@@ -1275,7 +1485,9 @@ class RequestRunnerTest {
       onReadSucceededCallback()
     }
 
-    override fun onReadError(exception: Exception) {}
+    override fun onReadError(exception: Exception) {
+      readError.set(exception)
+    }
 
     override fun onRewindSucceeded() {
       rewindSucceeded.set(true)

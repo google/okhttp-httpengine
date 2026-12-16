@@ -46,9 +46,14 @@ internal sealed interface Event {
 
   data class UploadRewind(override val sink: UploadDataSink) : Upload
 
-  data class ResponseStarted(val info: UrlResponseInfo) : Event
+  /** Pre-body [UrlRequest.Callback] events carrying response headers. */
+  sealed interface ResponseHeaders : Event {
+    val info: UrlResponseInfo
+  }
 
-  data class RedirectReceived(val info: UrlResponseInfo) : Event
+  data class ResponseStarted(override val info: UrlResponseInfo) : ResponseHeaders
+
+  data class RedirectReceived(override val info: UrlResponseInfo) : ResponseHeaders
 
   data object ReadCompleted : Event
 
