@@ -164,6 +164,21 @@ class RequestResponseConverterTest {
   }
 
   @Test
+  fun buildRequestHeaders_zeroLengthBodyWithNullMediaType_preservesUserContentTypeHeader() {
+    val request =
+      Request.Builder()
+        .url(TEST_URL)
+        .post(ByteArray(0).toRequestBody(null))
+        .header("Content-Type", "application/vnd.custom+json")
+        .build()
+
+    val headers = buildRequestHeaders(request)
+
+    assertThat(headers.values("Content-Type")).containsExactly("application/vnd.custom+json")
+    assertThat(headers.values("Content-Length")).containsExactly("0")
+  }
+
+  @Test
   fun buildRequestHeaders_zeroLengthBodyWithMediaType_overridesContentTypeAndContentLength() {
     val request =
       Request.Builder()

@@ -21,6 +21,7 @@ import android.os.Build
 import androidx.annotation.RequiresExtension
 import java.io.IOException
 import java.io.InterruptedIOException
+import java.net.ProtocolException
 import java.net.SocketTimeoutException
 import kotlin.time.Duration
 import okhttp3.RequestBody
@@ -425,4 +426,56 @@ internal class RequestBodyWriter(
       },
       (event as? Event.Failed)?.exception,
     )
+
+  companion object {
+    /**
+     * Invokes [RequestBody.writeTo] on a zero-length [body] against a validating sink on the
+     * calling thread.
+     *
+     * `HttpEngine` requires a non-empty `Content-Type` header whenever an `UploadDataProvider` is
+     * attached and never invokes `UploadDataProvider.read()` when `getLength() == 0L`, so
+     * zero-length bodies cannot be driven through [handleUploadEvent]. Running
+     * [RequestBody.writeTo] directly preserves OkHttp semantics (side effects, validation,
+     * `isOneShot()` state transitions, error propagation, and failing with [ProtocolException] if
+     * any bytes are written) without attaching an `UploadDataProvider` or injecting a spurious
+     * `Content-Type` header.
+     */
+    @Throws(IOException::class)
+    fun writeZeroLengthBody(
+      body: RequestBody,
+      writeTimeout: Duration,
+      isCanceled: () -> Boolean = { false },
+      callTimeout: CallTimeout = CallTimeout.NONE,
+      clock: MonotonicClock = MonotonicClock.SYSTEM,
+    ) {
+      val timeout = writeTimeout.toOkioTimeout()
+
+      fun checkActive() {
+        callTimeout.checkNotExpired()
+        if (isCanceled()) throw IOException("Canceled")
+        if (Thread.currentThread().isInterrupted) throw InterruptedIOException("interrupted")
+        if (timeout.isDeadlineExpired(clock)) throw SocketTimeoutException("timeout")
+      }
+
+      val sink =
+        object : Sink {
+          override fun write(source: Buffer, byteCount: Long) {
+            if (byteCount > 0L) {
+              throw ProtocolException("expected 0 bytes but received $byteCount")
+            }
+            checkActive()
+          }
+
+          override fun flush() = checkActive()
+
+          override fun timeout(): Timeout = timeout
+
+          override fun close() = checkActive()
+        }
+
+      checkActive()
+      sink.buffer().use { body.writeTo(it) }
+      checkActive()
+    }
+  }
 }

@@ -27,6 +27,7 @@ import com.google.common.truth.Truth.assertThat
 import java.io.FileNotFoundException
 import java.io.IOException
 import java.io.InterruptedIOException
+import java.net.ProtocolException
 import java.net.SocketTimeoutException
 import java.nio.ByteBuffer
 import java.util.concurrent.CancellationException
@@ -38,6 +39,7 @@ import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit.MILLISECONDS
 import java.util.concurrent.TimeUnit.SECONDS
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.time.Duration
@@ -49,6 +51,7 @@ import okhttp3.Request
 import okhttp3.RequestBody
 import okio.Buffer
 import okio.BufferedSink
+import okio.ByteString
 import org.junit.After
 import org.junit.Assert.assertThrows
 import org.junit.Before
@@ -1552,6 +1555,736 @@ class RequestBodyWriterTest {
     val writer = createWriter(requestBody, contentLength = content.size.toLong())
 
     assertThat(readAll(writer)).isEqualTo(content)
+  }
+
+  @Test
+  fun testWriteZeroLengthBody_emptyWrite_invokesWriteToOnCallerThreadAndClosesSink() {
+    val callerThread = Thread.currentThread()
+    val writeCount = AtomicInteger()
+    val writeThread = AtomicReference<Thread>()
+    var capturedSink: BufferedSink? = null
+    val requestBody =
+      object : RequestBody() {
+        override fun contentType(): MediaType? = null
+
+        override fun contentLength(): Long = 0L
+
+        override fun writeTo(sink: BufferedSink) {
+          writeCount.incrementAndGet()
+          writeThread.set(Thread.currentThread())
+          capturedSink = sink
+          assertThat(sink.isOpen).isTrue()
+        }
+      }
+
+    RequestBodyWriter.writeZeroLengthBody(requestBody, Duration.INFINITE)
+
+    assertThat(writeCount.get()).isEqualTo(1)
+    assertThat(writeThread.get()).isSameInstanceAs(callerThread)
+    assertThat(capturedSink!!.isOpen).isFalse()
+  }
+
+  @Test
+  fun testWriteZeroLengthBody_writeZeroBytesAndFlush_succeeds() {
+    val writeCount = AtomicInteger()
+    val requestBody =
+      object : RequestBody() {
+        override fun contentType(): MediaType? = null
+
+        override fun contentLength(): Long = 0L
+
+        override fun writeTo(sink: BufferedSink) {
+          writeCount.incrementAndGet()
+          sink.write(ByteArray(0))
+          sink.write(ByteString.EMPTY)
+          sink.write(Buffer(), 0L)
+          sink.outputStream().write(ByteArray(0))
+          sink.flush()
+        }
+      }
+
+    RequestBodyWriter.writeZeroLengthBody(requestBody, Duration.INFINITE)
+
+    assertThat(writeCount.get()).isEqualTo(1)
+  }
+
+  @Test
+  fun testWriteZeroLengthBody_multipleCloseCallsAreIdempotent_andWriteOrFlushAfterCloseThrows() {
+    val multiCloseBody =
+      object : RequestBody() {
+        override fun contentType(): MediaType? = null
+
+        override fun contentLength(): Long = 0L
+
+        override fun writeTo(sink: BufferedSink) {
+          sink.close()
+          sink.close()
+        }
+      }
+    RequestBodyWriter.writeZeroLengthBody(multiCloseBody, Duration.INFINITE)
+
+    val writeAfterCloseBody =
+      object : RequestBody() {
+        override fun contentType(): MediaType? = null
+
+        override fun contentLength(): Long = 0L
+
+        override fun writeTo(sink: BufferedSink) {
+          sink.close()
+          sink.writeByte(1)
+        }
+      }
+    val writeAfterCloseError =
+      assertThrows(IllegalStateException::class.java) {
+        RequestBodyWriter.writeZeroLengthBody(writeAfterCloseBody, Duration.INFINITE)
+      }
+    assertThat(writeAfterCloseError).hasMessageThat().isEqualTo("closed")
+
+    val flushAfterCloseBody =
+      object : RequestBody() {
+        override fun contentType(): MediaType? = null
+
+        override fun contentLength(): Long = 0L
+
+        override fun writeTo(sink: BufferedSink) {
+          sink.close()
+          sink.flush()
+        }
+      }
+    val flushAfterCloseError =
+      assertThrows(IllegalStateException::class.java) {
+        RequestBodyWriter.writeZeroLengthBody(flushAfterCloseBody, Duration.INFINITE)
+      }
+    assertThat(flushAfterCloseError).hasMessageThat().isEqualTo("closed")
+  }
+
+  @Test
+  fun testWriteZeroLengthBody_writesBufferedBytesWithoutFlush_throwsProtocolException() {
+    var capturedSink: BufferedSink? = null
+    val requestBody =
+      object : RequestBody() {
+        override fun contentType(): MediaType? = null
+
+        override fun contentLength(): Long = 0L
+
+        override fun writeTo(sink: BufferedSink) {
+          capturedSink = sink
+          sink.writeUtf8("x")
+        }
+      }
+
+    val exception =
+      assertThrows(ProtocolException::class.java) {
+        RequestBodyWriter.writeZeroLengthBody(requestBody, Duration.INFINITE)
+      }
+    assertThat(exception).hasMessageThat().isEqualTo("expected 0 bytes but received 1")
+    assertThat(exception.suppressed).isEmpty()
+    assertThat(capturedSink!!.isOpen).isFalse()
+  }
+
+  @Test
+  fun testWriteZeroLengthBody_writesLargeNonZeroBytes_throwsProtocolExceptionImmediately() {
+    val reachedAfterWrite = AtomicBoolean(false)
+    val requestBody =
+      object : RequestBody() {
+        override fun contentType(): MediaType? = null
+
+        override fun contentLength(): Long = 0L
+
+        override fun writeTo(sink: BufferedSink) {
+          sink.write(ByteArray(16 * 1024))
+          reachedAfterWrite.set(true)
+        }
+      }
+
+    val exception =
+      assertThrows(ProtocolException::class.java) {
+        RequestBodyWriter.writeZeroLengthBody(requestBody, Duration.INFINITE)
+      }
+    assertThat(exception).hasMessageThat().isEqualTo("expected 0 bytes but received 16384")
+    assertThat(reachedAfterWrite.get()).isFalse()
+  }
+
+  @Test
+  fun testWriteZeroLengthBody_writesViaOutputStreamOrDirectBuffer_throwsProtocolException() {
+    val outputStreamBody =
+      object : RequestBody() {
+        override fun contentType(): MediaType? = null
+
+        override fun contentLength(): Long = 0L
+
+        override fun writeTo(sink: BufferedSink) {
+          sink.outputStream().write(byteArrayOf(1, 2, 3))
+        }
+      }
+    val outputStreamEx =
+      assertThrows(ProtocolException::class.java) {
+        RequestBodyWriter.writeZeroLengthBody(outputStreamBody, Duration.INFINITE)
+      }
+    assertThat(outputStreamEx).hasMessageThat().isEqualTo("expected 0 bytes but received 3")
+
+    val directBufferBody =
+      object : RequestBody() {
+        override fun contentType(): MediaType? = null
+
+        override fun contentLength(): Long = 0L
+
+        override fun writeTo(sink: BufferedSink) {
+          sink.buffer.writeUtf8("ab")
+        }
+      }
+    val directBufferEx =
+      assertThrows(ProtocolException::class.java) {
+        RequestBodyWriter.writeZeroLengthBody(directBufferBody, Duration.INFINITE)
+      }
+    assertThat(directBufferEx).hasMessageThat().isEqualTo("expected 0 bytes but received 2")
+  }
+
+  @Test
+  fun testWriteZeroLengthBody_writesNonZeroBytesAndSwallowsFlushException_stillThrowsOnClose() {
+    var capturedSink: BufferedSink? = null
+    val swallowOnFlushBody =
+      object : RequestBody() {
+        override fun contentType(): MediaType? = null
+
+        override fun contentLength(): Long = 0L
+
+        override fun writeTo(sink: BufferedSink) {
+          capturedSink = sink
+          try {
+            sink.writeUtf8("hello")
+            sink.flush()
+          } catch (_: IOException) {}
+        }
+      }
+    val flushEx =
+      assertThrows(ProtocolException::class.java) {
+        RequestBodyWriter.writeZeroLengthBody(swallowOnFlushBody, Duration.INFINITE)
+      }
+    assertThat(flushEx).hasMessageThat().isEqualTo("expected 0 bytes but received 5")
+    assertThat(capturedSink!!.isOpen).isFalse()
+  }
+
+  @Test
+  fun testWriteZeroLengthBody_javaTryWithResourcesOverflow_doesNotSelfSuppress() {
+    val requestBody =
+      object : RequestBody() {
+        override fun contentType(): MediaType? = null
+
+        override fun contentLength(): Long = 0L
+
+        override fun writeTo(sink: BufferedSink) {
+          val out = sink.outputStream()
+          var primary: Throwable? = null
+          try {
+            out.write(ByteArray(16 * 1024))
+          } catch (t: Throwable) {
+            primary = t
+            throw t
+          } finally {
+            if (primary != null) {
+              try {
+                out.close()
+              } catch (closeEx: Throwable) {
+                primary.addSuppressed(closeEx)
+              }
+            } else {
+              out.close()
+            }
+          }
+        }
+      }
+
+    val thrown =
+      assertThrows(ProtocolException::class.java) {
+        RequestBodyWriter.writeZeroLengthBody(requestBody, Duration.INFINITE)
+      }
+    assertThat(thrown).hasMessageThat().isEqualTo("expected 0 bytes but received 16384")
+  }
+
+  @Test
+  fun testWriteZeroLengthBody_writeToThrowsExceptions_propagatesDirectlyWithoutMasking() {
+    // 1. IOException thrown with buffered bytes propagates without being masked, while closing the
+    //    sink records the unexpected buffered write as a suppressed ProtocolException.
+    val expectedIo = FileNotFoundException("Disk read failed")
+    var capturedSink: BufferedSink? = null
+    val bufferedThrowBody =
+      object : RequestBody() {
+        override fun contentType(): MediaType? = null
+
+        override fun contentLength(): Long = 0L
+
+        override fun writeTo(sink: BufferedSink) {
+          capturedSink = sink
+          sink.writeUtf8("buffered")
+          throw expectedIo
+        }
+      }
+    val thrownIo =
+      assertThrows(FileNotFoundException::class.java) {
+        RequestBodyWriter.writeZeroLengthBody(bufferedThrowBody, Duration.INFINITE)
+      }
+    assertThat(thrownIo).isSameInstanceAs(expectedIo)
+    assertThat(thrownIo.suppressed).hasLength(1)
+    assertThat(thrownIo.suppressed[0]).isInstanceOf(ProtocolException::class.java)
+    assertThat(thrownIo.suppressed[0]).hasMessageThat().isEqualTo("expected 0 bytes but received 8")
+    assertThat(capturedSink!!.isOpen).isFalse()
+
+    // 2. IOException thrown after closing sink propagates directly.
+    val postCloseBody =
+      object : RequestBody() {
+        override fun contentType(): MediaType? = null
+
+        override fun contentLength(): Long = 0L
+
+        override fun writeTo(sink: BufferedSink) {
+          sink.close()
+          throw IOException("Post-close failure")
+        }
+      }
+    val thrownPostClose =
+      assertThrows(IOException::class.java) {
+        RequestBodyWriter.writeZeroLengthBody(postCloseBody, Duration.INFINITE)
+      }
+    assertThat(thrownPostClose).hasMessageThat().isEqualTo("Post-close failure")
+
+    // 3. Unchecked Error propagates directly.
+    val errorBody =
+      object : RequestBody() {
+        override fun contentType(): MediaType? = null
+
+        override fun contentLength(): Long = 0L
+
+        override fun writeTo(sink: BufferedSink) {
+          throw OutOfMemoryError("Simulated OOM")
+        }
+      }
+    val thrownError =
+      assertThrows(OutOfMemoryError::class.java) {
+        RequestBodyWriter.writeZeroLengthBody(errorBody, Duration.INFINITE)
+      }
+    assertThat(thrownError).hasMessageThat().isEqualTo("Simulated OOM")
+  }
+
+  @Test
+  fun testWriteZeroLengthBody_canceled_throwsCanceled() {
+    // 1. Already canceled before writeZeroLengthBody: writeTo() is not invoked.
+    val preCanceledWrites = AtomicInteger()
+    val preCanceledBody =
+      object : RequestBody() {
+        override fun contentType(): MediaType? = null
+
+        override fun contentLength(): Long = 0L
+
+        override fun writeTo(sink: BufferedSink) {
+          preCanceledWrites.incrementAndGet()
+        }
+      }
+    val preCanceledEx =
+      assertThrows(IOException::class.java) {
+        RequestBodyWriter.writeZeroLengthBody(
+          preCanceledBody,
+          Duration.INFINITE,
+          isCanceled = { true },
+        )
+      }
+    assertThat(preCanceledEx).hasMessageThat().isEqualTo("Canceled")
+    assertThat(preCanceledWrites.get()).isEqualTo(0)
+
+    // 2. Canceled during writeTo without closing sink.
+    val canceled1 = AtomicBoolean(false)
+    val body1 =
+      object : RequestBody() {
+        override fun contentType(): MediaType? = null
+
+        override fun contentLength(): Long = 0L
+
+        override fun writeTo(sink: BufferedSink) {
+          canceled1.set(true)
+        }
+      }
+    val ex1 =
+      assertThrows(IOException::class.java) {
+        RequestBodyWriter.writeZeroLengthBody(body1, Duration.INFINITE, isCanceled = canceled1::get)
+      }
+    assertThat(ex1).hasMessageThat().isEqualTo("Canceled")
+
+    // 3. Canceled after explicitly closing sink inside writeTo.
+    val canceled2 = AtomicBoolean(false)
+    val body2 =
+      object : RequestBody() {
+        override fun contentType(): MediaType? = null
+
+        override fun contentLength(): Long = 0L
+
+        override fun writeTo(sink: BufferedSink) {
+          sink.close()
+          canceled2.set(true)
+        }
+      }
+    val ex2 =
+      assertThrows(IOException::class.java) {
+        RequestBodyWriter.writeZeroLengthBody(body2, Duration.INFINITE, isCanceled = canceled2::get)
+      }
+    assertThat(ex2).hasMessageThat().isEqualTo("Canceled")
+
+    // 4. Canceled during writeTo and writeTo swallows flush IOException.
+    val canceled3 = AtomicBoolean(false)
+    val body3 =
+      object : RequestBody() {
+        override fun contentType(): MediaType? = null
+
+        override fun contentLength(): Long = 0L
+
+        override fun writeTo(sink: BufferedSink) {
+          canceled3.set(true)
+          try {
+            sink.flush()
+          } catch (_: IOException) {}
+        }
+      }
+    val ex3 =
+      assertThrows(IOException::class.java) {
+        RequestBodyWriter.writeZeroLengthBody(body3, Duration.INFINITE, isCanceled = canceled3::get)
+      }
+    assertThat(ex3).hasMessageThat().isEqualTo("Canceled")
+  }
+
+  @Test
+  fun testWriteZeroLengthBody_threadInterrupted_throwsInterruptedIOExceptionAndPreservesFlag() {
+    // 1. Already interrupted before writeZeroLengthBody: writeTo() is not invoked.
+    val preInterruptWrites = AtomicInteger()
+    val preInterruptBody =
+      object : RequestBody() {
+        override fun contentType(): MediaType? = null
+
+        override fun contentLength(): Long = 0L
+
+        override fun writeTo(sink: BufferedSink) {
+          preInterruptWrites.incrementAndGet()
+        }
+      }
+    try {
+      Thread.currentThread().interrupt()
+      assertThrows(InterruptedIOException::class.java) {
+        RequestBodyWriter.writeZeroLengthBody(preInterruptBody, Duration.INFINITE)
+      }
+      assertThat(Thread.interrupted()).isTrue()
+      assertThat(preInterruptWrites.get()).isEqualTo(0)
+    } finally {
+      Thread.interrupted()
+    }
+
+    // 2. Interrupted during writeTo without closing sink.
+    val interruptInWriteBody =
+      object : RequestBody() {
+        override fun contentType(): MediaType? = null
+
+        override fun contentLength(): Long = 0L
+
+        override fun writeTo(sink: BufferedSink) {
+          Thread.currentThread().interrupt()
+        }
+      }
+    try {
+      assertThrows(InterruptedIOException::class.java) {
+        RequestBodyWriter.writeZeroLengthBody(interruptInWriteBody, Duration.INFINITE)
+      }
+      assertThat(Thread.interrupted()).isTrue()
+    } finally {
+      Thread.interrupted()
+    }
+
+    // 3. Interrupted after explicitly closing sink inside writeTo.
+    val interruptAfterCloseBody =
+      object : RequestBody() {
+        override fun contentType(): MediaType? = null
+
+        override fun contentLength(): Long = 0L
+
+        override fun writeTo(sink: BufferedSink) {
+          sink.close()
+          Thread.currentThread().interrupt()
+        }
+      }
+    try {
+      assertThrows(InterruptedIOException::class.java) {
+        RequestBodyWriter.writeZeroLengthBody(interruptAfterCloseBody, Duration.INFINITE)
+      }
+      assertThat(Thread.interrupted()).isTrue()
+    } finally {
+      Thread.interrupted()
+    }
+
+    // 4. Interrupted during writeTo and writeTo swallows InterruptedIOException from flush().
+    val interruptSwallowedBody =
+      object : RequestBody() {
+        override fun contentType(): MediaType? = null
+
+        override fun contentLength(): Long = 0L
+
+        override fun writeTo(sink: BufferedSink) {
+          Thread.currentThread().interrupt()
+          try {
+            sink.flush()
+          } catch (_: IOException) {}
+        }
+      }
+    try {
+      assertThrows(InterruptedIOException::class.java) {
+        RequestBodyWriter.writeZeroLengthBody(interruptSwallowedBody, Duration.INFINITE)
+      }
+      assertThat(Thread.interrupted()).isTrue()
+    } finally {
+      Thread.interrupted()
+    }
+  }
+
+  @Test
+  fun testWriteZeroLengthBody_timeoutReflectsWriteTimeout() {
+    var observedTimeoutNanos = -1L
+    var observedHasDeadline = true
+    val requestBody =
+      object : RequestBody() {
+        override fun contentType(): MediaType? = null
+
+        override fun contentLength(): Long = 0L
+
+        override fun writeTo(sink: BufferedSink) {
+          observedTimeoutNanos = sink.timeout().timeoutNanos()
+          observedHasDeadline = sink.timeout().hasDeadline()
+        }
+      }
+
+    RequestBodyWriter.writeZeroLengthBody(requestBody, writeTimeout = 1234.milliseconds)
+
+    assertThat(observedTimeoutNanos).isEqualTo(MILLISECONDS.toNanos(1234L))
+    assertThat(observedHasDeadline).isFalse()
+
+    observedTimeoutNanos = -1L
+    observedHasDeadline = true
+    RequestBodyWriter.writeZeroLengthBody(requestBody, writeTimeout = Duration.INFINITE)
+
+    assertThat(observedTimeoutNanos).isEqualTo(0L)
+    assertThat(observedHasDeadline).isFalse()
+
+    assertThrows(IllegalArgumentException::class.java) {
+      RequestBodyWriter.writeZeroLengthBody(requestBody, writeTimeout = Duration.ZERO)
+    }
+    assertThrows(IllegalArgumentException::class.java) {
+      RequestBodyWriter.writeZeroLengthBody(requestBody, writeTimeout = (-1).milliseconds)
+    }
+  }
+
+  @Test
+  fun testWriteZeroLengthBody_expiredDeadline_throwsSocketTimeoutException() {
+    val nowNanos = AtomicLong(1_000L)
+    val fakeClock = MonotonicClock { MonotonicTimestamp(nowNanos.get()) }
+
+    // 1. Future (non-expired) deadline succeeds.
+    val validDeadlineBody =
+      object : RequestBody() {
+        override fun contentType(): MediaType? = null
+
+        override fun contentLength(): Long = 0L
+
+        override fun writeTo(sink: BufferedSink) {
+          sink.timeout().deadlineNanoTime(nowNanos.get() + 1L)
+          sink.flush()
+        }
+      }
+    RequestBodyWriter.writeZeroLengthBody(validDeadlineBody, Duration.INFINITE, clock = fakeClock)
+
+    // 2. Expired deadline set in writeTo() without closing sink throws on close.
+    val expiredWithoutCloseBody =
+      object : RequestBody() {
+        override fun contentType(): MediaType? = null
+
+        override fun contentLength(): Long = 0L
+
+        override fun writeTo(sink: BufferedSink) {
+          sink.timeout().deadlineNanoTime(nowNanos.get())
+        }
+      }
+    val ex1 =
+      assertThrows(SocketTimeoutException::class.java) {
+        RequestBodyWriter.writeZeroLengthBody(
+          expiredWithoutCloseBody,
+          Duration.INFINITE,
+          clock = fakeClock,
+        )
+      }
+    assertThat(ex1).hasMessageThat().isEqualTo("timeout")
+
+    // 3. Expired deadline throws on flush() and still throws if writeTo() swallows it.
+    var flushThrewTimeout = false
+    val expiredOnFlushBody =
+      object : RequestBody() {
+        override fun contentType(): MediaType? = null
+
+        override fun contentLength(): Long = 0L
+
+        override fun writeTo(sink: BufferedSink) {
+          sink.timeout().deadlineNanoTime(nowNanos.get() - 1L)
+          try {
+            sink.flush()
+          } catch (e: SocketTimeoutException) {
+            flushThrewTimeout = e.message == "timeout"
+          }
+        }
+      }
+    val ex2 =
+      assertThrows(SocketTimeoutException::class.java) {
+        RequestBodyWriter.writeZeroLengthBody(
+          expiredOnFlushBody,
+          Duration.INFINITE,
+          clock = fakeClock,
+        )
+      }
+    assertThat(flushThrewTimeout).isTrue()
+    assertThat(ex2).hasMessageThat().isEqualTo("timeout")
+
+    // 4. Deadline expiring after explicitly closing sink inside writeTo() throws after return.
+    val expiredAfterCloseBody =
+      object : RequestBody() {
+        override fun contentType(): MediaType? = null
+
+        override fun contentLength(): Long = 0L
+
+        override fun writeTo(sink: BufferedSink) {
+          sink.timeout().deadlineNanoTime(nowNanos.get() + 10L)
+          sink.close()
+          nowNanos.addAndGet(10L)
+        }
+      }
+    val ex3 =
+      assertThrows(SocketTimeoutException::class.java) {
+        RequestBodyWriter.writeZeroLengthBody(
+          expiredAfterCloseBody,
+          Duration.INFINITE,
+          clock = fakeClock,
+        )
+      }
+    assertThat(ex3).hasMessageThat().isEqualTo("timeout")
+  }
+
+  @Test
+  fun testWriteZeroLengthBody_expiredCallTimeout_cancelsCallAndThrowsInterruptedIOException() {
+    val nowNanos = AtomicLong(1_000_000_000L)
+    val fakeClock = MonotonicClock { MonotonicTimestamp(nowNanos.get()) }
+
+    // 1. Already expired before writeZeroLengthBody: writeTo() is not invoked, call is canceled,
+    //    and CallTimeout takes precedence over isCanceled().
+    val preExpiredWrites = AtomicInteger()
+    val preExpiredBody =
+      object : RequestBody() {
+        override fun contentType(): MediaType? = null
+
+        override fun contentLength(): Long = 0L
+
+        override fun writeTo(sink: BufferedSink) {
+          preExpiredWrites.incrementAndGet()
+        }
+      }
+    val preExpiredCall =
+      OkHttpClient().newCall(Request.Builder().url("https://example.test/zero").build())
+    preExpiredCall.timeout().deadlineNanoTime(nowNanos.get() - 1L)
+    val preExpiredEx =
+      assertThrows(InterruptedIOException::class.java) {
+        RequestBodyWriter.writeZeroLengthBody(
+          preExpiredBody,
+          Duration.INFINITE,
+          isCanceled = { true },
+          callTimeout = CallTimeout.from(preExpiredCall, fakeClock),
+          clock = fakeClock,
+        )
+      }
+    assertThat(preExpiredEx).isNotInstanceOf(SocketTimeoutException::class.java)
+    assertThat(preExpiredEx).hasMessageThat().isEqualTo("timeout")
+    assertThat(preExpiredCall.isCanceled()).isTrue()
+    assertThat(preExpiredWrites.get()).isEqualTo(0)
+
+    // 2. CallTimeout expires during writeTo() (even if writeTo() swallows flush() exception and
+    //    sink.timeout() deadline also expired): cancels call and throws InterruptedIOException.
+    val inWriteCall =
+      OkHttpClient().newCall(Request.Builder().url("https://example.test/zero").build())
+    inWriteCall.timeout().deadlineNanoTime(nowNanos.get() + 10L)
+    val inWriteBody =
+      object : RequestBody() {
+        override fun contentType(): MediaType? = null
+
+        override fun contentLength(): Long = 0L
+
+        override fun writeTo(sink: BufferedSink) {
+          sink.timeout().deadlineNanoTime(nowNanos.get() + 10L)
+          nowNanos.addAndGet(10L)
+          try {
+            sink.flush()
+          } catch (_: IOException) {}
+        }
+      }
+    val inWriteEx =
+      assertThrows(InterruptedIOException::class.java) {
+        RequestBodyWriter.writeZeroLengthBody(
+          inWriteBody,
+          Duration.INFINITE,
+          isCanceled = inWriteCall::isCanceled,
+          callTimeout = CallTimeout.from(inWriteCall, fakeClock),
+          clock = fakeClock,
+        )
+      }
+    assertThat(inWriteEx).isNotInstanceOf(SocketTimeoutException::class.java)
+    assertThat(inWriteEx).hasMessageThat().isEqualTo("timeout")
+    assertThat(inWriteCall.isCanceled()).isTrue()
+
+    // 3. CallTimeout expires after explicit sink.close() inside writeTo(): throws after return.
+    val afterCloseCall =
+      OkHttpClient().newCall(Request.Builder().url("https://example.test/zero").build())
+    afterCloseCall.timeout().deadlineNanoTime(nowNanos.get() + 10L)
+    val afterCloseBody =
+      object : RequestBody() {
+        override fun contentType(): MediaType? = null
+
+        override fun contentLength(): Long = 0L
+
+        override fun writeTo(sink: BufferedSink) {
+          sink.close()
+          nowNanos.addAndGet(10L)
+        }
+      }
+    val afterCloseEx =
+      assertThrows(InterruptedIOException::class.java) {
+        RequestBodyWriter.writeZeroLengthBody(
+          afterCloseBody,
+          Duration.INFINITE,
+          isCanceled = afterCloseCall::isCanceled,
+          callTimeout = CallTimeout.from(afterCloseCall, fakeClock),
+          clock = fakeClock,
+        )
+      }
+    assertThat(afterCloseEx).isNotInstanceOf(SocketTimeoutException::class.java)
+    assertThat(afterCloseEx).hasMessageThat().isEqualTo("timeout")
+    assertThat(afterCloseCall.isCanceled()).isTrue()
+  }
+
+  @Test
+  fun testWriteZeroLengthBody_doesNotCallContentLength() {
+    val writeCalled = AtomicBoolean(false)
+    val requestBody =
+      object : RequestBody() {
+        override fun contentType(): MediaType? = null
+
+        override fun contentLength(): Long =
+          throw AssertionError("contentLength() should not be called by writeZeroLengthBody")
+
+        override fun writeTo(sink: BufferedSink) {
+          writeCalled.set(true)
+        }
+      }
+
+    RequestBodyWriter.writeZeroLengthBody(requestBody, Duration.INFINITE)
+
+    assertThat(writeCalled.get()).isTrue()
   }
 
   private fun createWriter(

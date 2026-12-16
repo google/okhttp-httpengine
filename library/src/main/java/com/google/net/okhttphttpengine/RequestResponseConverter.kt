@@ -63,8 +63,7 @@ internal class RequestResponseConverter(private val httpEngine: HttpEngine) {
         .newUrlRequestBuilder(okHttpRequest.url.toString(), DIRECT_EXECUTOR, eventQueue)
         .setDirectExecutorAllowed(true)
 
-    val requestBodyWriter =
-      configureRequest(builder, okHttpRequest, writeTimeout, eventQueue, callTimeout)
+    val upload = configureRequest(builder, okHttpRequest, writeTimeout, eventQueue, callTimeout)
 
     val urlRequest = builder.build()
     // Avoid starting a UrlRequest if the call timed out during request setup (e.g. body sizing).
@@ -72,6 +71,25 @@ internal class RequestResponseConverter(private val httpEngine: HttpEngine) {
     if (call.isCanceled()) {
       throw IOException("Canceled")
     }
+    val requestBodyWriter: RequestBodyWriter? =
+      when (upload) {
+        ConfiguredUpload.None -> null
+        is ConfiguredUpload.ZeroLength -> {
+          // HttpEngine requires a non-empty Content-Type header whenever an UploadDataProvider is
+          // attached and never invokes UploadDataProvider.read() when getLength() == 0L. Drive
+          // writeTo() directly on the calling thread before starting UrlRequest so side effects,
+          // validation, isOneShot() state transitions, and errors match OkHttp without injecting a
+          // spurious Content-Type header.
+          RequestBodyWriter.writeZeroLengthBody(
+            upload.body,
+            writeTimeout,
+            call::isCanceled,
+            callTimeout,
+          )
+          null
+        }
+        is ConfiguredUpload.Streaming -> upload.writer
+      }
     // Register the cancellation listener only after starting the request because
     // UrlRequest.start() must not be called if cancel() has already been called. Then re-check
     // isCanceled() afterwards so a cancellation racing with start()/addEventListener() is not
@@ -109,6 +127,14 @@ internal class RequestResponseConverter(private val httpEngine: HttpEngine) {
     }
   }
 
+  private sealed interface ConfiguredUpload {
+    data object None : ConfiguredUpload
+
+    class ZeroLength(val body: RequestBody) : ConfiguredUpload
+
+    class Streaming(val writer: RequestBodyWriter) : ConfiguredUpload
+  }
+
   companion object {
     private val globalHttpEngine: HttpEngine by lazy {
       HttpEngine.Builder(Config.getContext()).build()
@@ -122,8 +148,8 @@ internal class RequestResponseConverter(private val httpEngine: HttpEngine) {
 
     /**
      * Configures [builder] from [okHttpRequest] (HTTP method, sanitized request headers, and upload
-     * data provider when a non-empty request body is present) and returns the [RequestBodyWriter]
-     * to drive the upload, or `null` if no upload provider was attached.
+     * data provider when a non-empty request body is present) and returns the [ConfiguredUpload]
+     * describing how any request body should be driven.
      */
     @Throws(IOException::class)
     private fun configureRequest(
@@ -132,13 +158,13 @@ internal class RequestResponseConverter(private val httpEngine: HttpEngine) {
       writeTimeout: Duration,
       eventQueue: CallbackEventQueue,
       callTimeout: CallTimeout,
-    ): RequestBodyWriter? {
+    ): ConfiguredUpload {
       builder.setHttpMethod(okHttpRequest.method)
 
       val body = okHttpRequest.body
       if (body == null) {
         addHeaders(builder, buildRequestHeaders(okHttpRequest.headers))
-        return null
+        return ConfiguredUpload.None
       }
 
       // Evaluate contentLength() once so headers, UploadDataProvider, and RequestBodyWriter all
@@ -148,14 +174,16 @@ internal class RequestResponseConverter(private val httpEngine: HttpEngine) {
       addHeaders(builder, buildRequestHeaders(okHttpRequest.headers, body, contentLength))
 
       if (contentLength == 0L) {
-        return null
+        return ConfiguredUpload.ZeroLength(body)
       }
 
       // UploadDataProvider methods are lightweight and only enqueue events onto eventQueue, while
       // the actual RequestBody reading runs on the caller's thread. Use a direct executor to
       // avoid extra thread hops.
       builder.setUploadDataProvider(eventQueue.UploadDataProvider(contentLength), DIRECT_EXECUTOR)
-      return RequestBodyWriter(body, contentLength, writeTimeout, eventQueue, callTimeout)
+      return ConfiguredUpload.Streaming(
+        RequestBodyWriter(body, contentLength, writeTimeout, eventQueue, callTimeout)
+      )
     }
 
     private fun addHeaders(builder: UrlRequest.Builder, headers: Headers) {

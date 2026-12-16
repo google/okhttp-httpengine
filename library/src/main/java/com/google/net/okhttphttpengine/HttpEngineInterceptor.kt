@@ -129,9 +129,7 @@ import okhttp3.Response
  * 7. **Upload request bodies.** If a non-zero-length request body has a `null`
  *    [RequestBody.contentType][okhttp3.RequestBody.contentType] and the request has no non-blank
  *    `Content-Type` header, `Content-Type` defaults to `application/octet-stream` and a warning is
- *    logged to logcat (HttpEngine requires a non-empty `Content-Type` for uploads). When
- *    [RequestBody.contentLength][okhttp3.RequestBody.contentLength] returns `0`,
- *    [RequestBody.writeTo][okhttp3.RequestBody.writeTo] is not invoked.
+ *    logged to logcat (HttpEngine requires a non-empty `Content-Type` for uploads).
  * 8. **Compression and `Range` requests.** HttpEngine manages `Accept-Encoding` automatically and
  *    transparently decodes `br` in addition to `gzip`, `x-gzip`, and `deflate` (stripping
  *    `Content-Encoding` and `Content-Length` on decoded responses). Requests with a `Range` header

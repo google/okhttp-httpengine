@@ -2623,6 +2623,517 @@ class HttpEngineInterceptorEndToEndTest(private val transportMode: TransportMode
     }
   }
 
+  @Test
+  fun testZeroLengthBody_invokesWriteToOnCallerThread_nullAndNonNullContentType() {
+    server.enqueue(MockResponse().setResponseCode(200).setBody("null-ct-ok"))
+    server.enqueue(MockResponse().setResponseCode(200).setBody("nonnull-ct-ok"))
+
+    val callerThread = Thread.currentThread()
+    val client =
+      OkHttpClient.Builder().writeTimeout(4321, MILLISECONDS).addInterceptor(underTest).build()
+
+    // 1. Null Content-Type, writeTo() does not close sink.
+    val writeThreads1 = mutableListOf<Thread>()
+    var capturedSink1: BufferedSink? = null
+    var observedTimeoutNanos = -1L
+    val nullCtBody =
+      object : RequestBody() {
+        override fun contentType(): MediaType? = null
+
+        override fun contentLength(): Long = 0L
+
+        override fun writeTo(sink: BufferedSink) {
+          writeThreads1.add(Thread.currentThread())
+          capturedSink1 = sink
+          observedTimeoutNanos = sink.timeout().timeoutNanos()
+          assertThat(sink.isOpen).isTrue()
+        }
+      }
+    client
+      .newCall(Request.Builder().url(server.url("/zero-null-ct")).post(nullCtBody).build())
+      .execute()
+      .use { response ->
+        assertThat(response.code).isEqualTo(200)
+        assertThat(response.body.string()).isEqualTo("null-ct-ok")
+      }
+    assertThat(writeThreads1).containsExactly(callerThread)
+    assertThat(capturedSink1!!.isOpen).isFalse()
+    assertThat(observedTimeoutNanos).isEqualTo(MILLISECONDS.toNanos(4321))
+    val recorded1 = server.takeRequest()
+    assertThat(recorded1.method).isEqualTo("POST")
+    assertThat(recorded1.bodySize).isEqualTo(0L)
+    assertThat(recorded1.getHeader("Content-Length")).isEqualTo("0")
+    assertThat(recorded1.getHeader("Content-Type")).isNull()
+
+    // 2. Non-null Content-Type, writeTo() explicitly closes sink.
+    val writeThreads2 = mutableListOf<Thread>()
+    val nonNullCtBody =
+      object : RequestBody() {
+        override fun contentType(): MediaType = UTF_8_TEXT
+
+        override fun contentLength(): Long = 0L
+
+        override fun writeTo(sink: BufferedSink) {
+          writeThreads2.add(Thread.currentThread())
+          sink.close()
+        }
+      }
+    client
+      .newCall(Request.Builder().url(server.url("/zero-with-ct")).post(nonNullCtBody).build())
+      .execute()
+      .use { response ->
+        assertThat(response.code).isEqualTo(200)
+        assertThat(response.body.string()).isEqualTo("nonnull-ct-ok")
+      }
+    assertThat(writeThreads2).containsExactly(callerThread)
+    val recorded2 = server.takeRequest()
+    assertThat(recorded2.method).isEqualTo("POST")
+    assertThat(recorded2.bodySize).isEqualTo(0L)
+    assertThat(recorded2.getHeader("Content-Length")).isEqualTo("0")
+    assertThat(recorded2.getHeader("Content-Type")).isEqualTo("text/plain; charset=UTF-8")
+  }
+
+  @Test
+  fun testZeroLengthBody_invokesWriteTo_http2() {
+    enableProtocol(Protocol.HTTP_2)
+    server.enqueue(MockResponse().setResponseCode(200).setBody("h2-ok"))
+
+    val writeCount = AtomicInteger()
+    val zeroBody =
+      object : RequestBody() {
+        override fun contentType(): MediaType? = null
+
+        override fun contentLength(): Long = 0L
+
+        override fun writeTo(sink: BufferedSink) {
+          writeCount.incrementAndGet()
+        }
+      }
+
+    val client = OkHttpClient.Builder().addInterceptor(underTest).build()
+    client
+      .newCall(Request.Builder().url(server.url("/zero-h2")).post(zeroBody).build())
+      .execute()
+      .use { response ->
+        assertThat(response.protocol).isEqualTo(Protocol.HTTP_2)
+        assertThat(response.code).isEqualTo(200)
+        assertThat(response.body.string()).isEqualTo("h2-ok")
+      }
+
+    assertThat(writeCount.get()).isEqualTo(1)
+    val recorded = server.takeRequest()
+    assertThat(recorded.method).isEqualTo("POST")
+    assertThat(recorded.bodySize).isEqualTo(0L)
+    assertThat(recorded.getHeader("Content-Length")).isEqualTo("0")
+    assertThat(recorded.getHeader("Content-Type")).isNull()
+  }
+
+  @Test
+  fun testZeroLengthBody_invokesWriteToAcrossMethods() {
+    val methods = listOf("POST", "PUT", "DELETE", "PATCH", "CUSTOM")
+    val client = OkHttpClient.Builder().addInterceptor(underTest).build()
+
+    for (method in methods) {
+      server.enqueue(MockResponse().setResponseCode(200).setBody("ok-$method"))
+      val writeCount = AtomicInteger()
+      val body =
+        object : RequestBody() {
+          override fun contentType(): MediaType? = null
+
+          override fun contentLength(): Long = 0L
+
+          override fun writeTo(sink: BufferedSink) {
+            writeCount.incrementAndGet()
+          }
+        }
+      val request =
+        Request.Builder().url(server.url("/method/$method")).method(method, body).build()
+      client.newCall(request).execute().use { response ->
+        assertThat(response.code).isEqualTo(200)
+        assertThat(response.body.string()).isEqualTo("ok-$method")
+      }
+      assertThat(writeCount.get()).isEqualTo(1)
+      val recorded = server.takeRequest()
+      assertThat(recorded.method).isEqualTo(method)
+      assertThat(recorded.bodySize).isEqualTo(0L)
+      assertThat(recorded.getHeader("Content-Length")).isEqualTo("0")
+      assertThat(recorded.getHeader("Content-Type")).isNull()
+    }
+  }
+
+  @Test
+  fun testZeroLengthBody_writeToWritesMoreThanZeroBytes_throwsProtocolException() {
+    // On standard OkHttp, RealBufferedSink.close() after write() throws ProtocolException still
+    // closes KnownLengthSink, flushing the already-buffered headers for the small-overflow case;
+    // enqueue a response so MockWebServer does not block until teardown on that mode.
+    server.enqueue(MockResponse().setResponseCode(200).setBody("unexpected"))
+    val client = OkHttpClient.Builder().addInterceptor(underTest).build()
+
+    // 1. Small buffered write without flush/close.
+    val smallOverflowBody =
+      object : RequestBody() {
+        override fun contentType(): MediaType? = null
+
+        override fun contentLength(): Long = 0L
+
+        override fun writeTo(sink: BufferedSink) {
+          sink.writeUtf8("x")
+        }
+      }
+    val smallEx =
+      assertThrows(ProtocolException::class.java) {
+        client
+          .newCall(
+            Request.Builder().url(server.url("/small-overflow")).post(smallOverflowBody).build()
+          )
+          .execute()
+      }
+    assertThat(smallEx).hasMessageThat().contains("expected 0 bytes")
+
+    // 2. Large write (> 8 KiB) triggering immediate flush during write().
+    val largeOverflowBody =
+      object : RequestBody() {
+        override fun contentType(): MediaType? = null
+
+        override fun contentLength(): Long = 0L
+
+        override fun writeTo(sink: BufferedSink) {
+          sink.write(ByteArray(16 * 1024))
+        }
+      }
+    val largeEx =
+      assertThrows(ProtocolException::class.java) {
+        client
+          .newCall(
+            Request.Builder().url(server.url("/large-overflow")).post(largeOverflowBody).build()
+          )
+          .execute()
+      }
+    assertThat(largeEx).hasMessageThat().contains("expected 0 bytes")
+    if (transportMode.usesHttpEngine) {
+      assertThat(server.requestCount).isEqualTo(0)
+    }
+  }
+
+  @Test
+  fun testZeroLengthBody_writeToThrowsException_propagatesWithoutSendingRequest() {
+    val client = OkHttpClient.Builder().addInterceptor(underTest).build()
+
+    val expectedIo = FileNotFoundException("zero-length io failure")
+    val ioThrowingBody =
+      object : RequestBody() {
+        override fun contentType(): MediaType? = null
+
+        override fun contentLength(): Long = 0L
+
+        override fun writeTo(sink: BufferedSink) {
+          throw expectedIo
+        }
+      }
+    val thrownIo =
+      assertThrows(FileNotFoundException::class.java) {
+        client
+          .newCall(Request.Builder().url(server.url("/io-error")).post(ioThrowingBody).build())
+          .execute()
+      }
+    assertThat(thrownIo).isSameInstanceAs(expectedIo)
+
+    val runtimeThrowingBody =
+      object : RequestBody() {
+        override fun contentType(): MediaType? = null
+
+        override fun contentLength(): Long = 0L
+
+        override fun writeTo(sink: BufferedSink) {
+          throw IllegalStateException("zero-length runtime boom")
+        }
+      }
+    val thrownRuntime =
+      assertThrows(IllegalStateException::class.java) {
+        client
+          .newCall(
+            Request.Builder().url(server.url("/runtime-error")).post(runtimeThrowingBody).build()
+          )
+          .execute()
+      }
+    assertThat(thrownRuntime).hasMessageThat().isEqualTo("zero-length runtime boom")
+    assertThat(server.requestCount).isEqualTo(0)
+  }
+
+  @Test
+  fun testZeroLengthBody_redirect307_repeatableInvokesWriteToPerHop_oneShotDoesNotFollow() {
+    val client = OkHttpClient.Builder().addInterceptor(underTest).build()
+
+    // 1. Repeatable zero-length body: writeTo() is invoked on each hop.
+    server.enqueue(MockResponse().setResponseCode(307).addHeader("Location", "/b"))
+    server.enqueue(MockResponse().setResponseCode(200).setBody("reached-b"))
+    val repeatableWrites = AtomicInteger()
+    val repeatableBody =
+      object : RequestBody() {
+        override fun contentType(): MediaType? = null
+
+        override fun contentLength(): Long = 0L
+
+        override fun writeTo(sink: BufferedSink) {
+          repeatableWrites.incrementAndGet()
+        }
+      }
+    client
+      .newCall(Request.Builder().url(server.url("/a")).post(repeatableBody).build())
+      .execute()
+      .use { response ->
+        assertThat(response.code).isEqualTo(200)
+        assertThat(response.body.string()).isEqualTo("reached-b")
+      }
+    assertThat(repeatableWrites.get()).isEqualTo(2)
+    val hop1 = server.takeRequest()
+    assertThat(hop1.method).isEqualTo("POST")
+    assertThat(hop1.path).isEqualTo("/a")
+    assertThat(hop1.getHeader("Content-Length")).isEqualTo("0")
+    val hop2 = server.takeRequest()
+    assertThat(hop2.method).isEqualTo("POST")
+    assertThat(hop2.path).isEqualTo("/b")
+    assertThat(hop2.getHeader("Content-Length")).isEqualTo("0")
+
+    // 2. Zero-length body that becomes one-shot once consumed by writeTo(): does not follow 307.
+    server.enqueue(MockResponse().setResponseCode(307).addHeader("Location", "/never"))
+    val consumed = AtomicBoolean(false)
+    val oneShotWrites = AtomicInteger()
+    val dynamicOneShotBody =
+      object : RequestBody() {
+        override fun contentType(): MediaType? = null
+
+        override fun contentLength(): Long = 0L
+
+        override fun isOneShot(): Boolean = consumed.get()
+
+        override fun writeTo(sink: BufferedSink) {
+          oneShotWrites.incrementAndGet()
+          consumed.set(true)
+        }
+      }
+    client
+      .newCall(Request.Builder().url(server.url("/once")).post(dynamicOneShotBody).build())
+      .execute()
+      .use { response -> assertThat(response.code).isEqualTo(307) }
+    assertThat(oneShotWrites.get()).isEqualTo(1)
+    assertThat(server.takeRequest().path).isEqualTo("/once")
+    assertThat(server.requestCount).isEqualTo(3)
+  }
+
+  @Test
+  fun testZeroLengthBody_redirect302_oneShotFollowsAsGetWithoutSecondWriteTo() {
+    server.enqueue(MockResponse().setResponseCode(302).addHeader("Location", "/target"))
+    server.enqueue(MockResponse().setResponseCode(200).setBody("redirected-get"))
+
+    val writeCount = AtomicInteger()
+    val oneShotBody =
+      object : RequestBody() {
+        override fun contentType(): MediaType? = null
+
+        override fun contentLength(): Long = 0L
+
+        override fun isOneShot(): Boolean = true
+
+        override fun writeTo(sink: BufferedSink) {
+          writeCount.incrementAndGet()
+        }
+      }
+
+    val client = OkHttpClient.Builder().addInterceptor(underTest).build()
+    client
+      .newCall(Request.Builder().url(server.url("/start")).post(oneShotBody).build())
+      .execute()
+      .use { response ->
+        assertThat(response.code).isEqualTo(200)
+        assertThat(response.body.string()).isEqualTo("redirected-get")
+      }
+
+    assertThat(writeCount.get()).isEqualTo(1)
+    val postReq = server.takeRequest()
+    assertThat(postReq.method).isEqualTo("POST")
+    assertThat(postReq.getHeader("Content-Length")).isEqualTo("0")
+    val getReq = server.takeRequest()
+    assertThat(getReq.method).isEqualTo("GET")
+    assertThat(getReq.getHeader("Content-Length")).isNull()
+  }
+
+  @Test
+  fun testZeroLengthBody_authenticator401_repeatableResends_oneShotDoesNotRetry() {
+    val client =
+      OkHttpClient.Builder()
+        .authenticator { _, response ->
+          response.request.newBuilder().header("Authorization", "Bearer tok").build()
+        }
+        .addInterceptor(underTest)
+        .build()
+
+    // 1. Repeatable zero-length body: retried with credentials and writeTo() invoked twice.
+    server.enqueue(MockResponse().setResponseCode(401).setBody("unauthorized"))
+    server.enqueue(MockResponse().setResponseCode(200).setBody("accepted"))
+    val repeatableWrites = AtomicInteger()
+    val repeatableBody =
+      object : RequestBody() {
+        override fun contentType(): MediaType? = null
+
+        override fun contentLength(): Long = 0L
+
+        override fun writeTo(sink: BufferedSink) {
+          repeatableWrites.incrementAndGet()
+        }
+      }
+    client
+      .newCall(Request.Builder().url(server.url("/auth-repeat")).post(repeatableBody).build())
+      .execute()
+      .use { response ->
+        assertThat(response.code).isEqualTo(200)
+        assertThat(response.body.string()).isEqualTo("accepted")
+      }
+    assertThat(repeatableWrites.get()).isEqualTo(2)
+    assertThat(server.takeRequest().getHeader("Authorization")).isNull()
+    assertThat(server.takeRequest().getHeader("Authorization")).isEqualTo("Bearer tok")
+
+    // 2. Zero-length body that becomes one-shot once consumed by writeTo(): returns 401.
+    server.enqueue(MockResponse().setResponseCode(401).setBody("one-shot-unauthorized"))
+    val consumed = AtomicBoolean(false)
+    val oneShotWrites = AtomicInteger()
+    val dynamicOneShotBody =
+      object : RequestBody() {
+        override fun contentType(): MediaType? = null
+
+        override fun contentLength(): Long = 0L
+
+        override fun isOneShot(): Boolean = consumed.get()
+
+        override fun writeTo(sink: BufferedSink) {
+          oneShotWrites.incrementAndGet()
+          consumed.set(true)
+        }
+      }
+    client
+      .newCall(Request.Builder().url(server.url("/auth-oneshot")).post(dynamicOneShotBody).build())
+      .execute()
+      .use { response ->
+        assertThat(response.code).isEqualTo(401)
+        assertThat(response.body.string()).isEqualTo("one-shot-unauthorized")
+      }
+    assertThat(oneShotWrites.get()).isEqualTo(1)
+    assertThat(server.takeRequest().path).isEqualTo("/auth-oneshot")
+    assertThat(server.requestCount).isEqualTo(3)
+  }
+
+  @Test
+  fun testZeroLengthBody_canceledBeforeAndDuringWriteTo_throwsIOException() {
+    val client = OkHttpClient.Builder().addInterceptor(underTest).build()
+
+    // 1. Canceled before execute(): writeTo() is not invoked.
+    val preCanceledWrites = AtomicInteger()
+    val preCanceledBody =
+      object : RequestBody() {
+        override fun contentType(): MediaType? = null
+
+        override fun contentLength(): Long = 0L
+
+        override fun writeTo(sink: BufferedSink) {
+          preCanceledWrites.incrementAndGet()
+        }
+      }
+    val preCanceledCall =
+      client.newCall(Request.Builder().url(server.url("/pre-cancel")).post(preCanceledBody).build())
+    preCanceledCall.cancel()
+    val preCancelEx = assertThrows(IOException::class.java) { preCanceledCall.execute() }
+    assertThat(preCancelEx).hasMessageThat().isEqualTo("Canceled")
+    assertThat(preCanceledWrites.get()).isEqualTo(0)
+
+    // 2. Canceled during writeTo().
+    val duringCancelWrites = AtomicInteger()
+    val callRef = AtomicReference<Call>()
+    val cancelInWriteBody =
+      object : RequestBody() {
+        override fun contentType(): MediaType? = null
+
+        override fun contentLength(): Long = 0L
+
+        override fun writeTo(sink: BufferedSink) {
+          duringCancelWrites.incrementAndGet()
+          checkNotNull(callRef.get()).cancel()
+        }
+      }
+    val duringCancelCall =
+      client.newCall(
+        Request.Builder().url(server.url("/cancel-in-write")).post(cancelInWriteBody).build()
+      )
+    callRef.set(duringCancelCall)
+    val duringCancelEx = assertThrows(IOException::class.java) { duringCancelCall.execute() }
+    assertThat(duringCancelWrites.get()).isEqualTo(1)
+    if (transportMode.usesHttpEngine) {
+      assertThat(duringCancelEx).hasMessageThat().isEqualTo("Canceled")
+      assertThat(server.requestCount).isEqualTo(0)
+    }
+  }
+
+  @Test
+  @RequiresHttpEngine("Standard OkHttp blocking socket I/O is not reliably interruptible")
+  fun testZeroLengthBody_threadInterrupted_throwsInterruptedIOException() {
+    val client = OkHttpClient.Builder().addInterceptor(underTest).build()
+
+    // 1. Already interrupted before execute(): throws InterruptedIOException without invoking
+    //    writeTo() or sending.
+    val preInterruptWrites = AtomicInteger()
+    val preInterruptBody =
+      object : RequestBody() {
+        override fun contentType(): MediaType? = null
+
+        override fun contentLength(): Long = 0L
+
+        override fun writeTo(sink: BufferedSink) {
+          preInterruptWrites.incrementAndGet()
+        }
+      }
+    try {
+      Thread.currentThread().interrupt()
+      assertThrows(InterruptedIOException::class.java) {
+        client
+          .newCall(
+            Request.Builder().url(server.url("/pre-interrupt")).post(preInterruptBody).build()
+          )
+          .execute()
+      }
+      assertThat(Thread.interrupted()).isTrue()
+      assertThat(preInterruptWrites.get()).isEqualTo(0)
+    } finally {
+      Thread.interrupted()
+    }
+
+    // 2. Interrupted inside writeTo(): throws InterruptedIOException without sending request.
+    val interruptInWriteBody =
+      object : RequestBody() {
+        override fun contentType(): MediaType? = null
+
+        override fun contentLength(): Long = 0L
+
+        override fun writeTo(sink: BufferedSink) {
+          Thread.currentThread().interrupt()
+        }
+      }
+    try {
+      assertThrows(InterruptedIOException::class.java) {
+        client
+          .newCall(
+            Request.Builder()
+              .url(server.url("/interrupt-in-write"))
+              .post(interruptInWriteBody)
+              .build()
+          )
+          .execute()
+      }
+      assertThat(Thread.interrupted()).isTrue()
+    } finally {
+      Thread.interrupted()
+    }
+    assertThat(server.requestCount).isEqualTo(0)
+  }
+
   private fun createLocalhostHandshakeCertificates(): HandshakeCertificates {
     val context = InstrumentationRegistry.getInstrumentation().context
     val certificate =
