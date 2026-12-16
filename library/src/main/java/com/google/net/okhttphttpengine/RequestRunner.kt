@@ -208,7 +208,13 @@ internal class RequestRunner(
       /** Normal EOF (`Event.Succeeded`) reached; repeated reads return `-1` until `close()`. */
       data object Exhausted : Terminal
 
-      /** Source has been closed or terminated on error; further reads throw `"closed"`. */
+      /**
+       * Stream terminated due to an error, cancellation, timeout, or interrupt; repeated reads
+       * throw an [IOException] wrapping [cause] until `close()` is called.
+       */
+      class Failed(val cause: Throwable) : Terminal
+
+      /** Source has been explicitly closed via `close()`; further reads throw `"closed"`. */
       data object Closed : Terminal
     }
 
@@ -226,7 +232,7 @@ internal class RequestRunner(
     private var state: State =
       State.Open(ByteBuffer.allocateDirect(HTTP_ENGINE_BYTE_BUFFER_CAPACITY))
 
-    /** Direct buffer currently held by this source, or `null` once exhausted or closed. */
+    /** Direct buffer currently held by this source, or `null` once exhausted, failed, or closed. */
     @VisibleForTesting
     internal val buffer: ByteBuffer?
       get() = (state as? State.Open)?.buffer
@@ -241,6 +247,11 @@ internal class RequestRunner(
           // Return -1 on repeated reads after normal EOF (required by Okio Source / InputStream,
           // e.g. BufferedSource.exhausted()) until close() is called.
           State.Exhausted -> return -1
+          // Match OkHttp/Okio behavior: post-error reads before close() throw IOException rather
+          // than IllegalStateException("closed") so callers catching IOException on Source or
+          // ResponseBody.byteStream() do not observe an unexpected unchecked exception.
+          is State.Failed ->
+            throw IOException("Response body read already failed", currentState.cause)
           State.Closed -> throw IllegalStateException("closed")
         }
 
@@ -250,56 +261,60 @@ internal class RequestRunner(
         return 0
       }
 
-      if (Thread.currentThread().isInterrupted) {
-        close()
-        throw InterruptedIOException("interrupted")
-      }
-
-      if (callTimeout.isExpired()) {
-        close()
-        callTimeout.throwTimedOut()
-      }
-
-      if (readTimeout.isDeadlineExpired(clock)) {
-        close()
-        throw SocketTimeoutException("timeout")
-      }
-
-      // Attempt to read from the network to fill the empty buffer.
-      //
-      // When we enter Source#read() method and the buffer.position() is 0, then we definitely know
-      // that the buffer is empty and we need to read from the network.
-      //
-      // Technically, in the general case, buffer.position() == 0 check is ambiguous, and could mean
-      // one of the two things:
-      // 1. After buffer.clear() was called – the buffer is empty.
-      // 2. After buffer.flip() was called – the buffer was just written to, but not yet read from.
-      //
-      // However, in the context of this method, buffer.position() == 0 check is unambiguous.
-      // Because as soon as we read from the network, we write downstream which always increases the
-      // buffer.position(). Thus, the next time we enter this method, the buffer.position() will
-      // either be > 0 if there's still data in the buffer, so we can't read from the network yet.
-      // Or it will be 0 if the buffer was emptied in one read, so we need to read from the network.
-      if (localBuffer.position() == 0) {
-        if (fillBuffer(localBuffer)) {
-          localBuffer.flip() // Flip the buffer so that it can be used for writing downstream.
-          check(localBuffer.hasRemaining()) { "Buffer should have remaining bytes after flip" }
-        } else {
-          return -1 // End of stream
+      try {
+        if (Thread.currentThread().isInterrupted) {
+          throw InterruptedIOException("interrupted")
         }
+
+        callTimeout.checkNotExpired()
+
+        if (readTimeout.isDeadlineExpired(clock)) {
+          throw SocketTimeoutException("timeout")
+        }
+
+        // Attempt to read from the network to fill the empty buffer.
+        //
+        // When we enter Source#read() method and the buffer.position() is 0, then we definitely
+        // know
+        // that the buffer is empty and we need to read from the network.
+        //
+        // Technically, in the general case, buffer.position() == 0 check is ambiguous, and could
+        // mean one of the two things:
+        // 1. After buffer.clear() was called – the buffer is empty.
+        // 2. After buffer.flip() was called – the buffer was just written to, but not yet read
+        // from.
+        //
+        // However, in the context of this method, buffer.position() == 0 check is unambiguous.
+        // Because as soon as we read from the network, we write downstream which always increases
+        // the buffer.position(). Thus, the next time we enter this method, the buffer.position()
+        // will either be > 0 if there's still data in the buffer, so we can't read from the
+        // network yet. Or it will be 0 if the buffer was emptied in one read, so we need to read
+        // from the network.
+        if (localBuffer.position() == 0) {
+          if (fillBuffer(localBuffer)) {
+            localBuffer.flip() // Flip the buffer so that it can be used for writing downstream.
+            check(localBuffer.hasRemaining()) { "Buffer should have remaining bytes after flip" }
+          } else {
+            terminate(State.Exhausted)
+            return -1 // End of stream
+          }
+        }
+
+        // Now that the buffer is non-empty, write as much data as possible downstream.
+        val bytesWritten = localBuffer.withMaxRemaining(byteCount) { sink.write(it) }
+        check(bytesWritten > 0) { "Bytes written should be positive" }
+
+        // In case the buffer became empty again, clear it so that it can be used for reading from
+        // the network next time Source#read() is called.
+        if (!localBuffer.hasRemaining()) {
+          localBuffer.clear()
+        }
+
+        return bytesWritten.toLong()
+      } catch (t: Throwable) {
+        terminate(State.Failed(t))
+        throw t
       }
-
-      // Now that the buffer is non-empty, write as much data as possible downstream.
-      val bytesWritten = localBuffer.withMaxRemaining(byteCount) { sink.write(it) }
-      check(bytesWritten > 0) { "Bytes written should be positive" }
-
-      // In case the buffer became empty again, clear it so that it can be used for reading from the
-      // network next time Source#read() is called.
-      if (!localBuffer.hasRemaining()) {
-        localBuffer.clear()
-      }
-
-      return bytesWritten.toLong()
     }
 
     /**
@@ -315,9 +330,9 @@ internal class RequestRunner(
      *
      * This method blocks until the read is completed or a timeout occurs.
      *
-     * @return Whether any bytes were read. Returns true if the UrlRequest.read() was followed by
-     *   UrlRequest.Callback.onReadCompleted(). Returns false for any other outcome: onCanceled(),
-     *   onFailed(), onSucceeded() callbacks, or timeout.
+     * @return `true` if `UrlRequest.read()` was followed by
+     *   `UrlRequest.Callback.onReadCompleted()`, or `false` on normal EOF (`onSucceeded()`). Throws
+     *   on failure, cancellation, interrupt, or timeout.
      */
     private fun fillBuffer(localBuffer: ByteBuffer): Boolean {
       check(localBuffer.position() == 0) { "Buffer position is not 0" }
@@ -325,39 +340,28 @@ internal class RequestRunner(
 
       urlRequest.read(localBuffer)
 
-      var terminalState: State.Terminal? = State.Closed
-      try {
-        while (true) {
-          val event = eventQueue.pollAndThrowOnTimeout(readTimeout, clock, callTimeout)
-          when (event) {
-            is Event.Failed -> {
-              val ioException = HttpExceptionMapper.toOkHttpIOException(event.exception)
-              // callTimeoutWatcher cancels urlRequest asynchronously on Call.timeout() expiry,
-              // which may race with a terminal failure and wake pollAndThrowOnTimeout() instead of
-              // letting it time out. Surface that as a call timeout, matching RealCall.
-              callTimeout.checkNotExpired(ioException)
-              throw ioException
-            }
-            is Event.Succeeded -> {
-              terminalState = State.Exhausted
-              return false
-            }
-            is Event.Canceled -> {
-              // callTimeoutWatcher cancels urlRequest asynchronously on Call.timeout() expiry,
-              // which enqueues Event.Canceled and wakes pollAndThrowOnTimeout() with a non-null
-              // event instead of letting it time out. Surface that as a call timeout.
-              callTimeout.checkNotExpired()
-              throw IOException("The request was canceled!")
-            }
-            is Event.ReadCompleted -> {
-              terminalState = null
-              return true
-            }
-            else -> error("Unexpected event while reading body: $event")
+      while (true) {
+        val event = eventQueue.pollAndThrowOnTimeout(readTimeout, clock, callTimeout)
+        when (event) {
+          is Event.Failed -> {
+            val ioException = HttpExceptionMapper.toOkHttpIOException(event.exception)
+            // callTimeoutWatcher cancels urlRequest asynchronously on Call.timeout() expiry,
+            // which may race with a terminal failure and wake pollAndThrowOnTimeout() instead of
+            // letting it time out. Surface that as a call timeout, matching RealCall.
+            callTimeout.checkNotExpired(ioException)
+            throw ioException
           }
+          is Event.Succeeded -> return false
+          is Event.Canceled -> {
+            // callTimeoutWatcher cancels urlRequest asynchronously on Call.timeout() expiry,
+            // which enqueues Event.Canceled and wakes pollAndThrowOnTimeout() with a non-null
+            // event instead of letting it time out. Surface that as a call timeout.
+            callTimeout.checkNotExpired()
+            throw IOException("The request was canceled!")
+          }
+          is Event.ReadCompleted -> return true
+          else -> error("Unexpected event while reading body: $event")
         }
-      } finally {
-        terminalState?.let(::terminate)
       }
     }
 

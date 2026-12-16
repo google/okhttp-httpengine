@@ -443,23 +443,29 @@ class RequestRunnerTest {
       )
 
     val (_, source) = runner.execute()
-    source.use {
-      source.timeout().deadlineNanoTime(nowNanos.get() + MILLISECONDS.toNanos(100))
+    val bodySource = source as RequestRunner.HttpEngineBodySource
+    source.timeout().deadlineNanoTime(nowNanos.get() + MILLISECONDS.toNanos(100))
 
-      // First read fills the internal 32 KiB direct buffer and consumes only 4 bytes.
-      val firstChunk = Buffer()
-      assertThat(source.read(firstChunk, 4)).isEqualTo(4L)
-      assertThat(firstChunk.readUtf8()).isEqualTo("0123")
+    // First read fills the internal 32 KiB direct buffer and consumes only 4 bytes.
+    val firstChunk = Buffer()
+    assertThat(source.read(firstChunk, 4)).isEqualTo(4L)
+    assertThat(firstChunk.readUtf8()).isEqualTo("0123")
 
-      // Advance clock past the source deadline while 12 bytes remain buffered.
-      nowNanos.addAndGet(MILLISECONDS.toNanos(100))
-      assertThrows(SocketTimeoutException::class.java) { source.read(Buffer(), 4) }
-      assertThat(fakeRequest.cancelCount.get()).isEqualTo(1)
-      assertThat((source as RequestRunner.HttpEngineBodySource).buffer).isNull()
-      val postTimeoutRead =
-        assertThrows(IllegalStateException::class.java) { source.read(Buffer(), 4) }
-      assertThat(postTimeoutRead).hasMessageThat().isEqualTo("closed")
-    }
+    // Advance clock past the source deadline while 12 bytes remain buffered.
+    nowNanos.addAndGet(MILLISECONDS.toNanos(100))
+    val firstError = assertThrows(SocketTimeoutException::class.java) { source.read(Buffer(), 4) }
+    assertThat(fakeRequest.cancelCount.get()).isEqualTo(1)
+    assertThat(bodySource.buffer).isNull()
+
+    // Before close(), subsequent reads throw IOException wrapping the original failure.
+    val postTimeoutRead = assertThrows(IOException::class.java) { source.read(Buffer(), 4) }
+    assertThat(postTimeoutRead).hasCauseThat().isSameInstanceAs(firstError)
+
+    // Calling close() after failure does not re-cancel and transitions to closed.
+    source.close()
+    assertThat(fakeRequest.cancelCount.get()).isEqualTo(1)
+    val postCloseRead = assertThrows(IllegalStateException::class.java) { source.read(Buffer(), 4) }
+    assertThat(postCloseRead).hasMessageThat().isEqualTo("closed")
   }
 
   @Test
@@ -553,7 +559,50 @@ class RequestRunnerTest {
   }
 
   @Test
-  fun testBodySource_canceled_releasesBufferAndSubsequentReadThrowsClosed() {
+  fun testBodySource_failed_releasesBufferExitsWatcherAndSubsequentReadThrowsIOExceptionThenClosed() {
+    val call = newCall()
+    call.timeout().timeout(80, MILLISECONDS)
+    val responseInfo = FakeResponseInfo(200)
+    val httpException = HttpException("net::ERR_CONNECTION_RESET", null)
+    val fakeRequest =
+      FakeUrlRequestHandle(eventQueue) { eventQueue.onFailed(dummyUrlRequest, null, httpException) }
+    eventQueue.onResponseStarted(dummyUrlRequest, responseInfo)
+    val runner =
+      RequestRunner(
+        urlRequest = fakeRequest,
+        connectTimeout = 10.seconds,
+        readTimeout = 10.seconds,
+        writeTimeout = 10.seconds,
+        eventQueue = eventQueue,
+        requestBodyWriter = null,
+        callTimeout = CallTimeout.from(call),
+      )
+
+    val (_, source) = runner.execute()
+    val bodySource = source as RequestRunner.HttpEngineBodySource
+    val firstError = assertThrows(IOException::class.java) { bodySource.read(Buffer(), 16) }
+    assertThat(firstError).hasCauseThat().isSameInstanceAs(httpException)
+    assertThat(bodySource.buffer).isNull()
+    assertThat(fakeRequest.cancelCount.get()).isEqualTo(0)
+    assertThat(eventQueue.finished).isTrue()
+
+    // Wait past the original callTimeout to verify callTimeoutWatcher.exit() ran on failure.
+    Thread.sleep(150)
+    assertThat(call.isCanceled()).isFalse()
+    assertThat(fakeRequest.cancelCount.get()).isEqualTo(0)
+
+    val postFailureRead = assertThrows(IOException::class.java) { bodySource.read(Buffer(), 16) }
+    assertThat(postFailureRead).hasCauseThat().isSameInstanceAs(firstError)
+
+    bodySource.close()
+    assertThat(fakeRequest.cancelCount.get()).isEqualTo(0)
+    val postCloseRead =
+      assertThrows(IllegalStateException::class.java) { bodySource.read(Buffer(), 16) }
+    assertThat(postCloseRead).hasMessageThat().isEqualTo("closed")
+  }
+
+  @Test
+  fun testBodySource_canceled_releasesBufferAndSubsequentReadThrowsIOExceptionThenClosed() {
     val responseInfo = FakeResponseInfo(200)
     val fakeRequest =
       FakeUrlRequestHandle(eventQueue) { eventQueue.onCanceled(dummyUrlRequest, null) }
@@ -577,13 +626,18 @@ class RequestRunnerTest {
     assertThat(fakeRequest.cancelCount.get()).isEqualTo(0)
     assertThat(eventQueue.finished).isTrue()
 
-    val postCancelRead =
+    val postCancelRead = assertThrows(IOException::class.java) { bodySource.read(Buffer(), 16) }
+    assertThat(postCancelRead).hasCauseThat().isSameInstanceAs(thrown)
+
+    bodySource.close()
+    assertThat(fakeRequest.cancelCount.get()).isEqualTo(0)
+    val postCloseRead =
       assertThrows(IllegalStateException::class.java) { bodySource.read(Buffer(), 16) }
-    assertThat(postCancelRead).hasMessageThat().isEqualTo("closed")
+    assertThat(postCloseRead).hasMessageThat().isEqualTo("closed")
   }
 
   @Test
-  fun testBodySource_timeoutRacingWithSucceededDuringDrain_subsequentReadThrowsClosed() {
+  fun testBodySource_timeoutRacingWithSucceededDuringDrain_subsequentReadThrowsIOExceptionThenClosed() {
     val responseInfo = FakeResponseInfo(200)
     val fakeRequest =
       FakeUrlRequestHandle(
@@ -606,14 +660,186 @@ class RequestRunnerTest {
 
     val (_, source) = runner.execute()
     val bodySource = source as RequestRunner.HttpEngineBodySource
-    assertThrows(SocketTimeoutException::class.java) { bodySource.read(Buffer(), 16) }
+    val firstError =
+      assertThrows(SocketTimeoutException::class.java) { bodySource.read(Buffer(), 16) }
     assertThat(bodySource.buffer).isNull()
     assertThat(fakeRequest.cancelCount.get()).isEqualTo(1)
     assertThat(eventQueue.finished).isTrue()
 
-    val postTimeoutRead =
+    // Even though Event.Succeeded arrived during drain, repeat read() must throw IOException (not
+    // return -1 or throw IllegalStateException).
+    val postTimeoutRead = assertThrows(IOException::class.java) { bodySource.read(Buffer(), 16) }
+    assertThat(postTimeoutRead).hasCauseThat().isSameInstanceAs(firstError)
+
+    bodySource.close()
+    assertThat(fakeRequest.cancelCount.get()).isEqualTo(1)
+    val postCloseRead =
       assertThrows(IllegalStateException::class.java) { bodySource.read(Buffer(), 16) }
-    assertThat(postTimeoutRead).hasMessageThat().isEqualTo("closed")
+    assertThat(postCloseRead).hasMessageThat().isEqualTo("closed")
+  }
+
+  @Test
+  fun testBodySource_interruptedWithBufferedData_subsequentReadThrowsIOExceptionThenClosed() {
+    val responseInfo = FakeResponseInfo(200)
+    val fakeRequest =
+      FakeUrlRequestHandle(eventQueue) { buffer ->
+        buffer.put("0123456789abcdef".toByteArray(UTF_8))
+        eventQueue.onReadCompleted(dummyUrlRequest, responseInfo, buffer)
+      }
+    eventQueue.onResponseStarted(dummyUrlRequest, responseInfo)
+    val runner =
+      RequestRunner(
+        urlRequest = fakeRequest,
+        connectTimeout = 10.seconds,
+        readTimeout = 10.seconds,
+        writeTimeout = 10.seconds,
+        eventQueue = eventQueue,
+        requestBodyWriter = null,
+        callTimeout = CallTimeout.NONE,
+      )
+
+    val (_, source) = runner.execute()
+    val bodySource = source as RequestRunner.HttpEngineBodySource
+    val firstChunk = Buffer()
+    assertThat(bodySource.read(firstChunk, 4)).isEqualTo(4L)
+    assertThat(firstChunk.readUtf8()).isEqualTo("0123")
+
+    val firstError =
+      try {
+        Thread.currentThread().interrupt()
+        assertThrows(InterruptedIOException::class.java) { bodySource.read(Buffer(), 4) }
+      } finally {
+        assertThat(Thread.interrupted()).isTrue()
+      }
+    assertThat(firstError).hasMessageThat().isEqualTo("interrupted")
+    assertThat(bodySource.buffer).isNull()
+    assertThat(fakeRequest.cancelCount.get()).isEqualTo(1)
+    assertThat(eventQueue.finished).isTrue()
+
+    // Even after clearing the interrupt flag, repeat read() before close() throws IOException.
+    val postInterruptRead = assertThrows(IOException::class.java) { bodySource.read(Buffer(), 4) }
+    assertThat(postInterruptRead).hasCauseThat().isSameInstanceAs(firstError)
+
+    bodySource.close()
+    assertThat(fakeRequest.cancelCount.get()).isEqualTo(1)
+    val postCloseRead =
+      assertThrows(IllegalStateException::class.java) { bodySource.read(Buffer(), 4) }
+    assertThat(postCloseRead).hasMessageThat().isEqualTo("closed")
+  }
+
+  @Test
+  fun testBodySource_interruptedDuringBlockingRead_subsequentReadThrowsIOExceptionThenClosed() {
+    val readStarted = CountDownLatch(1)
+    val fakeRequest = FakeUrlRequestHandle(eventQueue) { readStarted.countDown() }
+    eventQueue.onResponseStarted(dummyUrlRequest, FakeResponseInfo(200))
+    val runner =
+      RequestRunner(
+        urlRequest = fakeRequest,
+        connectTimeout = 10.seconds,
+        readTimeout = 10.seconds,
+        writeTimeout = 10.seconds,
+        eventQueue = eventQueue,
+        requestBodyWriter = null,
+        callTimeout = CallTimeout.NONE,
+      )
+
+    val (_, source) = runner.execute()
+    val bodySource = source as RequestRunner.HttpEngineBodySource
+    val callerThread = Thread.currentThread()
+    val interrupter = executor.submit {
+      assertThat(readStarted.await(5, SECONDS)).isTrue()
+      callerThread.interrupt()
+    }
+
+    val firstError =
+      try {
+        assertThrows(InterruptedIOException::class.java) { bodySource.read(Buffer(), 16) }
+      } finally {
+        assertThat(Thread.interrupted()).isTrue()
+      }
+    interrupter.get(5, SECONDS)
+    assertThat(firstError).hasMessageThat().isEqualTo("interrupted")
+    assertThat(bodySource.buffer).isNull()
+    assertThat(fakeRequest.cancelCount.get()).isEqualTo(1)
+    assertThat(eventQueue.finished).isTrue()
+
+    val postInterruptRead = assertThrows(IOException::class.java) { bodySource.read(Buffer(), 16) }
+    assertThat(postInterruptRead).hasCauseThat().isSameInstanceAs(firstError)
+
+    bodySource.close()
+    assertThat(fakeRequest.cancelCount.get()).isEqualTo(1)
+    val postCloseRead =
+      assertThrows(IllegalStateException::class.java) { bodySource.read(Buffer(), 16) }
+    assertThat(postCloseRead).hasMessageThat().isEqualTo("closed")
+  }
+
+  @Test
+  fun testBodySource_unexpectedRuntimeFailure_releasesBufferAndSubsequentReadThrowsIOExceptionThenClosed() {
+    val runtimeFailure = IllegalStateException("unexpected engine failure")
+    val fakeRequest = FakeUrlRequestHandle(eventQueue) { throw runtimeFailure }
+    eventQueue.onResponseStarted(dummyUrlRequest, FakeResponseInfo(200))
+    val runner =
+      RequestRunner(
+        urlRequest = fakeRequest,
+        connectTimeout = 10.seconds,
+        readTimeout = 10.seconds,
+        writeTimeout = 10.seconds,
+        eventQueue = eventQueue,
+        requestBodyWriter = null,
+        callTimeout = CallTimeout.NONE,
+      )
+
+    val (_, source) = runner.execute()
+    val bodySource = source as RequestRunner.HttpEngineBodySource
+    val thrown = assertThrows(IllegalStateException::class.java) { bodySource.read(Buffer(), 16) }
+    assertThat(thrown).isSameInstanceAs(runtimeFailure)
+    assertThat(bodySource.buffer).isNull()
+    assertThat(fakeRequest.cancelCount.get()).isEqualTo(1)
+    assertThat(eventQueue.finished).isTrue()
+
+    val postFailureRead = assertThrows(IOException::class.java) { bodySource.read(Buffer(), 16) }
+    assertThat(postFailureRead).hasCauseThat().isSameInstanceAs(runtimeFailure)
+
+    bodySource.close()
+    assertThat(fakeRequest.cancelCount.get()).isEqualTo(1)
+    val postCloseRead =
+      assertThrows(IllegalStateException::class.java) { bodySource.read(Buffer(), 16) }
+    assertThat(postCloseRead).hasMessageThat().isEqualTo("closed")
+  }
+
+  @Test
+  fun testBodySource_bufferedSourceAndInputStream_postErrorThrowsIOExceptionThenClosedThrowsISE() {
+    val httpException = HttpException("net::ERR_CONNECTION_RESET", null)
+    val fakeRequest =
+      FakeUrlRequestHandle(eventQueue) { eventQueue.onFailed(dummyUrlRequest, null, httpException) }
+    eventQueue.onResponseStarted(dummyUrlRequest, FakeResponseInfo(200))
+    val runner =
+      RequestRunner(
+        urlRequest = fakeRequest,
+        connectTimeout = 10.seconds,
+        readTimeout = 10.seconds,
+        writeTimeout = 10.seconds,
+        eventQueue = eventQueue,
+        requestBodyWriter = null,
+        callTimeout = CallTimeout.NONE,
+      )
+
+    val (_, source) = runner.execute()
+    val bufferedSource = source.buffer()
+    val firstError = assertThrows(IOException::class.java) { bufferedSource.read(Buffer(), 16) }
+    assertThat(firstError).hasCauseThat().isSameInstanceAs(httpException)
+
+    // Subsequent reads via BufferedSource or InputStream before close() throw IOException, not ISE.
+    val postErrorRead = assertThrows(IOException::class.java) { bufferedSource.read(Buffer(), 16) }
+    assertThat(postErrorRead).hasCauseThat().isSameInstanceAs(firstError)
+    val postErrorStreamRead =
+      assertThrows(IOException::class.java) { bufferedSource.inputStream().read() }
+    assertThat(postErrorStreamRead).hasCauseThat().isSameInstanceAs(firstError)
+
+    bufferedSource.close()
+    val postCloseRead =
+      assertThrows(IllegalStateException::class.java) { bufferedSource.read(Buffer(), 16) }
+    assertThat(postCloseRead).hasMessageThat().isEqualTo("closed")
   }
 
   @Test
@@ -777,13 +1003,24 @@ class RequestRunnerTest {
       )
 
     val (_, source) = runner.execute()
-    source.use {
-      val thrown = assertThrows(InterruptedIOException::class.java) { source.read(Buffer(), 16) }
-      assertThat(thrown).hasMessageThat().isEqualTo("timeout")
-      assertThat(call.isCanceled()).isTrue()
-      // Both the async CallTimeout watcher and fillBuffer() cleanup may invoke cancel().
-      assertThat(fakeRequest.cancelCount.get()).isAtLeast(1)
-    }
+    val bodySource = source as RequestRunner.HttpEngineBodySource
+    val thrown = assertThrows(InterruptedIOException::class.java) { source.read(Buffer(), 16) }
+    assertThat(thrown).hasMessageThat().isEqualTo("timeout")
+    assertThat(call.isCanceled()).isTrue()
+    assertThat(bodySource.buffer).isNull()
+    assertThat(eventQueue.finished).isTrue()
+    // Both the async CallTimeout watcher and fillBuffer() cleanup may invoke cancel().
+    val cancelsBeforeClose = fakeRequest.cancelCount.get()
+    assertThat(cancelsBeforeClose).isAtLeast(1)
+
+    val postTimeoutRead = assertThrows(IOException::class.java) { source.read(Buffer(), 16) }
+    assertThat(postTimeoutRead).hasCauseThat().isSameInstanceAs(thrown)
+
+    source.close()
+    assertThat(fakeRequest.cancelCount.get()).isEqualTo(cancelsBeforeClose)
+    val postCloseRead =
+      assertThrows(IllegalStateException::class.java) { source.read(Buffer(), 16) }
+    assertThat(postCloseRead).hasMessageThat().isEqualTo("closed")
   }
 
   @Test
@@ -817,19 +1054,29 @@ class RequestRunnerTest {
       )
 
     val (_, source) = runner.execute()
-    source.use {
-      val firstChunk = Buffer()
-      assertThat(source.read(firstChunk, 4)).isEqualTo(4L)
-      assertThat(firstChunk.readUtf8()).isEqualTo("0123")
+    val bodySource = source as RequestRunner.HttpEngineBodySource
+    val firstChunk = Buffer()
+    assertThat(source.read(firstChunk, 4)).isEqualTo(4L)
+    assertThat(firstChunk.readUtf8()).isEqualTo("0123")
 
-      // Wait for the async CallTimeout watcher to fire while paused between reads.
-      assertThat(requestCanceled.await(5, SECONDS)).isTrue()
-      assertThat(call.isCanceled()).isTrue()
+    // Wait for the async CallTimeout watcher to fire while paused between reads.
+    assertThat(requestCanceled.await(5, SECONDS)).isTrue()
+    assertThat(call.isCanceled()).isTrue()
 
-      // Even though 12 bytes remain buffered locally, the next read must fail with timeout.
-      val thrown = assertThrows(InterruptedIOException::class.java) { source.read(Buffer(), 4) }
-      assertThat(thrown).hasMessageThat().isEqualTo("timeout")
-    }
+    // Even though 12 bytes remain buffered locally, the next read must fail with timeout.
+    val thrown = assertThrows(InterruptedIOException::class.java) { source.read(Buffer(), 4) }
+    assertThat(thrown).hasMessageThat().isEqualTo("timeout")
+    assertThat(bodySource.buffer).isNull()
+    assertThat(eventQueue.finished).isTrue()
+    val cancelsBeforeClose = fakeRequest.cancelCount.get()
+
+    val postTimeoutRead = assertThrows(IOException::class.java) { source.read(Buffer(), 4) }
+    assertThat(postTimeoutRead).hasCauseThat().isSameInstanceAs(thrown)
+
+    source.close()
+    assertThat(fakeRequest.cancelCount.get()).isEqualTo(cancelsBeforeClose)
+    val postCloseRead = assertThrows(IllegalStateException::class.java) { source.read(Buffer(), 4) }
+    assertThat(postCloseRead).hasMessageThat().isEqualTo("closed")
   }
 
   @Test
