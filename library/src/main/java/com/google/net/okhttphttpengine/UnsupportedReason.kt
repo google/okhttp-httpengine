@@ -132,18 +132,6 @@ abstract class UnsupportedReason private constructor(private val name: String) {
   class CertificatePinning internal constructor() : UnsupportedReason("CertificatePinning")
 
   /**
-   * A call timeout or deadline is configured via
-   * [OkHttpClient.Builder.callTimeout][okhttp3.OkHttpClient.Builder.callTimeout] or
-   * [Call.timeout][okhttp3.Call.timeout].
-   *
-   * Because [HttpEngineInterceptor] short-circuits OkHttp's core exchange, OkHttp stops enforcing
-   * the call timeout once response headers are returned and does not enforce it while reading the
-   * response body. The interceptor therefore falls back to standard OkHttp when a non-zero call
-   * timeout or deadline is active.
-   */
-  class CallTimeout internal constructor() : UnsupportedReason("CallTimeout")
-
-  /**
    * A non-default connect timeout is configured on the client or chain.
    *
    * Connect timeouts are not currently enforced by this [HttpEngine][android.net.http.HttpEngine]

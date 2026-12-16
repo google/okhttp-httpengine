@@ -294,13 +294,15 @@ class HttpEngineInterceptor private constructor(private val onIntercept: OnInter
     if (!shouldUseHttpEngine(chain, httpEngineAvailable = true)) {
       return chain.proceed(chain.request())
     }
-    return FollowUpHandler.execute(chain) { request ->
+    val callTimeout = CallTimeout.from(chain.call())
+    return FollowUpHandler.execute(chain, callTimeout) { request ->
       CookieHandler.execute(request, chain.cookieJar) { requestWithCookies ->
         RequestResponseConverter.execute(
           requestWithCookies,
           chain.readTimeoutMillis().fromOkHttpTimeoutToDuration(),
           chain.writeTimeoutMillis().fromOkHttpTimeoutToDuration(),
           chain.call(),
+          callTimeout,
         )
       }
     }
@@ -488,14 +490,8 @@ private fun collectUnsupportedReasons(
   // so it is not possible to detect whether a custom ConnectionPool is in use. Even if we could, it
   // seems safe to ignore any customizations as they should not affect correctness.
 
-  // Call timeout: OkHttp's RealCall tears down its AsyncTimeout as soon as intercept() returns
-  // response headers (since no OkHttp Exchange is open), so a call timeout is not enforced while
-  // reading the response body.
-  // TODO: Remove this fallback once callTimeout is fully enforced through response body reading.
-  val callTimeout = chain.call().timeout()
-  if (callTimeout.timeoutNanos() != 0L || callTimeout.hasDeadline()) {
-    add(UnsupportedReason.CallTimeout())
-  }
+  // Call timeout: supported via CallTimeout across follow-ups (redirects and 401 authentication),
+  // uploads, response headers, and response body reading.
 
   // Connect timeout: not yet implemented.
   // TODO: Remove this fallback once connectTimeout is implemented. Note that OkHttp does not
@@ -591,8 +587,8 @@ private fun collectUnsupportedReasons(
   // OkHttp itself, where the same thing happens during a cache hit (CacheInterceptor returns a
   // cached response with no open Exchange, causing RealCall to call noMoreExchanges(null) before
   // the cached body is read or closed). Deferring RealCall completion until response body close
-  // requires a new OkHttp public API hook (the same RealCall lifecycle gap as callTimeout above;
-  // see https://github.com/lysine-dev/okhttp/issues/9889).
+  // requires a new OkHttp public API hook (the same RealCall lifecycle gap that CallTimeout works
+  // around for call timeouts; see https://github.com/lysine-dev/okhttp/issues/9889).
   // TODO: Emit additional EventListener stages where possible and defer callEnd/callFailed once
   // OkHttp resolves https://github.com/lysine-dev/okhttp/issues/9889.
 

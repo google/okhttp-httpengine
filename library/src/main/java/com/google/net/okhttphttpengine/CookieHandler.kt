@@ -42,12 +42,14 @@ internal object CookieHandler {
     val networkRequest = requestBuilder.build()
     val networkResponse = proceed(networkRequest)
 
-    cookieJar.receiveHeaders(networkRequest.url, networkResponse.headers)
+    return networkResponse.body.closeQuietlyOnThrow {
+      cookieJar.receiveHeaders(networkRequest.url, networkResponse.headers)
 
-    // Clear out the Cookie header we added so that it does not appear on response.request or leak
-    // to follow-up requests on redirects or authentication challenges (emulating
-    // RetryAndFollowUpInterceptor).
-    return networkResponse.newBuilder().request(request).build()
+      // Clear out the Cookie header we added so that it does not appear on response.request or leak
+      // to follow-up requests on redirects or authentication challenges (emulating
+      // RetryAndFollowUpInterceptor).
+      networkResponse.newBuilder().request(request).build()
+    }
   }
 
   /** Returns a 'Cookie' HTTP request header with all cookies, like `a=b; c=d`. */

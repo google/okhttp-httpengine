@@ -652,27 +652,18 @@ class HttpEngineInterceptorTest {
   }
 
   @Test
-  fun testFallback_callTimeout_clientBuilder_fallsBackToOkHttp() {
-    assertFallsBackToOkHttp(
-      UnsupportedReason.CallTimeout(),
-      configureClient = { callTimeout(5, TimeUnit.SECONDS) },
-    )
+  fun testFallback_callTimeout_clientBuilder_usesHttpEngine() {
+    assertUsesHttpEngine(configureClient = { callTimeout(5, TimeUnit.SECONDS) })
   }
 
   @Test
-  fun testFallback_callTimeout_perCallTimeout_fallsBackToOkHttp() {
-    assertFallsBackToOkHttp(
-      UnsupportedReason.CallTimeout(),
-      configureCall = { it.timeout().timeout(5, TimeUnit.SECONDS) },
-    )
+  fun testFallback_callTimeout_perCallTimeout_usesHttpEngine() {
+    assertUsesHttpEngine(configureCall = { it.timeout().timeout(5, TimeUnit.SECONDS) })
   }
 
   @Test
-  fun testFallback_callTimeout_perCallDeadline_fallsBackToOkHttp() {
-    assertFallsBackToOkHttp(
-      UnsupportedReason.CallTimeout(),
-      configureCall = { it.timeout().deadline(5, TimeUnit.SECONDS) },
-    )
+  fun testFallback_callTimeout_perCallDeadline_usesHttpEngine() {
+    assertUsesHttpEngine(configureCall = { it.timeout().deadline(5, TimeUnit.SECONDS) })
   }
 
   @Test
@@ -1164,7 +1155,6 @@ class HttpEngineInterceptorTest {
         UnsupportedReason.TlsDisabled(),
         UnsupportedReason.CustomHostnameVerifier(),
         UnsupportedReason.CertificatePinning(),
-        UnsupportedReason.CallTimeout(),
         UnsupportedReason.CustomConnectTimeout(),
         UnsupportedReason.RetryOnConnectionFailureDisabled(),
         UnsupportedReason.ExplicitAcceptEncodingHeader(),
@@ -1181,7 +1171,6 @@ class HttpEngineInterceptorTest {
           socketFactory(stubSocketFactory())
           hostnameVerifier(customVerifier)
           certificatePinner(pinner)
-          callTimeout(5, TimeUnit.SECONDS)
           connectTimeout(5, TimeUnit.SECONDS)
           authenticator(authenticator)
           retryOnConnectionFailure(false)
@@ -1208,7 +1197,9 @@ class HttpEngineInterceptorTest {
           val reasons = interception.unsupportedReasons
           @Suppress("UNCHECKED_CAST")
           assertThrows(UnsupportedOperationException::class.java) {
-            (reasons as MutableSet<UnsupportedReason>).add(UnsupportedReason.CallTimeout())
+            (reasons as MutableSet<UnsupportedReason>).add(
+              UnsupportedReason.CustomProxyAuthenticator()
+            )
           }
           interception.useHttpEngine = true
         }
@@ -1341,7 +1332,6 @@ class HttpEngineInterceptorTest {
         { UnsupportedReason.TlsDisabled() },
         { UnsupportedReason.CustomHostnameVerifier() },
         { UnsupportedReason.CertificatePinning() },
-        { UnsupportedReason.CallTimeout() },
         { UnsupportedReason.CustomConnectTimeout() },
         { UnsupportedReason.RetryOnConnectionFailureDisabled() },
         { UnsupportedReason.ExplicitAcceptEncodingHeader() },

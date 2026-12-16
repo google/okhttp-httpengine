@@ -44,6 +44,8 @@ import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 import okhttp3.MediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
 import okhttp3.RequestBody
 import okio.Buffer
 import okio.BufferedSink
@@ -535,6 +537,7 @@ class RequestBodyWriterTest {
         requestBody.contentLength(),
         writeTimeout = 10.seconds,
         eventQueue = eventQueue,
+        callTimeout = CallTimeout.NONE,
         clock = MonotonicClock { MonotonicTimestamp(nowNanos.get()) },
       )
 
@@ -543,6 +546,60 @@ class RequestBodyWriterTest {
     val firstRead = eventQueue.takeUninterruptibly() as Event.UploadRead
 
     assertThrows(SocketTimeoutException::class.java) { writer.handleUploadEvent(firstRead) }
+    assertThat(firstSink.isDone()).isFalse()
+  }
+
+  @Test
+  fun testCallTimeout_expiresWhileWaitingForNextUploadRead_throwsInterruptedIOException() {
+    val call = OkHttpClient().newCall(Request.Builder().url("https://example.test/upload").build())
+    call.timeout().timeout(50, MILLISECONDS)
+    val content = TestUtils.generateRandomBytesArray(16 * 1024)
+    val requestBody = TestRequestBody(content)
+    val writer =
+      RequestBodyWriter(
+        requestBody,
+        requestBody.contentLength(),
+        writeTimeout = 10.seconds,
+        eventQueue = eventQueue,
+        callTimeout = CallTimeout.from(call),
+      )
+
+    val firstSink = TestUploadDataSink()
+    uploadDataProvider.read(firstSink, ByteBuffer.allocateDirect(8 * 1024))
+    val firstRead = eventQueue.takeUninterruptibly() as Event.UploadRead
+
+    val thrown =
+      assertThrows(InterruptedIOException::class.java) { writer.handleUploadEvent(firstRead) }
+    assertThat(thrown).hasMessageThat().isEqualTo("timeout")
+    assertThat(call.isCanceled()).isTrue()
+    assertThat(firstSink.waitForCallback()).isFalse()
+  }
+
+  @Test
+  fun testCallTimeout_expiredWhileActiveReadHeld_cancelsCallAndThrows() {
+    val nowNanos = AtomicLong(1_000_000_000L)
+    val call = OkHttpClient().newCall(Request.Builder().url("https://example.test/upload").build())
+    call.timeout().deadlineNanoTime(nowNanos.get() - 1L)
+    val requestBody = TestRequestBody(ByteArray(8 * 1024))
+    val clock = MonotonicClock { MonotonicTimestamp(nowNanos.get()) }
+    val writer =
+      RequestBodyWriter(
+        requestBody,
+        requestBody.contentLength(),
+        writeTimeout = 10.seconds,
+        eventQueue = eventQueue,
+        callTimeout = CallTimeout.from(call, clock),
+        clock = clock,
+      )
+
+    val firstSink = TestUploadDataSink()
+    uploadDataProvider.read(firstSink, ByteBuffer.allocateDirect(8 * 1024))
+    val firstRead = eventQueue.takeUninterruptibly() as Event.UploadRead
+
+    val thrown =
+      assertThrows(InterruptedIOException::class.java) { writer.handleUploadEvent(firstRead) }
+    assertThat(thrown).hasMessageThat().isEqualTo("timeout")
+    assertThat(call.isCanceled()).isTrue()
     assertThat(firstSink.isDone()).isFalse()
   }
 
@@ -1503,7 +1560,7 @@ class RequestBodyWriterTest {
     contentLength: Long = requestBody.contentLength(),
   ): RequestBodyWriter {
     uploadDataProvider = eventQueue.UploadDataProvider(contentLength)
-    return RequestBodyWriter(requestBody, contentLength, writeTimeout, eventQueue)
+    return RequestBodyWriter(requestBody, contentLength, writeTimeout, eventQueue, CallTimeout.NONE)
   }
 
   private fun enqueueEvent(event: Event) {

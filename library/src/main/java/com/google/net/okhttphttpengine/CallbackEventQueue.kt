@@ -64,9 +64,8 @@ internal sealed interface Event {
  * [Event] queue connecting the HttpEngine thread to the user thread:
  * 1. The [UrlRequest.Callback] and [UploadDataProvider] methods run on the HttpEngine thread (via a
  *    direct executor), hold no mutable state, and only enqueue [Event]s onto [events].
- * 2. The dequeue methods ([take], [takeUninterruptibly], [poll], [pollWithTimeout],
- *    [pollAndThrowOnTimeout]) and state property ([finished]) are accessed exclusively on the user
- *    thread.
+ * 2. The dequeue methods ([takeUninterruptibly], [poll], [pollAndThrowOnTimeout]) and state
+ *    property ([finished]) are accessed exclusively on the user thread.
  */
 @RequiresExtension(extension = Build.VERSION_CODES.S, version = 7)
 internal class CallbackEventQueue : UrlRequest.Callback {
@@ -84,13 +83,6 @@ internal class CallbackEventQueue : UrlRequest.Callback {
   /** Signal whether the request is finished and no further callbacks will be emitted. */
   var finished = false
     private set
-
-  /**
-   * Dequeues the next [Event], blocking until one is available or throwing [InterruptedIOException]
-   * if the calling thread is interrupted.
-   */
-  @Throws(InterruptedIOException::class)
-  fun take(): Event = runInterruptibly { events.take().also(::onEventDequeued) }
 
   /**
    * Dequeues the next [Event], blocking uninterruptibly until one is available.
@@ -124,7 +116,7 @@ internal class CallbackEventQueue : UrlRequest.Callback {
    * [InterruptedIOException] if the calling thread is interrupted.
    */
   @Throws(InterruptedIOException::class)
-  fun pollWithTimeout(timeout: Duration): Event? {
+  private fun pollWithTimeout(timeout: Duration): Event? {
     if (Thread.currentThread().isInterrupted) {
       throw InterruptedIOException("interrupted")
     }
@@ -132,7 +124,7 @@ internal class CallbackEventQueue : UrlRequest.Callback {
       return null
     }
     if (timeout.isInfinite()) {
-      return take()
+      return runInterruptibly { events.take().also(::onEventDequeued) }
     }
     return runInterruptibly {
       events.poll(timeout.inWholeNanoseconds, NANOSECONDS)?.also(::onEventDequeued)
@@ -140,24 +132,36 @@ internal class CallbackEventQueue : UrlRequest.Callback {
   }
 
   /**
-   * Dequeues the next [Event] waiting at most [timeout] ([Duration.INFINITE] means no timeout),
-   * throwing [SocketTimeoutException] if the wait elapses or [InterruptedIOException] if the
-   * calling thread is interrupted.
-   */
-  @Throws(SocketTimeoutException::class, InterruptedIOException::class)
-  fun pollAndThrowOnTimeout(timeout: Duration): Event =
-    pollWithTimeout(timeout) ?: throw SocketTimeoutException("timeout")
-
-  /**
-   * Dequeues the next [Event] honoring [timeout]'s per-operation timeout and deadline as measured
-   * by [clock], throwing [SocketTimeoutException] if either elapses or [InterruptedIOException] if
-   * the calling thread is interrupted.
+   * Dequeues the next [Event] honoring both a per-operation [operationTimeout] ([Duration.INFINITE]
+   * means no per-operation timeout) and [callTimeout]. Throws [InterruptedIOException] if
+   * interrupted or if [callTimeout] elapses, or [SocketTimeoutException] if [operationTimeout]
+   * elapses first.
    */
   @Throws(SocketTimeoutException::class, InterruptedIOException::class)
   fun pollAndThrowOnTimeout(
-    timeout: Timeout,
+    operationTimeout: Duration,
+    callTimeout: CallTimeout = CallTimeout.NONE,
+  ): Event {
+    val callRemaining = callTimeout.remaining()
+    val event = pollWithTimeout(minOf(callRemaining, operationTimeout))
+    if (event != null) {
+      return event
+    }
+    callTimeout.checkNotExpired()
+    throw SocketTimeoutException("timeout")
+  }
+
+  /**
+   * Dequeues the next [Event] honoring [operationTimeout]'s per-operation timeout and deadline as
+   * measured by [clock], as well as [callTimeout]. Throws [InterruptedIOException] if interrupted
+   * or if [callTimeout] elapses, or [SocketTimeoutException] if [operationTimeout] elapses first.
+   */
+  @Throws(SocketTimeoutException::class, InterruptedIOException::class)
+  fun pollAndThrowOnTimeout(
+    operationTimeout: Timeout,
     clock: MonotonicClock = MonotonicClock.SYSTEM,
-  ): Event = pollAndThrowOnTimeout(remainingWait(timeout, clock))
+    callTimeout: CallTimeout = CallTimeout.NONE,
+  ): Event = pollAndThrowOnTimeout(remainingWait(operationTimeout, clock), callTimeout)
 
   /**
    * Computes the effective wait duration for a single blocking operation under [timeout] as of

@@ -49,11 +49,10 @@ prior to Android 14 / API level 34 without Android 12 / S extension version 7),
 or if an intercepted call uses an OkHttp feature that this library can detect is
 not yet supported (such as custom DNS, `SocketFactory`, `HostnameVerifier`,
 certificate pinning, caching, `only-if-cached`, custom proxy configuration
-including proxy authentication, `callTimeout`, non-default `connectTimeout`,
-disabled `retryOnConnectionFailure`, an explicit `Accept-Encoding` header,
-cleartext-only connection specs, or duplex request bodies),
-`HttpEngineInterceptor` acts as a no-op and transparently falls back to the
-standard OkHttp network stack.
+including proxy authentication, non-default `connectTimeout`, disabled
+`retryOnConnectionFailure`, an explicit `Accept-Encoding` header, cleartext-only
+connection specs, or duplex request bodies), `HttpEngineInterceptor` acts as a
+no-op and transparently falls back to the standard OkHttp network stack.
 
 And that's it! You can now benefit from the HttpEngine goodies while using
 OkHttp APIs as usual:
@@ -107,9 +106,10 @@ using default settings. Direct `HttpEngine` / `HttpEngine.Builder` configuration
 is not currently exposed.
 
 Instead, the library is configured through your `OkHttpClient` options
-(currently read and write timeouts, `followRedirects`, `followSslRedirects`,
-`cookieJar`, and `authenticator`) and `HttpEngineInterceptor.Builder`. Call
-`Config.setContext(applicationContext)` once before making requests.
+(currently call, read, and write timeouts, `followRedirects`,
+`followSslRedirects`, `cookieJar`, and `authenticator`) and
+`HttpEngineInterceptor.Builder`. Call `Config.setContext(applicationContext)`
+once before making requests.
 
 To observe why a call falls back or override whether `HttpEngine` is used on a
 per-call basis, pass a callback to
@@ -201,10 +201,10 @@ limitations and features that are not provided by the bridge:
 -   Most `OkHttpClient` network-related configuration handled by OkHttp's core
     network logic (such as custom DNS, `SocketFactory`, `HostnameVerifier`,
     certificate pinning, caching, custom proxies and proxy authentication,
-    `callTimeout`, non-default `connectTimeout`, and disabled
-    `retryOnConnectionFailure`) triggers automatic fallback to standard OkHttp
-    unless forced via `setOnIntercept`. Direct `HttpEngine` configuration is not
-    currently exposed.
+    non-default `connectTimeout`, and disabled `retryOnConnectionFailure`)
+    triggers automatic fallback to standard OkHttp unless forced via
+    `setOnIntercept`. Direct `HttpEngine` configuration is not currently
+    exposed.
 -   Origin request authentication (`Authenticator` for `401 Unauthorized`
     challenges) is supported with two caveats:
     -   `Authenticator.authenticate(route, response)` is always invoked with
@@ -226,6 +226,18 @@ limitations and features that are not provided by the bridge:
     throws an `IOException`. Note that this is an existing limitation in OkHttp
     itself that also occurs during a cache hit (see
     [OkHttp #9889](https://github.com/lysine-dev/okhttp/issues/9889)).
+-   Canceling a call timeout via `Call.timeout().cancel()` (used by `okhttp-sse`
+    and other long-lived streaming clients that configure a client-wide
+    `callTimeout` and cancel it once response headers arrive) is not observed by
+    this library, so the configured `callTimeout` continues to be enforced for
+    the duration of the response body. Okio's `Timeout.cancel()` does not mutate
+    `timeoutNanos()` or `deadlineNanoTime()`, and because OkHttp exits its own
+    `AsyncTimeout` when `HttpEngineInterceptor` returns response headers (see
+    [OkHttp #9889](https://github.com/lysine-dev/okhttp/issues/9889)), the
+    bridge's call-timeout watcher cannot detect `cancel()` via public
+    OkHttp/Okio APIs. As a workaround, either omit `callTimeout` on clients used
+    for long-lived streams, or force fallback to standard OkHttp for streaming
+    calls via `HttpEngineInterceptor.Builder.setOnIntercept`.
 
 ## For contributors
 

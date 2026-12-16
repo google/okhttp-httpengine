@@ -16,7 +16,6 @@
 
 package com.google.net.okhttphttpengine
 
-import java.io.Closeable
 import java.io.IOException
 import java.net.ProtocolException
 import okhttp3.HttpUrl
@@ -64,12 +63,17 @@ internal object FollowUpHandler {
   private const val MAX_FOLLOW_UPS = 20
 
   @Throws(IOException::class)
-  fun execute(chain: Interceptor.Chain, proceed: (Request) -> Response): Response {
+  fun execute(
+    chain: Interceptor.Chain,
+    callTimeout: CallTimeout,
+    proceed: (Request) -> Response,
+  ): Response {
     var request = chain.request()
     val call = chain.call()
     var followUpCount = 0
     var priorResponse: Response? = null
     while (true) {
+      callTimeout.checkNotExpired()
       // Match OkHttp's RetryAndFollowUpInterceptor: abort before invoking proceed() (and
       // CookieHandler) if the call was canceled initially or during Authenticator.authenticate().
       if (call.isCanceled()) {
@@ -82,8 +86,18 @@ internal object FollowUpHandler {
       }
 
       val followUp =
-        try {
+        response.body.closeQuietlyOnThrow {
+          // Abort before follow-up inspection (e.g. Authenticator.authenticate()) if callTimeout
+          // already expired as response headers arrived or during CookieHandler; throwing here
+          // closes response.body and avoids RealCall surfacing IOException("Canceled") if
+          // HttpEngineBodySource's watcher already canceled the call.
+          callTimeout.checkNotExpired()
           val nextRequest = followUpRequest(response, chain)
+          // Re-check unconditionally after followUpRequest() in case callTimeout elapsed during
+          // Authenticator.authenticate(): closes response.body and avoids returning an expired
+          // response, emitting a spurious followUpDecision, or throwing ProtocolException on
+          // MAX_FOLLOW_UPS + 1.
+          callTimeout.checkNotExpired()
           // Check isOneShot() on the returned followUp (matching OkHttp's
           // RetryAndFollowUpInterceptor) so both 307/308 redirects and 401 retries are covered,
           // while still allowing an Authenticator to replace a one-shot body with a repeatable one.
@@ -92,13 +106,6 @@ internal object FollowUpHandler {
             return response
           }
           nextRequest
-        } catch (t: Throwable) {
-          try {
-            response.body.closeQuietly()
-          } catch (suppressed: Throwable) {
-            t.addSuppressed(suppressed)
-          }
-          throw t
         }
 
       response.body.closeQuietly()
@@ -168,15 +175,6 @@ internal object FollowUpHandler {
 
   private fun Response.stripBody(): Response =
     newBuilder().body(UnreadableResponseBody(body.contentType(), body.contentLength())).build()
-
-  /** Closes this, ignoring any checked exceptions. */
-  private fun Closeable.closeQuietly() {
-    try {
-      close()
-    } catch (rethrown: RuntimeException) {
-      throw rethrown
-    } catch (_: Exception) {}
-  }
 
   /**
    * Placeholder [ResponseBody] attached to stripped responses (such as [Response.priorResponse])

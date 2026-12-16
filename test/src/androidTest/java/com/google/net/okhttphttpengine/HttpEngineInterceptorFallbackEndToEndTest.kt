@@ -22,7 +22,9 @@ import androidx.test.platform.app.InstrumentationRegistry
 import com.google.common.truth.Truth.assertThat
 import java.io.File
 import java.io.IOException
+import java.io.InterruptedIOException
 import java.util.concurrent.TimeUnit.MILLISECONDS
+import java.util.concurrent.TimeUnit.SECONDS
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import okhttp3.Authenticator
@@ -887,6 +889,44 @@ class HttpEngineInterceptorFallbackEndToEndTest {
     val expectedUserAgent = if (httpEngineAvailable) "Cronet/.*" else "okhttp/.*"
     assertThat(server.takeRequest().getHeader("User-Agent")).containsMatch(expectedUserAgent)
     assertThat(server.takeRequest().getHeader("User-Agent")).containsMatch(expectedUserAgent)
+    assertThat(server.takeRequest().getHeader("User-Agent")).containsMatch(expectedUserAgent)
+  }
+
+  @Test
+  fun testAutoFallback_callTimeout_staysOnHttpEngine() {
+    val httpEngineAvailable = TestUtils.isHttpEngineAvailable()
+    server.enqueue(
+      MockResponse().setResponseCode(200).setBody("slow body").setBodyDelay(5, SECONDS)
+    )
+
+    val observedInitial = AtomicReference<Boolean>()
+    val observedReasons = AtomicReference<Set<UnsupportedReason>>()
+    val interceptor =
+      HttpEngineInterceptor.Builder()
+        .setOnIntercept { interception ->
+          observedInitial.set(interception.useHttpEngine)
+          observedReasons.set(interception.unsupportedReasons)
+        }
+        .build()
+    val client =
+      OkHttpClient.Builder()
+        .callTimeout(500, MILLISECONDS)
+        .readTimeout(10, SECONDS)
+        .addInterceptor(interceptor)
+        .build()
+    val call = client.newCall(Request.Builder().url(server.url("/call-timeout")).build())
+
+    call.execute().use { response ->
+      assertThat(response.code).isEqualTo(200)
+      val thrown = assertThrows(InterruptedIOException::class.java) { response.body.string() }
+      assertThat(thrown).hasMessageThat().containsMatch("(?i)timeout")
+      assertThat(call.isCanceled()).isTrue()
+    }
+
+    assertThat(observedInitial.get()).isEqualTo(httpEngineAvailable)
+    assertThat(observedReasons.get().map { it.javaClass })
+      .containsExactlyElementsIn(expectedUnsupportedReasonClasses())
+    val expectedUserAgent = if (httpEngineAvailable) "Cronet/.*" else "okhttp/.*"
     assertThat(server.takeRequest().getHeader("User-Agent")).containsMatch(expectedUserAgent)
   }
 

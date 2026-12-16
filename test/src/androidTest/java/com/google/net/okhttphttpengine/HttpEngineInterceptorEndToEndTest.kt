@@ -805,6 +805,166 @@ class HttpEngineInterceptorEndToEndTest(private val transportMode: TransportMode
   }
 
   @Test
+  fun testCallTimeout_delayedResponseHeaders_timesOut() {
+    val releaseServer = CountDownLatch(1)
+    server.dispatcher =
+      object : Dispatcher() {
+        override fun dispatch(request: RecordedRequest): MockResponse {
+          releaseServer.await(10, SECONDS)
+          return MockResponse().setResponseCode(200).setBody("late")
+        }
+      }
+
+    val client =
+      OkHttpClient.Builder()
+        .callTimeout(300, MILLISECONDS)
+        .readTimeout(10, SECONDS)
+        .addInterceptor(underTest)
+        .build()
+    val call = client.newCall(Request.Builder().url(server.url("/slow-headers")).build())
+
+    try {
+      val thrown = assertThrows(InterruptedIOException::class.java) { call.execute() }
+      assertThat(thrown).hasMessageThat().containsMatch("(?i)timeout")
+      assertThat(call.isCanceled()).isTrue()
+    } finally {
+      releaseServer.countDown()
+    }
+  }
+
+  @Test
+  fun testCallTimeout_delayedResponseBody_timesOut() {
+    server.enqueue(
+      MockResponse().setResponseCode(200).setBody("slow body").setBodyDelay(5, SECONDS)
+    )
+
+    val client =
+      OkHttpClient.Builder()
+        .callTimeout(500, MILLISECONDS)
+        .readTimeout(10, SECONDS)
+        .addInterceptor(underTest)
+        .build()
+    val call = client.newCall(Request.Builder().url(server.url("/slow-body")).build())
+
+    call.execute().use { response ->
+      assertThat(response.code).isEqualTo(200)
+      val thrown = assertThrows(InterruptedIOException::class.java) { response.body.string() }
+      assertThat(thrown).hasMessageThat().containsMatch("(?i)timeout")
+      assertThat(call.isCanceled()).isTrue()
+    }
+  }
+
+  @Test
+  fun testCallTimeout_pausedBetweenBodyReads_timesOutEvenWithBufferedData() {
+    val payload = ByteArray(64 * 1024) { 'a'.code.toByte() }
+    server.enqueue(MockResponse().setResponseCode(200).setBody(Buffer().write(payload)))
+
+    val client =
+      OkHttpClient.Builder()
+        .callTimeout(500, MILLISECONDS)
+        .readTimeout(10, SECONDS)
+        .addInterceptor(underTest)
+        .build()
+    val call = client.newCall(Request.Builder().url(server.url("/paused-body")).build())
+
+    call.execute().use { response ->
+      assertThat(response.code).isEqualTo(200)
+      val source = response.body.source()
+      // Read 1 byte so the rest of the first buffer chunk stays buffered.
+      assertThat(source.readByte()).isEqualTo('a'.code.toByte())
+      Thread.sleep(700)
+      val thrown = assertThrows(InterruptedIOException::class.java) { source.readByteArray() }
+      assertThat(thrown).hasMessageThat().containsMatch("(?i)timeout")
+      assertThat(call.isCanceled()).isTrue()
+    }
+  }
+
+  @Test
+  fun testCallTimeout_spansAcrossRedirects() {
+    server.enqueue(
+      MockResponse()
+        .setResponseCode(302)
+        .addHeader("Location", "/hop2")
+        .setHeadersDelay(200, MILLISECONDS)
+    )
+    server.enqueue(
+      MockResponse().setResponseCode(200).setBody("done").setHeadersDelay(300, MILLISECONDS)
+    )
+
+    val client =
+      OkHttpClient.Builder()
+        .callTimeout(350, MILLISECONDS)
+        .readTimeout(10, SECONDS)
+        .addInterceptor(underTest)
+        .build()
+    val call = client.newCall(Request.Builder().url(server.url("/hop1")).build())
+
+    val thrown = assertThrows(InterruptedIOException::class.java) { call.execute() }
+    assertThat(thrown).hasMessageThat().containsMatch("(?i)timeout")
+    assertThat(call.isCanceled()).isTrue()
+  }
+
+  @Test
+  fun testCallTimeout_asyncCallDelayedResponseBody_timesOut() {
+    server.enqueue(
+      MockResponse().setResponseCode(200).setBody("slow async body").setBodyDelay(5, SECONDS)
+    )
+
+    val client =
+      OkHttpClient.Builder()
+        .callTimeout(500, MILLISECONDS)
+        .readTimeout(10, SECONDS)
+        .addInterceptor(underTest)
+        .build()
+    val call = client.newCall(Request.Builder().url(server.url("/async-slow-body")).build())
+
+    val done = CountDownLatch(1)
+    val bodyFailure = AtomicReference<Throwable>()
+    call.enqueue(
+      object : Callback {
+        override fun onFailure(call: Call, e: IOException) {
+          bodyFailure.set(AssertionError("Expected response headers before timeout", e))
+          done.countDown()
+        }
+
+        override fun onResponse(call: Call, response: Response) {
+          try {
+            response.use { it.body.string() }
+            bodyFailure.set(AssertionError("Expected body read to time out"))
+          } catch (t: Throwable) {
+            bodyFailure.set(t)
+          } finally {
+            done.countDown()
+          }
+        }
+      }
+    )
+
+    assertThat(done.await(5, SECONDS)).isTrue()
+    assertThat(bodyFailure.get()).isInstanceOf(InterruptedIOException::class.java)
+    assertThat(bodyFailure.get()).hasMessageThat().containsMatch("(?i)timeout")
+    assertThat(call.isCanceled()).isTrue()
+  }
+
+  @Test
+  fun testCallTimeout_perCallDeadline_enforcedOnResponseBody() {
+    server.enqueue(
+      MockResponse().setResponseCode(200).setBody("slow deadline body").setBodyDelay(5, SECONDS)
+    )
+
+    val client = OkHttpClient.Builder().readTimeout(10, SECONDS).addInterceptor(underTest).build()
+    val call = client.newCall(Request.Builder().url(server.url("/deadline-body")).build())
+    call.timeout().deadline(500, MILLISECONDS)
+
+    call.execute().use { response ->
+      assertThat(response.code).isEqualTo(200)
+      val thrown = assertThrows(InterruptedIOException::class.java) { response.body.string() }
+      assertThat(thrown).hasMessageThat().containsMatch("(?i)timeout")
+      assertThat(call.isCanceled()).isTrue()
+    }
+  }
+
+  @Test
   @RequiresHttpEngine("Standard OkHttp blocking socket I/O is not reliably interruptible")
   fun testInterrupt_whileWaitingForResponseHeaders_cancelsRequestAndThrowsInterruptedIOException() {
     val releaseServer = CountDownLatch(1)

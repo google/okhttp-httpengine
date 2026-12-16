@@ -78,7 +78,8 @@ internal class RequestRunner(
   private val writeTimeout: Duration,
   private val eventQueue: CallbackEventQueue,
   private val requestBodyWriter: RequestBodyWriter?,
-  /** Monotonic clock used to evaluate deadlines on [HttpEngineBodySource.timeout]. */
+  private val callTimeout: CallTimeout,
+  /** Monotonic clock used to evaluate deadlines on [HttpEngineBodySource.readTimeout]. */
   private val clock: MonotonicClock = MonotonicClock.SYSTEM,
 ) {
   constructor(
@@ -87,6 +88,7 @@ internal class RequestRunner(
     writeTimeout: Duration,
     eventQueue: CallbackEventQueue,
     requestBodyWriter: RequestBodyWriter?,
+    callTimeout: CallTimeout,
   ) : this(
     urlRequest =
       object : UrlRequestHandle {
@@ -98,6 +100,7 @@ internal class RequestRunner(
     writeTimeout = writeTimeout,
     eventQueue = eventQueue,
     requestBodyWriter = requestBodyWriter,
+    callTimeout = callTimeout,
   )
 
   init {
@@ -123,8 +126,8 @@ internal class RequestRunner(
           when {
             nextEvent != null -> nextEvent
             requestBodyWriter?.awaitingUpload == true ->
-              eventQueue.pollAndThrowOnTimeout(writeTimeout)
-            else -> eventQueue.pollAndThrowOnTimeout(readTimeout)
+              eventQueue.pollAndThrowOnTimeout(writeTimeout, callTimeout)
+            else -> eventQueue.pollAndThrowOnTimeout(readTimeout, callTimeout)
           }
         nextEvent = null
         when (event) {
@@ -139,8 +142,15 @@ internal class RequestRunner(
             // HttpEngine request.
             return Pair(event.info, RedirectBodySource)
           }
-          is Event.Failed -> throw HttpExceptionMapper.toOkHttpIOException(event.exception)
-          is Event.Canceled -> throw IOException("The request was canceled!")
+          is Event.Failed -> {
+            val ioException = HttpExceptionMapper.toOkHttpIOException(event.exception)
+            callTimeout.checkNotExpired(ioException)
+            throw ioException
+          }
+          is Event.Canceled -> {
+            callTimeout.checkNotExpired()
+            throw IOException("The request was canceled!")
+          }
           else -> error("Unexpected event before response headers: $event")
         }
       }
@@ -198,7 +208,13 @@ internal class RequestRunner(
     // Exposed via Source.timeout() as a mutable okio.Timeout so callers can inspect or dynamically
     // adjust per-read timeouts and deadlines (an immutable Duration cannot satisfy
     // Source.timeout()).
-    private val timeout: Timeout = readTimeout.toOkioTimeout()
+    private val readTimeout: Timeout = this@RequestRunner.readTimeout.toOkioTimeout()
+
+    // Watchdog enforcing Call.timeout() after HttpEngineInterceptor.intercept() returns headers
+    // (when OkHttp's RealCall has already exited its own AsyncTimeout).
+    private val callTimeoutWatcher: CallTimeout.Watcher? = callTimeout.startWatcher {
+      urlRequest.cancel()
+    }
 
     private var state: BodySourceState =
       BodySourceState.Open(ByteBuffer.allocateDirect(HTTP_ENGINE_BYTE_BUFFER_CAPACITY))
@@ -232,7 +248,12 @@ internal class RequestRunner(
         throw InterruptedIOException("interrupted")
       }
 
-      if (timeout.isDeadlineExpired(clock)) {
+      if (callTimeout.isExpired()) {
+        close()
+        callTimeout.throwTimedOut()
+      }
+
+      if (readTimeout.isDeadlineExpired(clock)) {
         close()
         throw SocketTimeoutException("timeout")
       }
@@ -300,14 +321,27 @@ internal class RequestRunner(
       var terminalState: BodySourceState.Terminal? = BodySourceState.Closed
       try {
         while (true) {
-          val event = eventQueue.pollAndThrowOnTimeout(timeout, clock)
+          val event = eventQueue.pollAndThrowOnTimeout(readTimeout, clock, callTimeout)
           when (event) {
-            is Event.Failed -> throw HttpExceptionMapper.toOkHttpIOException(event.exception)
+            is Event.Failed -> {
+              val ioException = HttpExceptionMapper.toOkHttpIOException(event.exception)
+              // callTimeoutWatcher cancels urlRequest asynchronously on Call.timeout() expiry,
+              // which may race with a terminal failure and wake pollAndThrowOnTimeout() instead of
+              // letting it time out. Surface that as a call timeout, matching RealCall.
+              callTimeout.checkNotExpired(ioException)
+              throw ioException
+            }
             is Event.Succeeded -> {
               terminalState = BodySourceState.Exhausted
               return false
             }
-            is Event.Canceled -> throw IOException("The request was canceled!")
+            is Event.Canceled -> {
+              // callTimeoutWatcher cancels urlRequest asynchronously on Call.timeout() expiry,
+              // which enqueues Event.Canceled and wakes pollAndThrowOnTimeout() with a non-null
+              // event instead of letting it time out. Surface that as a call timeout.
+              callTimeout.checkNotExpired()
+              throw IOException("The request was canceled!")
+            }
             is Event.ReadCompleted -> {
               terminalState = null
               return true
@@ -320,7 +354,7 @@ internal class RequestRunner(
       }
     }
 
-    override fun timeout(): Timeout = timeout
+    override fun timeout(): Timeout = readTimeout
 
     override fun close() {
       terminate(BodySourceState.Closed)
@@ -334,6 +368,7 @@ internal class RequestRunner(
       if (!wasOpen) {
         return
       }
+      callTimeoutWatcher?.exit()
       cancelAndDrain()
     }
   }

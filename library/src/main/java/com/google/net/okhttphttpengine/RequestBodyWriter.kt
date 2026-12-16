@@ -44,7 +44,8 @@ internal class RequestBodyWriter(
   private val contentLength: Long,
   private val writeTimeout: Duration,
   private val eventQueue: CallbackEventQueue,
-  /** Monotonic clock used to evaluate deadlines on [RequestBodySink.timeout]. */
+  private val callTimeout: CallTimeout,
+  /** Monotonic clock used to evaluate deadlines on [RequestBodySink.writeTimeout]. */
   private val clock: MonotonicClock = MonotonicClock.SYSTEM,
 ) {
   private var activeUploadEvent: Event.Upload? = null
@@ -275,7 +276,7 @@ internal class RequestBodyWriter(
     // Exposed via Sink.timeout() as a mutable okio.Timeout so callers can inspect or dynamically
     // adjust per-write timeouts and deadlines (an immutable Duration cannot satisfy
     // Sink.timeout()).
-    private val timeout: Timeout = writeTimeout.toOkioTimeout()
+    private val writeTimeout: Timeout = this@RequestBodyWriter.writeTimeout.toOkioTimeout()
     private var totalBytesWritten: Long = 0
     var state: SinkState = SinkState.Open
 
@@ -336,12 +337,13 @@ internal class RequestBodyWriter(
       if (Thread.currentThread().isInterrupted) {
         throw InterruptedIOException("interrupted")
       }
-      if (timeout.isDeadlineExpired(clock)) {
+      callTimeout.checkNotExpired()
+      if (writeTimeout.isDeadlineExpired(clock)) {
         throw SocketTimeoutException("timeout")
       }
     }
 
-    override fun timeout(): Timeout = timeout
+    override fun timeout(): Timeout = writeTimeout
 
     @Throws(IOException::class)
     override fun close() {
@@ -362,13 +364,17 @@ internal class RequestBodyWriter(
       if (Thread.currentThread().isInterrupted) {
         throw InterruptedIOException("interrupted")
       }
-      if (timeout.isDeadlineExpired(clock)) {
-        throw SocketTimeoutException("timeout")
-      }
       val read =
         when (val current = activeUploadEvent) {
           null -> pollNextRead()
-          is Event.UploadRead -> current
+          is Event.UploadRead -> {
+            // Enforce deadlines even when reusing an already-held upload buffer without polling.
+            callTimeout.checkNotExpired()
+            if (writeTimeout.isDeadlineExpired(clock)) {
+              throw SocketTimeoutException("timeout")
+            }
+            current
+          }
           // If a rewind event occurs during the upload phase of the request, we immediately unwind
           // and process the rewind event; it is not supposed to sit in `activeUploadEvent`.
           else -> error("Unexpected active upload event during writeBody: $current")
@@ -387,7 +393,7 @@ internal class RequestBodyWriter(
     }
 
     private fun pollNextRead(): Event.UploadRead {
-      val event = eventQueue.pollAndThrowOnTimeout(timeout, clock)
+      val event = eventQueue.pollAndThrowOnTimeout(writeTimeout, clock, callTimeout)
       // We expect to only receive UploadRead events until we have uploaded the entire request body.
       // If we get anything else, it can mean something went wrong, or the server started responding
       // before the upload finished. Note in the latter case, standard OkHttp behavior is to keep

@@ -19,9 +19,12 @@ package com.google.net.okhttphttpengine
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.google.common.truth.Truth.assertThat
 import java.io.IOException
+import java.io.InterruptedIOException
 import java.net.ProtocolException
 import java.nio.charset.StandardCharsets.UTF_8
+import java.util.concurrent.TimeUnit.SECONDS
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import okhttp3.Authenticator
 import okhttp3.Call
@@ -946,7 +949,7 @@ class FollowUpHandlerTest {
           resp.request.newBuilder().header("Authorization", "Bearer tok").build()
         }
         .addInterceptor { chain ->
-          FollowUpHandler.execute(chain) { req ->
+          FollowUpHandler.execute(chain, CallTimeout.NONE) { req ->
             proceedCalls.incrementAndGet()
             fakeResponse(request = req, code = 401, body = firstBody)
           }
@@ -1064,6 +1067,219 @@ class FollowUpHandlerTest {
     assertThat(response.body.string()).isEqualTo("ok")
   }
 
+  @Test
+  fun testExecute_callTimeoutExpiresBeforeFollowUp_closesIntermediateBodyOnceAndThrowsTimeout() {
+    val startNanos = System.nanoTime()
+    val nowNanos = AtomicLong(startNanos)
+    val clock = MonotonicClock { MonotonicTimestamp(nowNanos.get()) }
+    val firstBody = TrackingResponseBody(content = "redirect", mediaType = UTF_8_TEXT)
+    val decisions = mutableListOf<Pair<Int, Request?>>()
+    var proceedCalls = 0
+
+    val client =
+      OkHttpClient.Builder()
+        .eventListener(recordingFollowUpListener(decisions))
+        .addInterceptor { chain ->
+          val callTimeout = CallTimeout.from(chain.call(), clock)
+          FollowUpHandler.execute(chain, callTimeout) { request ->
+            proceedCalls++
+            nowNanos.set(startNanos + SECONDS.toNanos(120))
+            fakeResponse(request = request, code = 300, location = "/next", body = firstBody)
+          }
+        }
+        .build()
+    val call = client.newCall(Request.Builder().url("https://example.test/start").build())
+    // Place the real deadline in the future so OkHttp's own AsyncTimeout does not fire before
+    // FollowUpHandler runs, while advancing our fake clock past it inside proceed().
+    call.timeout().deadlineNanoTime(startNanos + SECONDS.toNanos(60))
+
+    val thrown = assertThrows(InterruptedIOException::class.java) { call.execute() }
+    assertThat(thrown).hasMessageThat().isEqualTo("timeout")
+    assertThat(call.isCanceled()).isTrue()
+    assertThat(proceedCalls).isEqualTo(1)
+    assertThat(firstBody.closeCount).isEqualTo(1)
+    assertThat(decisions).isEmpty()
+  }
+
+  @Test
+  fun test401_callTimeoutAlreadyExpiredBeforeAuthenticate_skipsAuthenticatorAndThrowsTimeout() {
+    val startNanos = System.nanoTime()
+    val nowNanos = AtomicLong(startNanos)
+    val clock = MonotonicClock { MonotonicTimestamp(nowNanos.get()) }
+    val firstBody = TrackingResponseBody(content = "unauthorized", mediaType = UTF_8_TEXT)
+    val decisions = mutableListOf<Pair<Int, Request?>>()
+    var authenticateCalls = 0
+
+    val client =
+      OkHttpClient.Builder()
+        .authenticator { _, resp ->
+          authenticateCalls++
+          resp.request.newBuilder().header("Authorization", "Bearer tok").build()
+        }
+        .eventListener(recordingFollowUpListener(decisions))
+        .addInterceptor { chain ->
+          val callTimeout = CallTimeout.from(chain.call(), clock)
+          FollowUpHandler.execute(chain, callTimeout) { request ->
+            nowNanos.set(startNanos + SECONDS.toNanos(120))
+            fakeResponse(request = request, code = 401, body = firstBody)
+          }
+        }
+        .build()
+    val call = client.newCall(defaultRequest)
+    call.timeout().deadlineNanoTime(startNanos + SECONDS.toNanos(60))
+
+    val thrown = assertThrows(InterruptedIOException::class.java) { call.execute() }
+    assertThat(thrown).hasMessageThat().isEqualTo("timeout")
+    assertThat(call.isCanceled()).isTrue()
+    assertThat(authenticateCalls).isEqualTo(0)
+    assertThat(firstBody.closeCount).isEqualTo(1)
+    assertThat(decisions).isEmpty()
+  }
+
+  @Test
+  fun test401_callTimeoutExpiresDuringAuthenticate_closes401BodyAndThrowsTimeout() {
+    val startNanos = System.nanoTime()
+    val nowNanos = AtomicLong(startNanos)
+    val clock = MonotonicClock { MonotonicTimestamp(nowNanos.get()) }
+    val firstBody = TrackingResponseBody(content = "unauthorized", mediaType = UTF_8_TEXT)
+    val decisions = mutableListOf<Pair<Int, Request?>>()
+    var proceedCalls = 0
+
+    val client =
+      OkHttpClient.Builder()
+        .authenticator { _, resp ->
+          nowNanos.set(startNanos + SECONDS.toNanos(120))
+          resp.request.newBuilder().header("Authorization", "Bearer tok").build()
+        }
+        .eventListener(recordingFollowUpListener(decisions))
+        .addInterceptor { chain ->
+          val callTimeout = CallTimeout.from(chain.call(), clock)
+          FollowUpHandler.execute(chain, callTimeout) { request ->
+            proceedCalls++
+            fakeResponse(request = request, code = 401, body = firstBody)
+          }
+        }
+        .build()
+    val call = client.newCall(defaultRequest)
+    call.timeout().deadlineNanoTime(startNanos + SECONDS.toNanos(60))
+
+    val thrown = assertThrows(InterruptedIOException::class.java) { call.execute() }
+    assertThat(thrown).hasMessageThat().isEqualTo("timeout")
+    assertThat(call.isCanceled()).isTrue()
+    assertThat(proceedCalls).isEqualTo(1)
+    assertThat(firstBody.closeCount).isEqualTo(1)
+    assertThat(decisions).isEmpty()
+  }
+
+  @Test
+  fun test401_callTimeoutExpiresDuringAuthenticateAtMaxFollowUps_throwsTimeoutNotProtocolException() {
+    val startNanos = System.nanoTime()
+    val nowNanos = AtomicLong(startNanos)
+    val clock = MonotonicClock { MonotonicTimestamp(nowNanos.get()) }
+    val bodies = mutableListOf<TrackingResponseBody>()
+    val decisions = mutableListOf<Pair<Int, Request?>>()
+    var proceedCalls = 0
+
+    val client =
+      OkHttpClient.Builder()
+        .authenticator { _, resp ->
+          if (proceedCalls == 21) {
+            nowNanos.set(startNanos + SECONDS.toNanos(120))
+          }
+          resp.request.newBuilder().header("Authorization", "Bearer tok-$proceedCalls").build()
+        }
+        .eventListener(recordingFollowUpListener(decisions))
+        .addInterceptor { chain ->
+          val callTimeout = CallTimeout.from(chain.call(), clock)
+          FollowUpHandler.execute(chain, callTimeout) { request ->
+            proceedCalls++
+            val body = TrackingResponseBody(content = "unauthorized", mediaType = UTF_8_TEXT)
+            bodies.add(body)
+            fakeResponse(request = request, code = 401, body = body)
+          }
+        }
+        .build()
+    val call = client.newCall(defaultRequest)
+    call.timeout().deadlineNanoTime(startNanos + SECONDS.toNanos(60))
+
+    val thrown = assertThrows(InterruptedIOException::class.java) { call.execute() }
+    assertThat(thrown).hasMessageThat().isEqualTo("timeout")
+    assertThat(call.isCanceled()).isTrue()
+    assertThat(proceedCalls).isEqualTo(21)
+    assertThat(bodies).hasSize(21)
+    assertThat(bodies.last().closeCount).isEqualTo(1)
+    assertThat(decisions).hasSize(20)
+  }
+
+  @Test
+  fun testExecute_callTimeoutExpiresDuringProceedForTerminalResponse_closesBodyAndThrowsTimeout() {
+    val startNanos = System.nanoTime()
+    val nowNanos = AtomicLong(startNanos)
+    val clock = MonotonicClock { MonotonicTimestamp(nowNanos.get()) }
+    val decisions = mutableListOf<Pair<Int, Request?>>()
+    var watcher: CallTimeout.Watcher? = null
+    val responseBody =
+      TrackingResponseBody(content = "ok", mediaType = UTF_8_TEXT, onClose = { watcher?.exit() })
+
+    val client =
+      OkHttpClient.Builder()
+        .eventListener(recordingFollowUpListener(decisions))
+        .addInterceptor { chain ->
+          val callTimeout = CallTimeout.from(chain.call(), clock)
+          FollowUpHandler.execute(chain, callTimeout) { request ->
+            nowNanos.set(startNanos + SECONDS.toNanos(120))
+            // Mirrors HttpEngineBodySource starting CallTimeout.Watcher right as the deadline
+            // elapses, which synchronously latches timedOut and cancels the call.
+            watcher = callTimeout.startWatcher {}
+            fakeResponse(request = request, code = 200, body = responseBody)
+          }
+        }
+        .build()
+    val call = client.newCall(defaultRequest)
+    // Place the real deadline in the future so OkHttp's own AsyncTimeout does not fire before
+    // FollowUpHandler runs; without FollowUpHandler's pre-return checkNotExpired(), RealCall
+    // would observe call.isCanceled() == true and throw IOException("Canceled") instead of timeout.
+    call.timeout().deadlineNanoTime(startNanos + SECONDS.toNanos(60))
+
+    val thrown = assertThrows(InterruptedIOException::class.java) { call.execute() }
+    assertThat(thrown).hasMessageThat().isEqualTo("timeout")
+    assertThat(call.isCanceled()).isTrue()
+    assertThat(responseBody.closeCount).isEqualTo(1)
+    assertThat(decisions).isEmpty()
+  }
+
+  @Test
+  fun test401_callTimeoutExpiresDuringAuthenticateReturningNull_closes401BodyAndThrowsTimeout() {
+    val startNanos = System.nanoTime()
+    val nowNanos = AtomicLong(startNanos)
+    val clock = MonotonicClock { MonotonicTimestamp(nowNanos.get()) }
+    val firstBody = TrackingResponseBody(content = "unauthorized", mediaType = UTF_8_TEXT)
+    val decisions = mutableListOf<Pair<Int, Request?>>()
+
+    val client =
+      OkHttpClient.Builder()
+        .authenticator { _, _ ->
+          nowNanos.set(startNanos + SECONDS.toNanos(120))
+          null
+        }
+        .eventListener(recordingFollowUpListener(decisions))
+        .addInterceptor { chain ->
+          val callTimeout = CallTimeout.from(chain.call(), clock)
+          FollowUpHandler.execute(chain, callTimeout) { request ->
+            fakeResponse(request = request, code = 401, body = firstBody)
+          }
+        }
+        .build()
+    val call = client.newCall(defaultRequest)
+    call.timeout().deadlineNanoTime(startNanos + SECONDS.toNanos(60))
+
+    val thrown = assertThrows(InterruptedIOException::class.java) { call.execute() }
+    assertThat(thrown).hasMessageThat().isEqualTo("timeout")
+    assertThat(call.isCanceled()).isTrue()
+    assertThat(firstBody.closeCount).isEqualTo(1)
+    assertThat(decisions).isEmpty()
+  }
+
   private fun executeFollowUpHandler(
     request: Request = defaultRequest,
     configureClient: OkHttpClient.Builder.() -> Unit = {},
@@ -1078,7 +1294,9 @@ class FollowUpHandlerTest {
             addInterceptor(upstreamInterceptor)
           }
         }
-        .addInterceptor { chain -> FollowUpHandler.execute(chain, proceed) }
+        .addInterceptor { chain ->
+          FollowUpHandler.execute(chain, CallTimeout.NONE, proceed = proceed)
+        }
         .build()
     return client.newCall(request).execute()
   }
