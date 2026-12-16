@@ -137,11 +137,27 @@ import okhttp3.Response
  *    and fails the request if a server ignores it and still returns a known compression encoding
  *    such as `gzip`. Requests with an explicit `Accept-Encoding` header fall back automatically
  *    ([UnsupportedReason.ExplicitAcceptEncodingHeader]).
- * 9. **Timeouts.** Read timeouts (`readTimeout`) are currently enforced only while reading response
- *    body chunks, not while waiting for response headers. Write timeouts (`writeTimeout`) are
- *    enforced only while waiting for HttpEngine to request subsequent upload chunks after the
- *    initial upload callback. Both the upload sink and the response body source report
- *    `Timeout.NONE`.
+ * 9. **Timeouts.** Call (`callTimeout` / [Call.timeout][okhttp3.Call.timeout]), connect
+ *    (`connectTimeout`), read (`readTimeout`), and write (`writeTimeout`) timeouts are enforced
+ *    with two caveats:
+ *     - `connectTimeout` is emulated via
+ *       [UrlRequest.getStatus][android.net.http.UrlRequest.getStatus] because `HttpEngine` does not
+ *       expose a native per-request connect timeout or status-change notifications. Pre-request
+ *       stages (`IDLE` through `SSL_HANDSHAKE`, including DNS, proxy/PAC resolution, TCP/QUIC
+ *       connection establishment, and TLS handshake) are each bounded by `connectTimeout` (never
+ *       aborted by a shorter read/write timeout). Because timeouts reset when status is polled
+ *       rather than at the exact instant a stage changes, a request stalled in a single pre-request
+ *       stage times out after `connectTimeout + min(connectTimeout, read/write timeout)` (at most
+ *       ~`2x` `connectTimeout`), consecutive slow pre-request stages each receive a fresh
+ *       `connectTimeout`, and a post-connect stall can take up to ~`2x` the read/write timeout
+ *       after the transition. Individual Happy Eyeballs connection attempts are not tracked
+ *       separately.
+ *     - Canceling a call timeout via `Call.timeout().cancel()` (for example in `okhttp-sse` or
+ *       other long-lived streaming clients) cannot be observed via public OkHttp/Okio APIs because
+ *       Okio's [Timeout.cancel][okio.Timeout.cancel] does not clear `timeoutNanos()` or
+ *       `deadlineNanoTime()`, so the captured call deadline continues to be enforced while reading
+ *       the response body. As a workaround, omit `callTimeout` on clients used for long-lived
+ *       streams or force fallback to standard OkHttp via [Builder.setOnIntercept].
  * 10. **Error exceptions.** HttpEngine failures ([HttpException][android.net.http.HttpException])
  *     with unambiguous [NetworkException][android.net.http.NetworkException] error codes are mapped
  *     to standard `java.net` [IOException] subclasses —
@@ -158,10 +174,11 @@ import okhttp3.Response
  *     other `HttpException`s) are thrown as plain [IOException] (with the original `HttpException`
  *     as `cause`) rather than subclasses such as `SSLHandshakeException`,
  *     `SSLPeerUnverifiedException`, `SSLException`, or `ProtocolException`. Cancellations also
- *     throw a plain [IOException], read/write timeouts throw
- *     [SocketTimeoutException][java.net.SocketTimeoutException], thread interruptions throw
- *     [InterruptedIOException][java.io.InterruptedIOException], and interceptor-detected
- *     protocol/redirect-limit violations throw [ProtocolException][java.net.ProtocolException].
+ *     throw a plain [IOException], connect, read, and write timeouts throw
+ *     [SocketTimeoutException][java.net.SocketTimeoutException], call timeouts and thread
+ *     interruptions throw [InterruptedIOException][java.io.InterruptedIOException], and
+ *     interceptor-detected protocol/redirect-limit violations throw
+ *     [ProtocolException][java.net.ProtocolException].
  */
 class HttpEngineInterceptor private constructor(private val onIntercept: OnInterceptCallback?) :
   Interceptor {
@@ -251,8 +268,8 @@ class HttpEngineInterceptor private constructor(private val onIntercept: OnInter
      * in Java) before [OnInterceptCallback.onIntercept] returns to override the interceptor's
      * decision. Overriding it to `true` when HttpEngine is available forces execution through
      * HttpEngine at the caller's own risk: most unsupported OkHttp options (such as custom DNS,
-     * proxy settings, certificate pinning, HTTP cache, call timeout, or explicit `Accept-Encoding`)
-     * will be silently ignored, and forcing HttpEngine for a duplex request body
+     * proxy settings, certificate pinning, HTTP cache, or explicit `Accept-Encoding`) will be
+     * silently ignored, and forcing HttpEngine for a duplex request body
      * ([UnsupportedReason.DuplexRequestBody]) may fail or deadlock because HttpEngine does not
      * support bidirectional request streaming. Setting it to `true` when HttpEngine is not
      * available on the device ([UnsupportedReason.HttpEngineUnavailable]) causes
