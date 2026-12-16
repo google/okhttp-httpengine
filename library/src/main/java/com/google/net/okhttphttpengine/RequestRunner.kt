@@ -143,7 +143,17 @@ internal class RequestRunner(
           is Event.Upload -> nextEvent = checkNotNull(requestBodyWriter).handleUploadEvent(event)
           is Event.ResponseStarted -> {
             responseStarted = true
-            return Pair(event.info, HttpEngineBodySource())
+            return Pair(
+              event.info,
+              HttpEngineBodySource(
+                urlRequest = urlRequest,
+                readTimeout = readTimeout,
+                eventQueue = eventQueue,
+                requestBodyWriter = requestBodyWriter,
+                callTimeout = callTimeout,
+                clock = clock,
+              ),
+            )
           }
           is Event.RedirectReceived -> {
             // We want to bypass the HttpEngine redirect logic and handle redirects ourselves in
@@ -171,53 +181,41 @@ internal class RequestRunner(
         // upload - it will immediately fail the request anyway. Cancelling allows us to fail
         // faster: the alternative would be to wait for the next UploadRead event and fail that,
         // which could take an unbounded amount of time.)
-        cancelAndDrain()
+        cancelAndDrain(urlRequest, eventQueue, requestBodyWriter)
       }
     }
-  }
-
-  private fun cancelAndDrain() {
-    try {
-      if (!eventQueue.finished) {
-        urlRequest.cancel()
-        drainUntilTerminalEvent()
-      }
-    } finally {
-      requestBodyWriter?.onTerminalEvent()
-    }
-  }
-
-  private fun drainUntilTerminalEvent() {
-    while (!eventQueue.finished) {
-      val event = eventQueue.takeUninterruptibly()
-      if (event is Event.Upload) {
-        // Record any unanswered upload callback so it is failed on termination.
-        checkNotNull(requestBodyWriter).setActiveUploadEvent(event)
-      }
-    }
-  }
-
-  private sealed interface BodySourceState {
-    /** Source is open and holds the direct [buffer] for reading response data. */
-    class Open(val buffer: ByteBuffer) : BodySourceState
-
-    /** Terminal states after which the direct buffer has been released and no network reads run. */
-    sealed interface Terminal : BodySourceState
-
-    /** Normal EOF (`Event.Succeeded`) reached; repeated reads return `-1` until `close()`. */
-    data object Exhausted : Terminal
-
-    /** Source has been closed or terminated on error; further reads throw `"closed"`. */
-    data object Closed : Terminal
   }
 
   @VisibleForTesting
-  internal inner class HttpEngineBodySource : Source {
+  internal class HttpEngineBodySource(
+    private val urlRequest: UrlRequestHandle,
+    readTimeout: Duration,
+    private val eventQueue: CallbackEventQueue,
+    private val requestBodyWriter: RequestBodyWriter?,
+    private val callTimeout: CallTimeout,
+    private val clock: MonotonicClock,
+  ) : Source {
+
+    private sealed interface State {
+      /** Source is open and holds the direct [buffer] for reading response data. */
+      class Open(val buffer: ByteBuffer) : State
+
+      /**
+       * Terminal states after which the direct buffer has been released and no network reads run.
+       */
+      sealed interface Terminal : State
+
+      /** Normal EOF (`Event.Succeeded`) reached; repeated reads return `-1` until `close()`. */
+      data object Exhausted : Terminal
+
+      /** Source has been closed or terminated on error; further reads throw `"closed"`. */
+      data object Closed : Terminal
+    }
 
     // Exposed via Source.timeout() as a mutable okio.Timeout so callers can inspect or dynamically
     // adjust per-read timeouts and deadlines (an immutable Duration cannot satisfy
     // Source.timeout()).
-    private val readTimeout: Timeout = this@RequestRunner.readTimeout.toOkioTimeout()
+    private val readTimeout: Timeout = readTimeout.toOkioTimeout()
 
     // Watchdog enforcing Call.timeout() after HttpEngineInterceptor.intercept() returns headers
     // (when OkHttp's RealCall has already exited its own AsyncTimeout).
@@ -225,13 +223,13 @@ internal class RequestRunner(
       urlRequest.cancel()
     }
 
-    private var state: BodySourceState =
-      BodySourceState.Open(ByteBuffer.allocateDirect(HTTP_ENGINE_BYTE_BUFFER_CAPACITY))
+    private var state: State =
+      State.Open(ByteBuffer.allocateDirect(HTTP_ENGINE_BYTE_BUFFER_CAPACITY))
 
     /** Direct buffer currently held by this source, or `null` once exhausted or closed. */
     @VisibleForTesting
     internal val buffer: ByteBuffer?
-      get() = (state as? BodySourceState.Open)?.buffer
+      get() = (state as? State.Open)?.buffer
 
     @Throws(IOException::class)
     override fun read(sink: Buffer, byteCount: Long): Long {
@@ -239,11 +237,11 @@ internal class RequestRunner(
 
       val localBuffer =
         when (val currentState = state) {
-          is BodySourceState.Open -> currentState.buffer
+          is State.Open -> currentState.buffer
           // Return -1 on repeated reads after normal EOF (required by Okio Source / InputStream,
           // e.g. BufferedSource.exhausted()) until close() is called.
-          BodySourceState.Exhausted -> return -1
-          BodySourceState.Closed -> throw IllegalStateException("closed")
+          State.Exhausted -> return -1
+          State.Closed -> throw IllegalStateException("closed")
         }
 
       // If the caller requested 0 bytes, then we don't need to read from the network. Technically,
@@ -327,7 +325,7 @@ internal class RequestRunner(
 
       urlRequest.read(localBuffer)
 
-      var terminalState: BodySourceState.Terminal? = BodySourceState.Closed
+      var terminalState: State.Terminal? = State.Closed
       try {
         while (true) {
           val event = eventQueue.pollAndThrowOnTimeout(readTimeout, clock, callTimeout)
@@ -341,7 +339,7 @@ internal class RequestRunner(
               throw ioException
             }
             is Event.Succeeded -> {
-              terminalState = BodySourceState.Exhausted
+              terminalState = State.Exhausted
               return false
             }
             is Event.Canceled -> {
@@ -366,11 +364,11 @@ internal class RequestRunner(
     override fun timeout(): Timeout = readTimeout
 
     override fun close() {
-      terminate(BodySourceState.Closed)
+      terminate(State.Closed)
     }
 
-    private fun terminate(terminalState: BodySourceState.Terminal) {
-      val wasOpen = state is BodySourceState.Open
+    private fun terminate(terminalState: State.Terminal) {
+      val wasOpen = state is State.Open
       // One beneficial side effect of resetting `state` is it removes the reference to
       // `Open.buffer`, allowing the large chunk of memory it holds to be rapidly garbage collected.
       state = terminalState
@@ -378,7 +376,7 @@ internal class RequestRunner(
         return
       }
       callTimeoutWatcher?.exit()
-      cancelAndDrain()
+      cancelAndDrain(urlRequest, eventQueue, requestBodyWriter)
     }
   }
 
@@ -398,5 +396,26 @@ internal class RequestRunner(
      */
     // If you change this value, make sure to reflect the change in ReadIntegrityTest.
     private const val HTTP_ENGINE_BYTE_BUFFER_CAPACITY = 32 * 1024
+
+    private fun cancelAndDrain(
+      urlRequest: UrlRequestHandle,
+      eventQueue: CallbackEventQueue,
+      requestBodyWriter: RequestBodyWriter?,
+    ) {
+      try {
+        if (!eventQueue.finished) {
+          urlRequest.cancel()
+          while (!eventQueue.finished) {
+            val event = eventQueue.takeUninterruptibly()
+            if (event is Event.Upload) {
+              // Record any unanswered upload callback so it is failed on termination.
+              checkNotNull(requestBodyWriter).setActiveUploadEvent(event)
+            }
+          }
+        }
+      } finally {
+        requestBodyWriter?.onTerminalEvent()
+      }
+    }
   }
 }
