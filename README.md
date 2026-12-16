@@ -49,10 +49,10 @@ prior to Android 14 / API level 34 without Android 12 / S extension version 7),
 or if an intercepted call uses an OkHttp feature that this library can detect is
 not yet supported (such as custom DNS, `SocketFactory`, `HostnameVerifier`,
 certificate pinning, caching, `only-if-cached`, custom proxy configuration
-including proxy authentication, non-default `connectTimeout`, disabled
-`retryOnConnectionFailure`, an explicit `Accept-Encoding` header, cleartext-only
-connection specs, or duplex request bodies), `HttpEngineInterceptor` acts as a
-no-op and transparently falls back to the standard OkHttp network stack.
+including proxy authentication, disabled `retryOnConnectionFailure`, an explicit
+`Accept-Encoding` header, cleartext-only connection specs, or duplex request
+bodies), `HttpEngineInterceptor` acts as a no-op and transparently falls back to
+the standard OkHttp network stack.
 
 And that's it! You can now benefit from the HttpEngine goodies while using
 OkHttp APIs as usual:
@@ -106,7 +106,7 @@ using default settings. Direct `HttpEngine` / `HttpEngine.Builder` configuration
 is not currently exposed.
 
 Instead, the library is configured through your `OkHttpClient` options
-(currently call, read, and write timeouts, `followRedirects`,
+(currently call, connect, read, and write timeouts, `followRedirects`,
 `followSslRedirects`, `cookieJar`, and `authenticator`) and
 `HttpEngineInterceptor.Builder`. Call `Config.setContext(applicationContext)`
 once before making requests.
@@ -200,11 +200,10 @@ limitations and features that are not provided by the bridge:
     subsequent interceptors are bypassed.
 -   Most `OkHttpClient` network-related configuration handled by OkHttp's core
     network logic (such as custom DNS, `SocketFactory`, `HostnameVerifier`,
-    certificate pinning, caching, custom proxies and proxy authentication,
-    non-default `connectTimeout`, and disabled `retryOnConnectionFailure`)
-    triggers automatic fallback to standard OkHttp unless forced via
-    `setOnIntercept`. Direct `HttpEngine` configuration is not currently
-    exposed.
+    certificate pinning, caching, custom proxies and proxy authentication, and
+    disabled `retryOnConnectionFailure`) triggers automatic fallback to standard
+    OkHttp unless forced via `setOnIntercept`. Direct `HttpEngine` configuration
+    is not currently exposed.
 -   Origin request authentication (`Authenticator` for `401 Unauthorized`
     challenges) is supported with two caveats:
     -   `Authenticator.authenticate(route, response)` is always invoked with
@@ -218,6 +217,26 @@ limitations and features that are not provided by the bridge:
     -   Proxy authentication (`proxyAuthenticator` /
         `407 Proxy Authentication Required`) is not supported and continues to
         trigger automatic fallback to standard OkHttp.
+-   `connectTimeout` is emulated in the bridge using `UrlRequest.getStatus()`
+    because `HttpEngine` does not expose a native per-request connect timeout or
+    status-change notifications. When `connectTimeout` elapses before a
+    pre-header event arrives, the bridge queries `UrlRequest.getStatus()` and
+    only aborts if the request is still in the same pre-request stage (`IDLE`
+    through `SSL_HANDSHAKE`, including socket-pool waits, proxy/PAC resolution,
+    DNS resolution, TCP/QUIC connection establishment, and TLS handshake) as on
+    the previous check; advancing to a different pre-request stage resets the
+    full `connectTimeout`, and reaching `SENDING_REQUEST`,
+    `WAITING_FOR_RESPONSE`, or `READING_RESPONSE` switches to the per-phase
+    read/write timeout. Compared to standard OkHttp, this means:
+    -   Pre-request stages beyond TCP socket establishment (such as DNS, proxy
+        resolution, and TLS handshake) are each bounded by `connectTimeout`.
+    -   Because timeouts reset when checked rather than at the exact instant a
+        stage changes, a request stalled in a single stage from the start times
+        out after ~`2x` `connectTimeout` (guaranteeing at least `1x`
+        `connectTimeout` in that stage), and multiple consecutive slow stages
+        each receive a fresh `connectTimeout`.
+    -   Individual Happy Eyeballs connection attempts are not tracked
+        separately.
 -   Intermediate `EventListener` stages are not being reported. In addition,
     because `HttpEngineInterceptor` is an application interceptor that
     short-circuits OkHttp's core, OkHttp invokes `EventListener.callEnd` as soon

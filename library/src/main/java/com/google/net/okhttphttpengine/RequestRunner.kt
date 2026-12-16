@@ -61,6 +61,8 @@ internal interface UrlRequestHandle {
   fun read(buffer: ByteBuffer)
 
   fun cancel()
+
+  fun getStatus(onStatus: (Int) -> Unit)
 }
 
 /**
@@ -74,6 +76,7 @@ internal interface UrlRequestHandle {
 @RequiresExtension(extension = Build.VERSION_CODES.S, version = 7)
 internal class RequestRunner(
   private val urlRequest: UrlRequestHandle,
+  private val connectTimeout: Duration,
   private val readTimeout: Duration,
   private val writeTimeout: Duration,
   private val eventQueue: CallbackEventQueue,
@@ -84,6 +87,7 @@ internal class RequestRunner(
 ) {
   constructor(
     urlRequest: UrlRequest,
+    connectTimeout: Duration,
     readTimeout: Duration,
     writeTimeout: Duration,
     eventQueue: CallbackEventQueue,
@@ -95,7 +99,10 @@ internal class RequestRunner(
         override fun read(buffer: ByteBuffer) = urlRequest.read(buffer)
 
         override fun cancel() = urlRequest.cancel()
+
+        override fun getStatus(onStatus: (Int) -> Unit) = urlRequest.getStatus(onStatus::invoke)
       },
+    connectTimeout = connectTimeout,
     readTimeout = readTimeout,
     writeTimeout = writeTimeout,
     eventQueue = eventQueue,
@@ -104,6 +111,7 @@ internal class RequestRunner(
   )
 
   init {
+    require(connectTimeout > Duration.ZERO) { "connectTimeout must be positive: $connectTimeout" }
     require(readTimeout > Duration.ZERO) { "readTimeout must be positive: $readTimeout" }
     require(writeTimeout > Duration.ZERO) { "writeTimeout must be positive: $writeTimeout" }
   }
@@ -117,17 +125,14 @@ internal class RequestRunner(
   fun execute(): Pair<UrlResponseInfo, Source> {
     var responseStarted = false
     try {
+      val eventPoller = PreHeaderEventPoller(urlRequest, eventQueue, connectTimeout, callTimeout)
       var nextEvent: Event? = null
       while (true) {
-        // Note: HttpEngine does not expose connection lifecycle events, so any connection setup
-        // time (DNS, TCP/QUIC connect, TLS handshake) before the first upload read or response
-        // headers is charged against writeTimeout / readTimeout here.
         val event =
           when {
             nextEvent != null -> nextEvent
-            requestBodyWriter?.awaitingUpload == true ->
-              eventQueue.pollAndThrowOnTimeout(writeTimeout, callTimeout)
-            else -> eventQueue.pollAndThrowOnTimeout(readTimeout, callTimeout)
+            requestBodyWriter?.awaitingUpload == true -> eventPoller.pollNextEvent(writeTimeout)
+            else -> eventPoller.pollNextEvent(readTimeout)
           }
         nextEvent = null
         when (event) {

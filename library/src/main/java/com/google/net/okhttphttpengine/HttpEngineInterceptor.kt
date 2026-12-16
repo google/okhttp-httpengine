@@ -299,6 +299,7 @@ class HttpEngineInterceptor private constructor(private val onIntercept: OnInter
       CookieHandler.execute(request, chain.cookieJar) { requestWithCookies ->
         RequestResponseConverter.execute(
           requestWithCookies,
+          chain.connectTimeoutMillis().fromOkHttpTimeoutToDuration(),
           chain.readTimeoutMillis().fromOkHttpTimeoutToDuration(),
           chain.writeTimeoutMillis().fromOkHttpTimeoutToDuration(),
           chain.call(),
@@ -388,7 +389,6 @@ class HttpEngineInterceptor private constructor(private val onIntercept: OnInter
 
 private class DefaultOkHttpClientValues(
   val hostnameVerifier: HostnameVerifier,
-  val connectTimeoutMillis: Int,
   val socketFactory: SocketFactory,
   val nullProxySelector: ProxySelector,
 )
@@ -406,7 +406,6 @@ private val defaultOkHttpClientValues: DefaultOkHttpClientValues by lazy {
       .build()
   DefaultOkHttpClientValues(
     hostnameVerifier = defaultClient.hostnameVerifier,
-    connectTimeoutMillis = defaultClient.connectTimeoutMillis,
     socketFactory = defaultClient.socketFactory,
     nullProxySelector = defaultClient.proxySelector,
   )
@@ -493,14 +492,8 @@ private fun collectUnsupportedReasons(
   // Call timeout: supported via CallTimeout across follow-ups (redirects and 401 authentication),
   // uploads, response headers, and response body reading.
 
-  // Connect timeout: not yet implemented.
-  // TODO: Remove this fallback once connectTimeout is implemented. Note that OkHttp does not
-  // distinguish leaving connectTimeout unset from explicitly setting it to the default (10s).
-  if (chain.connectTimeoutMillis() != defaults.connectTimeoutMillis) {
-    add(UnsupportedReason.CustomConnectTimeout())
-  }
-
-  // Read / write timeouts: partially supported via RequestRunner and RequestBodyWriter.
+  // Connect, read, and write timeouts: supported via RequestRunner (which emulates connectTimeout
+  // using UrlRequest.getStatus) and RequestBodyWriter.
 
   // Request authentication (401 challenges via chain.authenticator): supported via FollowUpHandler
   // (with route = null and without same-IP connection affinity guarantees). Proxy authentication

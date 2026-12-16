@@ -64,8 +64,9 @@ internal sealed interface Event {
  * [Event] queue connecting the HttpEngine thread to the user thread:
  * 1. The [UrlRequest.Callback] and [UploadDataProvider] methods run on the HttpEngine thread (via a
  *    direct executor), hold no mutable state, and only enqueue [Event]s onto [events].
- * 2. The dequeue methods ([takeUninterruptibly], [poll], [pollAndThrowOnTimeout]) and state
- *    property ([finished]) are accessed exclusively on the user thread.
+ * 2. The dequeue methods ([takeUninterruptibly], [poll], [pollOrNullOnTimeout],
+ *    [pollAndThrowOnTimeout]) and state property ([finished]) are accessed exclusively on the user
+ *    thread.
  */
 @RequiresExtension(extension = Build.VERSION_CODES.S, version = 7)
 internal class CallbackEventQueue : UrlRequest.Callback {
@@ -133,6 +134,25 @@ internal class CallbackEventQueue : UrlRequest.Callback {
 
   /**
    * Dequeues the next [Event] honoring both a per-operation [operationTimeout] ([Duration.INFINITE]
+   * means no per-operation timeout) and [callTimeout]. Returns `null` if [operationTimeout] elapses
+   * first, or throws [InterruptedIOException] if interrupted or if [callTimeout] elapses.
+   */
+  @Throws(InterruptedIOException::class)
+  fun pollOrNullOnTimeout(
+    operationTimeout: Duration,
+    callTimeout: CallTimeout = CallTimeout.NONE,
+  ): Event? {
+    val callRemaining = callTimeout.remaining()
+    val event = pollWithTimeout(minOf(callRemaining, operationTimeout))
+    if (event != null) {
+      return event
+    }
+    callTimeout.checkNotExpired()
+    return null
+  }
+
+  /**
+   * Dequeues the next [Event] honoring both a per-operation [operationTimeout] ([Duration.INFINITE]
    * means no per-operation timeout) and [callTimeout]. Throws [InterruptedIOException] if
    * interrupted or if [callTimeout] elapses, or [SocketTimeoutException] if [operationTimeout]
    * elapses first.
@@ -141,15 +161,8 @@ internal class CallbackEventQueue : UrlRequest.Callback {
   fun pollAndThrowOnTimeout(
     operationTimeout: Duration,
     callTimeout: CallTimeout = CallTimeout.NONE,
-  ): Event {
-    val callRemaining = callTimeout.remaining()
-    val event = pollWithTimeout(minOf(callRemaining, operationTimeout))
-    if (event != null) {
-      return event
-    }
-    callTimeout.checkNotExpired()
-    throw SocketTimeoutException("timeout")
-  }
+  ): Event =
+    pollOrNullOnTimeout(operationTimeout, callTimeout) ?: throw SocketTimeoutException("timeout")
 
   /**
    * Dequeues the next [Event] honoring [operationTimeout]'s per-operation timeout and deadline as

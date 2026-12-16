@@ -682,28 +682,18 @@ class HttpEngineInterceptorTest {
   }
 
   @Test
-  fun testFallback_connectTimeout_nonDefault_fallsBackToOkHttp() {
-    assertFallsBackToOkHttp(
-      UnsupportedReason.CustomConnectTimeout(),
-      configureClient = { connectTimeout(5, TimeUnit.SECONDS) },
-    )
-    assertFallsBackToOkHttp(
-      UnsupportedReason.CustomConnectTimeout(),
-      configureClient = { connectTimeout(0, TimeUnit.MILLISECONDS) },
-    )
-    assertFallsBackToOkHttp(
-      UnsupportedReason.CustomConnectTimeout(),
-      configureClient = { connectTimeout(30, TimeUnit.SECONDS) },
-    )
+  fun testFallback_connectTimeout_nonDefault_usesHttpEngine() {
+    assertUsesHttpEngine(configureClient = { connectTimeout(5, TimeUnit.SECONDS) })
+    assertUsesHttpEngine(configureClient = { connectTimeout(0, TimeUnit.MILLISECONDS) })
+    assertUsesHttpEngine(configureClient = { connectTimeout(30, TimeUnit.SECONDS) })
   }
 
   @Test
-  fun testFallback_connectTimeout_chainOverride_fallsBackToOkHttp() {
-    assertFallsBackToOkHttp(
-      UnsupportedReason.CustomConnectTimeout(),
+  fun testFallback_connectTimeout_chainOverride_usesHttpEngine() {
+    assertUsesHttpEngine(
       upstreamInterceptor = { chain ->
         chain.withConnectTimeout(5, TimeUnit.SECONDS).proceed(chain.request())
-      },
+      }
     )
   }
 
@@ -1155,7 +1145,6 @@ class HttpEngineInterceptorTest {
         UnsupportedReason.TlsDisabled(),
         UnsupportedReason.CustomHostnameVerifier(),
         UnsupportedReason.CertificatePinning(),
-        UnsupportedReason.CustomConnectTimeout(),
         UnsupportedReason.RetryOnConnectionFailureDisabled(),
         UnsupportedReason.ExplicitAcceptEncodingHeader(),
         UnsupportedReason.CacheConfigured(),
@@ -1171,7 +1160,6 @@ class HttpEngineInterceptorTest {
           socketFactory(stubSocketFactory())
           hostnameVerifier(customVerifier)
           certificatePinner(pinner)
-          connectTimeout(5, TimeUnit.SECONDS)
           authenticator(authenticator)
           retryOnConnectionFailure(false)
           cache(cache)
@@ -1332,7 +1320,6 @@ class HttpEngineInterceptorTest {
         { UnsupportedReason.TlsDisabled() },
         { UnsupportedReason.CustomHostnameVerifier() },
         { UnsupportedReason.CertificatePinning() },
-        { UnsupportedReason.CustomConnectTimeout() },
         { UnsupportedReason.RetryOnConnectionFailureDisabled() },
         { UnsupportedReason.ExplicitAcceptEncodingHeader() },
         { UnsupportedReason.CacheConfigured() },

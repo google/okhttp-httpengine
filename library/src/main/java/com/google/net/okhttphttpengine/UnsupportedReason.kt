@@ -132,19 +132,6 @@ abstract class UnsupportedReason private constructor(private val name: String) {
   class CertificatePinning internal constructor() : UnsupportedReason("CertificatePinning")
 
   /**
-   * A non-default connect timeout is configured on the client or chain.
-   *
-   * Connect timeouts are not currently enforced by this [HttpEngine][android.net.http.HttpEngine]
-   * transport. OkHttp's default connect timeout is 10 seconds; any other value (including `0`,
-   * which disables the connect timeout) configured via
-   * [OkHttpClient.Builder.connectTimeout][okhttp3.OkHttpClient.Builder.connectTimeout] or
-   * [Interceptor.Chain.withConnectTimeout][okhttp3.Interceptor.Chain.withConnectTimeout] triggers
-   * this reason. Note that explicitly setting the connect timeout to 10 seconds cannot be
-   * distinguished from leaving it unset and does not trigger this reason.
-   */
-  class CustomConnectTimeout internal constructor() : UnsupportedReason("CustomConnectTimeout")
-
-  /**
    * Automatic retries on connection failure are disabled on the client or chain (via
    * [OkHttpClient.Builder.retryOnConnectionFailure][okhttp3.OkHttpClient.Builder.retryOnConnectionFailure]
    * or

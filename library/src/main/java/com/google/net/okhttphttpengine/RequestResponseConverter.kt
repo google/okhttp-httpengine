@@ -43,6 +43,7 @@ internal class RequestResponseConverter(private val httpEngine: HttpEngine) {
   @Throws(IOException::class)
   fun convert(
     okHttpRequest: Request,
+    connectTimeout: Duration,
     readTimeout: Duration,
     writeTimeout: Duration,
     call: Call,
@@ -94,6 +95,7 @@ internal class RequestResponseConverter(private val httpEngine: HttpEngine) {
     val (responseInfo, bodySource) =
       RequestRunner(
           urlRequest,
+          connectTimeout,
           readTimeout,
           writeTimeout,
           eventQueue,
@@ -254,12 +256,13 @@ internal class RequestResponseConverter(private val httpEngine: HttpEngine) {
     @Throws(IOException::class)
     fun execute(
       okHttpRequest: Request,
+      connectTimeout: Duration,
       readTimeout: Duration,
       writeTimeout: Duration,
       call: Call,
       callTimeout: CallTimeout,
     ): Response =
       RequestResponseConverter(globalHttpEngine)
-        .convert(okHttpRequest, readTimeout, writeTimeout, call, callTimeout)
+        .convert(okHttpRequest, connectTimeout, readTimeout, writeTimeout, call, callTimeout)
   }
 }

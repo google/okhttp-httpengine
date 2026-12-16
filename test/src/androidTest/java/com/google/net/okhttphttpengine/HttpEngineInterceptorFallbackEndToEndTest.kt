@@ -931,6 +931,78 @@ class HttpEngineInterceptorFallbackEndToEndTest {
   }
 
   @Test
+  fun testAutoFallback_connectTimeout_staysOnHttpEngine() {
+    val httpEngineAvailable = TestUtils.isHttpEngineAvailable()
+    server.enqueue(
+      MockResponse()
+        .setResponseCode(200)
+        .setBody("delayed headers ok")
+        .setHeadersDelay(500, MILLISECONDS)
+    )
+    server.enqueue(MockResponse().setResponseCode(200).setBody("zero-connect-timeout"))
+    server.enqueue(MockResponse().setResponseCode(200).setBody("chain-connect-timeout"))
+
+    val observedInitial = mutableListOf<Boolean>()
+    val observedReasons = mutableListOf<Set<UnsupportedReason>>()
+    val interceptor =
+      HttpEngineInterceptor.Builder()
+        .setOnIntercept { interception ->
+          observedInitial.add(interception.useHttpEngine)
+          observedReasons.add(interception.unsupportedReasons)
+        }
+        .build()
+
+    val customClient =
+      OkHttpClient.Builder()
+        .connectTimeout(150, MILLISECONDS)
+        .readTimeout(10, SECONDS)
+        .addInterceptor(interceptor)
+        .build()
+    customClient
+      .newCall(Request.Builder().url(server.url("/slow-headers-after-connect")).build())
+      .execute()
+      .use { response ->
+        assertThat(response.code).isEqualTo(200)
+        assertThat(response.body.string()).isEqualTo("delayed headers ok")
+      }
+
+    val zeroClient =
+      OkHttpClient.Builder().connectTimeout(0, MILLISECONDS).addInterceptor(interceptor).build()
+    zeroClient.newCall(Request.Builder().url(server.url("/zero-connect")).build()).execute().use {
+      response ->
+      assertThat(response.code).isEqualTo(200)
+      assertThat(response.body.string()).isEqualTo("zero-connect-timeout")
+    }
+
+    val chainOverrideClient =
+      OkHttpClient.Builder()
+        .addInterceptor { chain ->
+          chain.withConnectTimeout(250, MILLISECONDS).proceed(chain.request())
+        }
+        .addInterceptor(interceptor)
+        .build()
+    chainOverrideClient
+      .newCall(Request.Builder().url(server.url("/chain-connect")).build())
+      .execute()
+      .use { response ->
+        assertThat(response.code).isEqualTo(200)
+        assertThat(response.body.string()).isEqualTo("chain-connect-timeout")
+      }
+
+    assertThat(observedInitial)
+      .containsExactly(httpEngineAvailable, httpEngineAvailable, httpEngineAvailable)
+    val expectedClasses = expectedUnsupportedReasonClasses()
+    assertThat(observedReasons).hasSize(3)
+    for (reasons in observedReasons) {
+      assertThat(reasons.map { it.javaClass }).containsExactlyElementsIn(expectedClasses)
+    }
+    val expectedUserAgent = if (httpEngineAvailable) "Cronet/.*" else "okhttp/.*"
+    repeat(3) {
+      assertThat(server.takeRequest().getHeader("User-Agent")).containsMatch(expectedUserAgent)
+    }
+  }
+
+  @Test
   fun testOnIntercept_logToLogcat_executesNormallyForSupportedAndFallbackCalls() {
     val httpEngineAvailable = TestUtils.isHttpEngineAvailable()
     val expectedDefaultUserAgent = if (httpEngineAvailable) "Cronet/.*" else "okhttp/.*"
