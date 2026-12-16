@@ -55,13 +55,19 @@ internal sealed interface Event {
 
   data class RedirectReceived(override val info: UrlResponseInfo) : ResponseHeaders
 
-  data object ReadCompleted : Event
+  /** Non-error [UrlRequest.Callback] outcomes of a single [UrlRequest.read] call. */
+  sealed interface ReadResult : Event
 
-  data object Succeeded : Terminal
+  data object ReadCompleted : ReadResult
 
-  data class Failed(val exception: HttpException) : Terminal
+  data object Succeeded : Terminal, ReadResult
 
-  data object Canceled : Terminal
+  /** Terminal failure or cancellation events that abort the request with an `IOException`. */
+  sealed interface Aborted : Terminal
+
+  data class Failed(val exception: HttpException) : Aborted
+
+  data object Canceled : Aborted
 }
 
 /**

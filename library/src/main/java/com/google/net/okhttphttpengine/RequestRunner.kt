@@ -181,15 +181,7 @@ internal class RequestRunner(
       when (event) {
         is Event.Upload -> nextEvent = checkNotNull(requestBodyWriter).handleUploadEvent(event)
         is Event.ResponseHeaders -> return event
-        is Event.Failed -> {
-          val ioException = HttpExceptionMapper.toOkHttpIOException(event.exception)
-          callTimeout.checkNotExpired(ioException)
-          throw ioException
-        }
-        is Event.Canceled -> {
-          callTimeout.checkNotExpired()
-          throw IOException("The request was canceled!")
-        }
+        is Event.Aborted -> throwOnAborted(event, callTimeout)
         else -> error("Unexpected event before response headers: $event")
       }
     }
@@ -233,28 +225,25 @@ internal class RequestRunner(
       throw InterruptedIOException("interrupted")
     }
     callTimeout.checkNotExpired()
-    urlRequest.read(ByteBuffer.allocateDirect(1))
-    while (true) {
-      when (val event = eventQueue.pollAndThrowOnTimeout(readTimeout, callTimeout)) {
-        is Event.Succeeded -> {
-          requestBodyWriter?.onTerminalEvent()
-          return EmptyBodySource(readTimeout)
-        }
-        is Event.Failed -> {
-          val ioException = HttpExceptionMapper.toOkHttpIOException(event.exception)
-          callTimeout.checkNotExpired(ioException)
-          throw ioException
-        }
-        is Event.Canceled -> {
-          callTimeout.checkNotExpired()
-          throw IOException("The request was canceled!")
-        }
-        is Event.ReadCompleted ->
-          throw ProtocolException(
-            "Expected empty response body (HTTP ${info.httpStatusCode}) but received data"
-          )
-        else -> error("Unexpected event while completing empty response: $event")
+    val readTimeout = this.readTimeout.toOkioTimeout()
+    when (
+      readNextChunk(
+        urlRequest,
+        ByteBuffer.allocateDirect(1),
+        eventQueue,
+        readTimeout,
+        clock,
+        callTimeout,
+      )
+    ) {
+      Event.Succeeded -> {
+        requestBodyWriter?.onTerminalEvent()
+        return EmptyBodySource(readTimeout)
       }
+      Event.ReadCompleted ->
+        throw ProtocolException(
+          "Expected empty response body (HTTP ${info.httpStatusCode}) but received data"
+        )
     }
   }
 
@@ -374,12 +363,15 @@ internal class RequestRunner(
         // network yet. Or it will be 0 if the buffer was emptied in one read, so we need to read
         // from the network.
         if (localBuffer.position() == 0) {
-          if (fillBuffer(localBuffer)) {
-            localBuffer.flip() // Flip the buffer so that it can be used for writing downstream.
-            check(localBuffer.hasRemaining()) { "Buffer should have remaining bytes after flip" }
-          } else {
-            terminate(State.Exhausted)
-            return -1 // End of stream
+          when (fillBuffer(localBuffer)) {
+            Event.ReadCompleted -> {
+              localBuffer.flip() // Flip the buffer so that it can be used for writing downstream.
+              check(localBuffer.hasRemaining()) { "Buffer should have remaining bytes after flip" }
+            }
+            Event.Succeeded -> {
+              terminate(State.Exhausted)
+              return -1 // End of stream
+            }
           }
         }
 
@@ -413,39 +405,14 @@ internal class RequestRunner(
      *
      * This method blocks until the read is completed or a timeout occurs.
      *
-     * @return `true` if `UrlRequest.read()` was followed by
-     *   `UrlRequest.Callback.onReadCompleted()`, or `false` on normal EOF (`onSucceeded()`). Throws
-     *   on failure, cancellation, interrupt, or timeout.
+     * @return [Event.ReadCompleted] if `UrlRequest.read()` was followed by
+     *   `UrlRequest.Callback.onReadCompleted()`, or [Event.Succeeded] on normal EOF
+     *   (`onSucceeded()`). Throws on failure, cancellation, interrupt, or timeout.
      */
-    private fun fillBuffer(localBuffer: ByteBuffer): Boolean {
+    private fun fillBuffer(localBuffer: ByteBuffer): Event.ReadResult {
       check(localBuffer.position() == 0) { "Buffer position is not 0" }
       check(localBuffer.limit() == localBuffer.capacity()) { "Buffer limit is not capacity" }
-
-      urlRequest.read(localBuffer)
-
-      while (true) {
-        val event = eventQueue.pollAndThrowOnTimeout(readTimeout, clock, callTimeout)
-        when (event) {
-          is Event.Failed -> {
-            val ioException = HttpExceptionMapper.toOkHttpIOException(event.exception)
-            // callTimeoutWatcher cancels urlRequest asynchronously on Call.timeout() expiry,
-            // which may race with a terminal failure and wake pollAndThrowOnTimeout() instead of
-            // letting it time out. Surface that as a call timeout, matching RealCall.
-            callTimeout.checkNotExpired(ioException)
-            throw ioException
-          }
-          is Event.Succeeded -> return false
-          is Event.Canceled -> {
-            // callTimeoutWatcher cancels urlRequest asynchronously on Call.timeout() expiry,
-            // which enqueues Event.Canceled and wakes pollAndThrowOnTimeout() with a non-null
-            // event instead of letting it time out. Surface that as a call timeout.
-            callTimeout.checkNotExpired()
-            throw IOException("The request was canceled!")
-          }
-          is Event.ReadCompleted -> return true
-          else -> error("Unexpected event while reading body: $event")
-        }
-      }
+      return readNextChunk(urlRequest, localBuffer, eventQueue, readTimeout, clock, callTimeout)
     }
 
     override fun timeout(): Timeout = readTimeout
@@ -467,8 +434,7 @@ internal class RequestRunner(
     }
   }
 
-  private class EmptyBodySource(readTimeout: Duration) : Source {
-    private val readTimeout: Timeout = readTimeout.toOkioTimeout()
+  private class EmptyBodySource(private val readTimeout: Timeout) : Source {
     private var closed = false
 
     override fun read(sink: Buffer, byteCount: Long): Long {
@@ -500,6 +466,53 @@ internal class RequestRunner(
      */
     // If you change this value, make sure to reflect the change in ReadIntegrityTest.
     private const val HTTP_ENGINE_BYTE_BUFFER_CAPACITY = 32 * 1024
+
+    /**
+     * Translates a terminal failure or cancellation [event] into an [IOException], surfacing an
+     * elapsed [callTimeout] as `InterruptedIOException("timeout")` (matching OkHttp's `RealCall`).
+     */
+    @Throws(IOException::class)
+    private fun throwOnAborted(event: Event.Aborted, callTimeout: CallTimeout): Nothing =
+      when (event) {
+        is Event.Failed -> {
+          val ioException = HttpExceptionMapper.toOkHttpIOException(event.exception)
+          // callTimeoutWatcher cancels urlRequest asynchronously on Call.timeout() expiry, which
+          // may race with a terminal failure and wake polling instead of letting it time out.
+          // Surface that as a call timeout, matching RealCall.
+          callTimeout.checkNotExpired(ioException)
+          throw ioException
+        }
+        Event.Canceled -> {
+          // callTimeoutWatcher cancels urlRequest asynchronously on Call.timeout() expiry, which
+          // enqueues Event.Canceled and wakes polling with a non-null event instead of letting it
+          // time out. Surface that as a call timeout.
+          callTimeout.checkNotExpired()
+          throw IOException("The request was canceled!")
+        }
+      }
+
+    /**
+     * Issues [UrlRequestHandle.read] into [buffer] and waits for the matching callback event.
+     *
+     * @return [Event.ReadCompleted] if `onReadCompleted()` arrived, or [Event.Succeeded] on normal
+     *   EOF (`onSucceeded()`). Throws on failure, cancellation, interrupt, or timeout.
+     */
+    @Throws(IOException::class)
+    private fun readNextChunk(
+      urlRequest: UrlRequestHandle,
+      buffer: ByteBuffer,
+      eventQueue: CallbackEventQueue,
+      readTimeout: Timeout,
+      clock: MonotonicClock,
+      callTimeout: CallTimeout,
+    ): Event.ReadResult {
+      urlRequest.read(buffer)
+      return when (val event = eventQueue.pollAndThrowOnTimeout(readTimeout, clock, callTimeout)) {
+        is Event.ReadResult -> event
+        is Event.Aborted -> throwOnAborted(event, callTimeout)
+        else -> error("Unexpected event while reading response: $event")
+      }
+    }
 
     private fun cancelAndDrain(
       urlRequest: UrlRequestHandle,
