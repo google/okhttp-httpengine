@@ -17,36 +17,68 @@
 package com.google.net.okhttphttpengine
 
 import android.content.Context
+import android.util.Log
+import androidx.annotation.VisibleForTesting
+import java.util.concurrent.atomic.AtomicReference
 
 /** Global configuration for the HttpEngine transport for OkHttp. */
 object Config {
-  @Volatile private var applicationContext: Context? = null
+  private const val TAG = "HttpEngineTransportForOkHttp"
+
+  private val applicationContext = AtomicReference<Context?>(null)
 
   /**
-   * Sets the application [Context] used by the library.
+   * Sets the [Context] used by the library.
    *
-   * This must be called exactly once before making any requests through [HttpEngineInterceptor].
+   * This must be called before making any requests through [HttpEngineInterceptor]. Any [Context]
+   * may be passed — it does not need to be an application context: the library extracts and stores
+   * the application context via [Context.getApplicationContext] (falling back to [context] itself
+   * if [Context.getApplicationContext] returns `null`), so passing a short-lived context such as an
+   * [Activity][android.app.Activity] will not leak it.
    *
-   * @throws IllegalStateException if a context has already been set.
+   * This method is thread-safe: if a context has already been set, subsequent or concurrent losing
+   * calls are no-ops that preserve the first application context (a warning is logged if the call
+   * resolves to a different application context).
    */
   @JvmStatic
-  fun setContext(applicationContext: Context) {
-    check(this.applicationContext == null) {
-      "Context has already been set. Config.setContext() must be called only once."
+  fun setContext(context: Context) {
+    setContext(
+      context = context,
+      logWarn = { tag, message, throwable -> Log.w(tag, message, throwable) },
+    )
+  }
+
+  @JvmSynthetic
+  @VisibleForTesting
+  internal fun setContext(
+    context: Context,
+    logWarn: (tag: String, message: String, throwable: Throwable) -> Unit,
+  ) {
+    val resolvedContext = context.applicationContext ?: context
+    if (this.applicationContext.compareAndSet(null, resolvedContext)) {
+      return
     }
-    this.applicationContext = applicationContext.applicationContext ?: applicationContext
+    val existingContext = this.applicationContext.get()
+    if (existingContext != null && existingContext !== resolvedContext) {
+      // Log a warning instead of throwing because test frameworks like Robolectric reuse the same
+      // sandbox ClassLoader across @Test methods (so this static field persists) while creating a
+      // new Application instance for every test.
+      logWarn(
+        TAG,
+        "Config.setContext() resolved to a different application Context than the one already" +
+          " set; ignoring the new application Context.",
+        Exception(),
+      )
+    }
   }
 
   @JvmSynthetic
   internal fun getContext(): Context =
-    checkNotNull(applicationContext) {
+    checkNotNull(applicationContext.get()) {
       "Context has not been set. Call Config.setContext() before making requests."
     }
 
   @JvmSynthetic
-  internal fun replaceContextForTesting(applicationContext: Context?): Context? {
-    val previous = this.applicationContext
-    this.applicationContext = applicationContext
-    return previous
-  }
+  internal fun replaceContextForTesting(applicationContext: Context?): Context? =
+    this.applicationContext.getAndSet(applicationContext)
 }

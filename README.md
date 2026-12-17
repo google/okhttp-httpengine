@@ -34,15 +34,15 @@ To use this library, add the HttpEngine interceptor to your `OkHttpClient`.
 > interceptors will be skipped.
 
 ```kotlin
-Config.setContext(applicationContext)
+Config.setContext(context)
 
 val client = OkHttpClient.Builder()
     .addInterceptor(HttpEngineInterceptor())
     .build()
 ```
 
-You must call `Config.setContext(applicationContext)` once before making
-requests.
+You must call `Config.setContext(context)` before making requests (calling it
+multiple times is safe; subsequent calls are no-ops).
 
 If `HttpEngine` is not available on the device (for example, on Android versions
 prior to Android 14 / API level 34 without Android 12 / S extension version 7),
@@ -108,8 +108,8 @@ is not currently exposed.
 Instead, the library is configured through your `OkHttpClient` options
 (currently call, connect, read, and write timeouts, `followRedirects`,
 `followSslRedirects`, `cookieJar`, and `authenticator`) and
-`HttpEngineInterceptor.Builder`. Call `Config.setContext(applicationContext)`
-once before making requests.
+`HttpEngineInterceptor.Builder`. Call `Config.setContext(context)` before making
+requests (subsequent calls are no-ops).
 
 To observe why a call falls back or override whether `HttpEngine` is used on a
 per-call basis, pass a callback to

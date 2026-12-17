@@ -22,6 +22,10 @@ import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.google.common.truth.Truth.assertThat
 import java.lang.reflect.Modifier
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CyclicBarrier
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import org.junit.After
 import org.junit.Assert.assertThrows
 import org.junit.Before
@@ -30,6 +34,8 @@ import org.junit.runner.RunWith
 
 @RunWith(AndroidJUnit4::class)
 class ConfigTest {
+  private data class LoggedWarning(val tag: String, val message: String, val throwable: Throwable)
+
   private var savedContext: Context? = null
 
   @Before
@@ -89,22 +95,134 @@ class ConfigTest {
   }
 
   @Test
-  fun testConfig_setContextTwice_throwsIllegalStateExceptionAndPreservesFirstContext() {
-    val firstContext =
-      object : ContextWrapper(null) {
-        override fun getApplicationContext(): Context? = null
+  fun testConfig_setContextTwice_withSameContext_isNoOpWithoutWarning() {
+    val appContext: Context = ApplicationProvider.getApplicationContext()
+    val warnings = mutableListOf<LoggedWarning>()
+
+    setContextCapturingWarnings(appContext, warnings)
+    setContextCapturingWarnings(appContext, warnings)
+
+    assertThat(Config.getContext()).isSameInstanceAs(appContext)
+    assertThat(warnings).isEmpty()
+  }
+
+  @Test
+  fun testConfig_setContextTwice_withDifferentWrappersForSameAppContext_isNoOpWithoutWarning() {
+    val appContext: Context = ApplicationProvider.getApplicationContext()
+    val firstWrapper =
+      object : ContextWrapper(appContext) {
+        override fun getApplicationContext(): Context = appContext
       }
-    val secondContext =
-      object : ContextWrapper(null) {
-        override fun getApplicationContext(): Context? = null
+    val secondWrapper =
+      object : ContextWrapper(appContext) {
+        override fun getApplicationContext(): Context = appContext
       }
+    val warnings = mutableListOf<LoggedWarning>()
+
+    setContextCapturingWarnings(firstWrapper, warnings)
+    setContextCapturingWarnings(secondWrapper, warnings)
+
+    assertThat(Config.getContext()).isSameInstanceAs(appContext)
+    assertThat(warnings).isEmpty()
+  }
+
+  @Test
+  fun testConfig_setContextTwice_withDifferentContext_preservesFirstContextAndLogsWarning() {
+    val firstContext = createContextWithNullAppContext()
+    val secondContext = createContextWithNullAppContext()
+    val warnings = mutableListOf<LoggedWarning>()
+
+    setContextCapturingWarnings(firstContext, warnings)
+    setContextCapturingWarnings(secondContext, warnings)
+
+    assertThat(Config.getContext()).isSameInstanceAs(firstContext)
+    assertThat(warnings).hasSize(1)
+    val warning = warnings.single()
+    assertThat(warning.tag).isEqualTo("HttpEngineTransportForOkHttp")
+    assertThat(warning.message)
+      .isEqualTo(
+        "Config.setContext() resolved to a different application Context than the one already" +
+          " set; ignoring the new application Context."
+      )
+    assertThat(warning.throwable).isInstanceOf(Exception::class.java)
+    assertThat(warning.throwable.stackTrace.map { it.methodName })
+      .contains(
+        "testConfig_setContextTwice_withDifferentContext_preservesFirstContextAndLogsWarning"
+      )
+  }
+
+  @Test
+  fun testConfig_setContextTwice_publicMethodWithDifferentContext_isNoOpAndPreservesFirstContext() {
+    val firstContext = createContextWithNullAppContext()
+    val secondContext = createContextWithNullAppContext()
 
     Config.setContext(firstContext)
-    val thrown =
-      assertThrows(IllegalStateException::class.java) { Config.setContext(secondContext) }
+    Config.setContext(secondContext)
 
-    assertThat(thrown).hasMessageThat().contains("Context has already been set")
     assertThat(Config.getContext()).isSameInstanceAs(firstContext)
+  }
+
+  @Test
+  fun testConfig_setContextConcurrently_withDistinctContexts_preservesSingleWinnerAndLogsWarnings() {
+    val threadCount = 8
+    val iterations = 50
+    val executor = Executors.newFixedThreadPool(threadCount)
+    try {
+      repeat(iterations) {
+        val unused = Config.replaceContextForTesting(null)
+        val startBarrier = CyclicBarrier(threadCount)
+        val contexts = List(threadCount) { createContextWithNullAppContext() }
+        val warnings = CopyOnWriteArrayList<LoggedWarning>()
+
+        val futures = contexts.map { context ->
+          executor.submit {
+            startBarrier.await(10, TimeUnit.SECONDS)
+            setContextCapturingWarnings(context, warnings)
+          }
+        }
+
+        for (future in futures) {
+          future.get(10, TimeUnit.SECONDS)
+        }
+
+        assertThat(contexts).contains(Config.getContext())
+        assertThat(warnings).hasSize(threadCount - 1)
+      }
+    } finally {
+      executor.shutdownNow()
+    }
+  }
+
+  @Test
+  fun testConfig_setContextConcurrently_withSameContext_setsContextWithoutWarnings() {
+    val threadCount = 8
+    val iterations = 50
+    val executor = Executors.newFixedThreadPool(threadCount)
+    try {
+      repeat(iterations) {
+        val unused = Config.replaceContextForTesting(null)
+        val startBarrier = CyclicBarrier(threadCount)
+        val sharedContext = createContextWithNullAppContext()
+        val warnings = CopyOnWriteArrayList<LoggedWarning>()
+
+        val futures =
+          List(threadCount) {
+            executor.submit {
+              startBarrier.await(10, TimeUnit.SECONDS)
+              setContextCapturingWarnings(sharedContext, warnings)
+            }
+          }
+
+        for (future in futures) {
+          future.get(10, TimeUnit.SECONDS)
+        }
+
+        assertThat(Config.getContext()).isSameInstanceAs(sharedContext)
+        assertThat(warnings).isEmpty()
+      }
+    } finally {
+      executor.shutdownNow()
+    }
   }
 
   @Test
@@ -112,4 +230,16 @@ class ConfigTest {
     assertThat(HttpEngineInterceptor()).isNotNull()
     assertThat(HttpEngineInterceptor.Builder().build()).isNotNull()
   }
+
+  private fun setContextCapturingWarnings(context: Context, warnings: MutableList<LoggedWarning>) {
+    Config.setContext(
+      context = context,
+      logWarn = { tag, message, throwable -> warnings.add(LoggedWarning(tag, message, throwable)) },
+    )
+  }
+
+  private fun createContextWithNullAppContext(): Context =
+    object : ContextWrapper(null) {
+      override fun getApplicationContext(): Context? = null
+    }
 }
