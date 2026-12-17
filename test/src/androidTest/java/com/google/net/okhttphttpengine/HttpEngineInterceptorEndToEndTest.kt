@@ -16,8 +16,10 @@
 
 package com.google.net.okhttphttpengine
 
+import android.net.TrafficStats
 import android.net.http.NetworkException
 import android.os.Build
+import android.os.Process
 import androidx.annotation.RequiresExtension
 import androidx.test.platform.app.InstrumentationRegistry
 import com.google.common.truth.Truth.assertThat
@@ -81,6 +83,7 @@ import okhttp3.tls.HeldCertificate
 import okio.Buffer
 import okio.BufferedSink
 import org.junit.Assert.assertThrows
+import org.junit.Assume.assumeTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -95,6 +98,243 @@ class HttpEngineInterceptorEndToEndTest(private val transportMode: TransportMode
   @get:Rule val server = MockWebServer()
 
   private val underTest: HttpEngineInterceptor = transportMode.createInterceptor()
+
+  @Test
+  fun testTrafficStatsTag_syncExecute_succeedsAcrossTagChangesAndPreservesThreadTag() {
+    server.enqueue(MockResponse().setBody("first"))
+    server.enqueue(MockResponse().setBody("second"))
+    server.enqueue(MockResponse().setBody("zero"))
+    server.enqueue(MockResponse().setBody("untagged"))
+    val client = OkHttpClient.Builder().addInterceptor(underTest).build()
+    val previousTag = TrafficStats.getThreadStatsTag()
+    try {
+      TrafficStats.setThreadStatsTag(0x12345678)
+      client.newCall(Request.Builder().url(server.url("/first")).build()).execute().use { response
+        ->
+        assertThat(response.code).isEqualTo(200)
+        assertThat(response.body.string()).isEqualTo("first")
+      }
+      assertThat(TrafficStats.getThreadStatsTag()).isEqualTo(0x12345678)
+
+      // Exercise changing tags across sequential requests to the same host.
+      TrafficStats.setThreadStatsTag(0x87654321.toInt())
+      client.newCall(Request.Builder().url(server.url("/second")).build()).execute().use { response
+        ->
+        assertThat(response.code).isEqualTo(200)
+        assertThat(response.body.string()).isEqualTo("second")
+      }
+      assertThat(TrafficStats.getThreadStatsTag()).isEqualTo(0x87654321.toInt())
+
+      // Explicit tag 0 is distinct from TrafficStats.UNSUPPORTED (-1).
+      TrafficStats.setThreadStatsTag(0)
+      client.newCall(Request.Builder().url(server.url("/zero")).build()).execute().use { response ->
+        assertThat(response.code).isEqualTo(200)
+        assertThat(response.body.string()).isEqualTo("zero")
+      }
+      assertThat(TrafficStats.getThreadStatsTag()).isEqualTo(0)
+
+      TrafficStats.clearThreadStatsTag()
+      client.newCall(Request.Builder().url(server.url("/untagged")).build()).execute().use {
+        response ->
+        assertThat(response.code).isEqualTo(200)
+        assertThat(response.body.string()).isEqualTo("untagged")
+      }
+      assertThat(TrafficStats.getThreadStatsTag()).isEqualTo(TrafficStats.UNSUPPORTED)
+    } finally {
+      TrafficStats.setThreadStatsTag(previousTag)
+    }
+  }
+
+  @Test
+  fun testTrafficStatsTag_asyncEnqueueWithUpstreamTaggingInterceptor_succeeds() {
+    server.enqueue(MockResponse().setBody("async-tagged"))
+    val observedTagInUpstream = AtomicInteger(TrafficStats.UNSUPPORTED)
+    val client =
+      OkHttpClient.Builder()
+        .addInterceptor { chain ->
+          val previousTag = TrafficStats.getThreadStatsTag()
+          try {
+            TrafficStats.setThreadStatsTag(0x12345678)
+            observedTagInUpstream.set(TrafficStats.getThreadStatsTag())
+            chain.proceed(chain.request())
+          } finally {
+            TrafficStats.setThreadStatsTag(previousTag)
+          }
+        }
+        .addInterceptor(underTest)
+        .build()
+
+    val bodyRef = AtomicReference<String>()
+    val failureRef = AtomicReference<IOException>()
+    val done = CountDownLatch(1)
+    client
+      .newCall(Request.Builder().url(server.url("/async")).build())
+      .enqueue(
+        object : Callback {
+          override fun onFailure(call: Call, e: IOException) {
+            failureRef.set(e)
+            done.countDown()
+          }
+
+          override fun onResponse(call: Call, response: Response) {
+            try {
+              response.use { bodyRef.set(it.body.string()) }
+            } catch (e: IOException) {
+              failureRef.set(e)
+            } finally {
+              done.countDown()
+            }
+          }
+        }
+      )
+
+    assertThat(done.await(10, SECONDS)).isTrue()
+    assertThat(failureRef.get()).isNull()
+    assertThat(bodyRef.get()).isEqualTo("async-tagged")
+    assertThat(observedTagInUpstream.get()).isEqualTo(0x12345678)
+  }
+
+  @Test
+  fun testTrafficStatsTag_redirectFollowUp_succeedsAndPreservesThreadTag() {
+    server.enqueue(MockResponse().setResponseCode(302).addHeader("Location", "/final"))
+    server.enqueue(MockResponse().setBody("redirected"))
+    val client = OkHttpClient.Builder().addInterceptor(underTest).build()
+    val previousTag = TrafficStats.getThreadStatsTag()
+    try {
+      TrafficStats.setThreadStatsTag(0x12345678)
+      client.newCall(Request.Builder().url(server.url("/start")).build()).execute().use { response
+        ->
+        assertThat(response.code).isEqualTo(200)
+        assertThat(response.body.string()).isEqualTo("redirected")
+      }
+      assertThat(TrafficStats.getThreadStatsTag()).isEqualTo(0x12345678)
+    } finally {
+      TrafficStats.setThreadStatsTag(previousTag)
+    }
+  }
+
+  @Test
+  fun testTrafficStatsUid_selfUid_succeedsAndPreservesThreadUid() {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) {
+      assumeTrue("TrafficStats.setThreadStatsUid requires API 28+", false)
+      return
+    }
+    server.enqueue(MockResponse().setBody("uid-tagged"))
+    val client = OkHttpClient.Builder().addInterceptor(underTest).build()
+    val previousTag = TrafficStats.getThreadStatsTag()
+    val previousUid = TrafficStats.getThreadStatsUid()
+    try {
+      TrafficStats.setThreadStatsTag(0x12345678)
+      TrafficStats.setThreadStatsUid(Process.myUid())
+      client.newCall(Request.Builder().url(server.url("/uid")).build()).execute().use { response ->
+        assertThat(response.code).isEqualTo(200)
+        assertThat(response.body.string()).isEqualTo("uid-tagged")
+      }
+      assertThat(TrafficStats.getThreadStatsTag()).isEqualTo(0x12345678)
+      assertThat(TrafficStats.getThreadStatsUid()).isEqualTo(Process.myUid())
+    } finally {
+      TrafficStats.setThreadStatsUid(previousUid)
+      TrafficStats.setThreadStatsTag(previousTag)
+    }
+  }
+
+  @Test
+  @RequiresHttpEngine(
+    "Verifies HttpEngine UrlRequest.Builder.setTrafficStatsTag() HTTP/2 connection isolation"
+  )
+  fun testTrafficStatsTag_http2ConcurrentRequests_isolatedAcrossTagsAndSharedWithinTag() {
+    enableProtocol(Protocol.HTTP_2)
+
+    val tagA = 0x12345678
+    val tagB = 0x87654321.toInt()
+    val holdArrived = CountDownLatch(1)
+    val releaseHold = CountDownLatch(1)
+    val holdSeq = AtomicInteger(-1)
+    val sameTagSeq = AtomicInteger(-1)
+    val otherTagSeq = AtomicInteger(-1)
+    server.dispatcher =
+      object : Dispatcher() {
+        override fun dispatch(request: RecordedRequest): MockResponse =
+          when (request.path) {
+            "/hold" -> {
+              holdSeq.set(request.sequenceNumber)
+              holdArrived.countDown()
+              check(releaseHold.await(10, SECONDS)) { "Timed out waiting to release /hold" }
+              MockResponse().setBody("held")
+            }
+            "/same-tag" -> {
+              sameTagSeq.set(request.sequenceNumber)
+              MockResponse().setBody("same-tag")
+            }
+            "/other-tag" -> {
+              otherTagSeq.set(request.sequenceNumber)
+              MockResponse().setBody("other-tag")
+            }
+            else -> MockResponse().setResponseCode(404)
+          }
+      }
+
+    val client = OkHttpClient.Builder().addInterceptor(underTest).build()
+    val holdProtocol = AtomicReference<Protocol?>()
+    val holdBody = AtomicReference<String?>()
+    val holdError = AtomicReference<Throwable?>()
+    val holdThread =
+      Thread(
+        {
+          val previousThreadTag = TrafficStats.getThreadStatsTag()
+          try {
+            TrafficStats.setThreadStatsTag(tagA)
+            client.newCall(Request.Builder().url(server.url("/hold")).build()).execute().use {
+              response ->
+              holdProtocol.set(response.protocol)
+              holdBody.set(response.body.string())
+            }
+          } catch (t: Throwable) {
+            holdError.set(t)
+          } finally {
+            TrafficStats.setThreadStatsTag(previousThreadTag)
+          }
+        },
+        "TrafficStatsHoldThread",
+      )
+
+    val previousMainTag = TrafficStats.getThreadStatsTag()
+    holdThread.start()
+    try {
+      assertThat(holdArrived.await(10, SECONDS)).isTrue()
+
+      // Same TrafficStats tag multiplexes onto the active HTTP/2 connection (sequenceNumber == 1).
+      TrafficStats.setThreadStatsTag(tagA)
+      client.newCall(Request.Builder().url(server.url("/same-tag")).build()).execute().use {
+        response ->
+        assertThat(response.protocol).isEqualTo(Protocol.HTTP_2)
+        assertThat(response.code).isEqualTo(200)
+        assertThat(response.body.string()).isEqualTo("same-tag")
+      }
+
+      // Different TrafficStats tag cannot share the active tagA HTTP/2 connection and must open a
+      // separate connection (sequenceNumber == 0).
+      TrafficStats.setThreadStatsTag(tagB)
+      client.newCall(Request.Builder().url(server.url("/other-tag")).build()).execute().use {
+        response ->
+        assertThat(response.protocol).isEqualTo(Protocol.HTTP_2)
+        assertThat(response.code).isEqualTo(200)
+        assertThat(response.body.string()).isEqualTo("other-tag")
+      }
+    } finally {
+      TrafficStats.setThreadStatsTag(previousMainTag)
+      releaseHold.countDown()
+      holdThread.join(SECONDS.toMillis(10))
+    }
+
+    assertThat(holdThread.isAlive).isFalse()
+    assertThat(holdError.get()).isNull()
+    assertThat(holdProtocol.get()).isEqualTo(Protocol.HTTP_2)
+    assertThat(holdBody.get()).isEqualTo("held")
+    assertThat(holdSeq.get()).isEqualTo(0)
+    assertThat(sameTagSeq.get()).isEqualTo(1)
+    assertThat(otherTagSeq.get()).isEqualTo(0)
+  }
 
   @Test
   fun testEndToEnd_post() {

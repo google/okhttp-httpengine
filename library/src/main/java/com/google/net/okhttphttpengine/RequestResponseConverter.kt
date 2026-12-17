@@ -16,7 +16,9 @@
 
 package com.google.net.okhttphttpengine
 
+import android.net.TrafficStats
 import android.net.http.HttpEngine
+import android.net.http.UploadDataProvider
 import android.net.http.UrlRequest
 import android.os.Build
 import android.util.Log
@@ -31,6 +33,64 @@ import okhttp3.Headers
 import okhttp3.Request
 import okhttp3.RequestBody
 import okhttp3.Response
+
+/**
+ * Minimal handle over HttpEngine's [UrlRequest.Builder] configuration operations needed by
+ * [RequestResponseConverter], enabling deterministic unit testing without mocking platform
+ * [UrlRequest.Builder] instances.
+ */
+@RequiresExtension(extension = Build.VERSION_CODES.S, version = 7)
+internal interface UrlRequestBuilderHandle {
+  fun setHttpMethod(httpMethod: String)
+
+  fun addHeader(header: String, value: String)
+
+  fun setUploadDataProvider(uploadDataProvider: UploadDataProvider, executor: Executor)
+
+  fun setTrafficStatsTag(tag: Int)
+
+  fun setTrafficStatsUid(uid: Int)
+}
+
+@RequiresExtension(extension = Build.VERSION_CODES.S, version = 7)
+private class PlatformUrlRequestBuilderHandle(private val delegate: UrlRequest.Builder) :
+  UrlRequestBuilderHandle {
+  override fun setHttpMethod(httpMethod: String) {
+    val unused = delegate.setHttpMethod(httpMethod)
+  }
+
+  override fun addHeader(header: String, value: String) {
+    val unused = delegate.addHeader(header, value)
+  }
+
+  override fun setUploadDataProvider(uploadDataProvider: UploadDataProvider, executor: Executor) {
+    val unused = delegate.setUploadDataProvider(uploadDataProvider, executor)
+  }
+
+  override fun setTrafficStatsTag(tag: Int) {
+    val unused = delegate.setTrafficStatsTag(tag)
+  }
+
+  override fun setTrafficStatsUid(uid: Int) {
+    val unused = delegate.setTrafficStatsUid(uid)
+  }
+}
+
+/**
+ * Reads [TrafficStats.getThreadStatsUid] with a runtime API 28 check to satisfy Android Lint's
+ * `NewApi` check.
+ *
+ * Although [RequestResponseConverter] is only reachable on devices with S extension 7+ (API 31+),
+ * `NewApi` does not infer `SDK_INT >= 31` from `@RequiresExtension(S, 7)`. Keeping this helper
+ * outside the `@RequiresExtension`-annotated class also avoids Android Lint's `ObsoleteSdkInt`
+ * false positive on `SDK_INT >= P` checks nested inside `@RequiresExtension`.
+ */
+private fun defaultThreadStatsUid(): Int =
+  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+    TrafficStats.getThreadStatsUid()
+  } else {
+    error("HttpEngine requires API 31+, got API ${Build.VERSION.SDK_INT}")
+  }
 
 /** Converts OkHttp requests to HttpEngine requests and executes them. */
 @RequiresExtension(extension = Build.VERSION_CODES.S, version = 7)
@@ -63,7 +123,14 @@ internal class RequestResponseConverter(private val httpEngine: HttpEngine) {
         .newUrlRequestBuilder(okHttpRequest.url.toString(), DIRECT_EXECUTOR, eventQueue)
         .setDirectExecutorAllowed(true)
 
-    val upload = configureRequest(builder, okHttpRequest, writeTimeout, eventQueue, callTimeout)
+    val upload =
+      configureRequest(
+        PlatformUrlRequestBuilderHandle(builder),
+        okHttpRequest,
+        writeTimeout,
+        eventQueue,
+        callTimeout,
+      )
 
     val urlRequest = builder.build()
     // Avoid starting a UrlRequest if the call timed out during request setup (e.g. body sizing).
@@ -127,7 +194,7 @@ internal class RequestResponseConverter(private val httpEngine: HttpEngine) {
     }
   }
 
-  private sealed interface ConfiguredUpload {
+  internal sealed interface ConfiguredUpload {
     data object None : ConfiguredUpload
 
     class ZeroLength(val body: RequestBody) : ConfiguredUpload
@@ -147,19 +214,23 @@ internal class RequestResponseConverter(private val httpEngine: HttpEngine) {
     private const val TAG = "HttpEngineTransportForOkHttp"
 
     /**
-     * Configures [builder] from [okHttpRequest] (HTTP method, sanitized request headers, and upload
-     * data provider when a non-empty request body is present) and returns the [ConfiguredUpload]
-     * describing how any request body should be driven.
+     * Configures [builder] from [okHttpRequest] (HTTP method, active thread [TrafficStats] tag and
+     * UID, sanitized request headers, and upload data provider when a non-empty request body is
+     * present) and returns the [ConfiguredUpload] describing how any request body should be driven.
      */
+    @VisibleForTesting
     @Throws(IOException::class)
-    private fun configureRequest(
-      builder: UrlRequest.Builder,
+    internal fun configureRequest(
+      builder: UrlRequestBuilderHandle,
       okHttpRequest: Request,
       writeTimeout: Duration,
       eventQueue: CallbackEventQueue,
       callTimeout: CallTimeout,
+      getThreadStatsTag: () -> Int = TrafficStats::getThreadStatsTag,
+      getThreadStatsUid: () -> Int = ::defaultThreadStatsUid,
     ): ConfiguredUpload {
       builder.setHttpMethod(okHttpRequest.method)
+      applyTrafficStats(builder, getThreadStatsTag, getThreadStatsUid)
 
       val body = okHttpRequest.body
       if (body == null) {
@@ -186,7 +257,32 @@ internal class RequestResponseConverter(private val httpEngine: HttpEngine) {
       )
     }
 
-    private fun addHeaders(builder: UrlRequest.Builder, headers: Headers) {
+    /**
+     * Forwards the calling thread's active [TrafficStats] tag and UID to [builder] when set (i.e.
+     * not [TrafficStats.UNSUPPORTED]), emulating standard OkHttp's inheritance of thread-local
+     * socket tags.
+     *
+     * Leaving [builder] unset when the thread-local value is [TrafficStats.UNSUPPORTED] (`-1`, the
+     * default and the sentinel written by [TrafficStats.clearThreadStatsTag] /
+     * [TrafficStats.clearThreadStatsUid]) preserves `HttpEngine`'s default untagged socket state
+     * and avoids unnecessary socket-tagging overhead.
+     */
+    private fun applyTrafficStats(
+      builder: UrlRequestBuilderHandle,
+      getThreadStatsTag: () -> Int,
+      getThreadStatsUid: () -> Int,
+    ) {
+      val tag = getThreadStatsTag()
+      if (tag != TrafficStats.UNSUPPORTED) {
+        builder.setTrafficStatsTag(tag)
+      }
+      val uid = getThreadStatsUid()
+      if (uid != TrafficStats.UNSUPPORTED) {
+        builder.setTrafficStatsUid(uid)
+      }
+    }
+
+    private fun addHeaders(builder: UrlRequestBuilderHandle, headers: Headers) {
       for (i in 0 until headers.size) {
         builder.addHeader(headers.name(i), headers.value(i))
       }

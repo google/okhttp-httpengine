@@ -16,8 +16,12 @@
 
 package com.google.net.okhttphttpengine
 
+import android.net.TrafficStats
+import android.net.http.UploadDataProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.google.common.truth.Truth.assertThat
+import java.util.concurrent.Executor
+import kotlin.time.Duration.Companion.seconds
 import okhttp3.Headers
 import okhttp3.MediaType
 import okhttp3.MediaType.Companion.toMediaType
@@ -304,6 +308,277 @@ class RequestResponseConverterTest {
 
     assertThat(headers.values("Connection")).containsExactly("close")
     assertThat(headers.values("X-Custom")).containsExactly("a", "b").inOrder()
+  }
+
+  @Test
+  fun configureRequest_unsetTrafficStatsTagAndUid_doesNotSetTagOrUid() {
+    val builder = FakeUrlRequestBuilderHandle()
+
+    val upload =
+      configureRequest(
+        builder = builder,
+        getThreadStatsTag = { TrafficStats.UNSUPPORTED },
+        getThreadStatsUid = { TrafficStats.UNSUPPORTED },
+      )
+
+    assertThat(upload).isEqualTo(RequestResponseConverter.ConfiguredUpload.None)
+    assertThat(builder.trafficStatsTags).isEmpty()
+    assertThat(builder.trafficStatsUids).isEmpty()
+  }
+
+  @Test
+  fun configureRequest_realThreadStatsTagUnset_doesNotSetTag() {
+    val builder = FakeUrlRequestBuilderHandle()
+    withThreadStatsTag(TrafficStats.UNSUPPORTED) {
+      val upload =
+        configureRequest(
+          builder = builder,
+          getThreadStatsTag = TrafficStats::getThreadStatsTag,
+          getThreadStatsUid = { TrafficStats.UNSUPPORTED },
+        )
+      assertThat(upload).isEqualTo(RequestResponseConverter.ConfiguredUpload.None)
+    }
+
+    assertThat(builder.trafficStatsTags).isEmpty()
+    assertThat(builder.trafficStatsUids).isEmpty()
+  }
+
+  @Test
+  fun configureRequest_realThreadStatsTagSet_forwardsTag() {
+    val builder = FakeUrlRequestBuilderHandle()
+    withThreadStatsTag(0x12345678) {
+      val upload =
+        configureRequest(
+          builder = builder,
+          getThreadStatsTag = TrafficStats::getThreadStatsTag,
+          getThreadStatsUid = { TrafficStats.UNSUPPORTED },
+        )
+      assertThat(upload).isEqualTo(RequestResponseConverter.ConfiguredUpload.None)
+    }
+
+    assertThat(builder.trafficStatsTags).containsExactly(0x12345678)
+    assertThat(builder.trafficStatsUids).isEmpty()
+  }
+
+  @Test
+  fun configureRequest_realThreadStatsTagZero_forwardsZeroTag() {
+    val builder = FakeUrlRequestBuilderHandle()
+    withThreadStatsTag(0) {
+      val upload =
+        configureRequest(
+          builder = builder,
+          getThreadStatsTag = TrafficStats::getThreadStatsTag,
+          getThreadStatsUid = { TrafficStats.UNSUPPORTED },
+        )
+      assertThat(upload).isEqualTo(RequestResponseConverter.ConfiguredUpload.None)
+    }
+
+    assertThat(builder.trafficStatsTags).containsExactly(0)
+    assertThat(builder.trafficStatsUids).isEmpty()
+  }
+
+  @Test
+  fun configureRequest_realThreadStatsTagNegativeReserved_forwardsTag() {
+    val builder = FakeUrlRequestBuilderHandle()
+    val reservedSystemTag = 0xFFFFFF01.toInt()
+    withThreadStatsTag(reservedSystemTag) {
+      val upload =
+        configureRequest(
+          builder = builder,
+          getThreadStatsTag = TrafficStats::getThreadStatsTag,
+          getThreadStatsUid = { TrafficStats.UNSUPPORTED },
+        )
+      assertThat(upload).isEqualTo(RequestResponseConverter.ConfiguredUpload.None)
+    }
+
+    assertThat(builder.trafficStatsTags).containsExactly(reservedSystemTag)
+    assertThat(builder.trafficStatsUids).isEmpty()
+  }
+
+  @Test
+  fun configureRequest_realThreadStatsTagMinValue_forwardsTag() {
+    val builder = FakeUrlRequestBuilderHandle()
+    withThreadStatsTag(Int.MIN_VALUE) {
+      val upload =
+        configureRequest(
+          builder = builder,
+          getThreadStatsTag = TrafficStats::getThreadStatsTag,
+          getThreadStatsUid = { TrafficStats.UNSUPPORTED },
+        )
+      assertThat(upload).isEqualTo(RequestResponseConverter.ConfiguredUpload.None)
+    }
+
+    assertThat(builder.trafficStatsTags).containsExactly(Int.MIN_VALUE)
+    assertThat(builder.trafficStatsUids).isEmpty()
+  }
+
+  @Test
+  fun configureRequest_realThreadStatsTagClearedAfterBeingSet_doesNotSetTag() {
+    val builder = FakeUrlRequestBuilderHandle()
+    val previousTag = TrafficStats.getThreadStatsTag()
+    try {
+      TrafficStats.setThreadStatsTag(0x12345678)
+      TrafficStats.clearThreadStatsTag()
+      val upload =
+        configureRequest(
+          builder = builder,
+          getThreadStatsTag = TrafficStats::getThreadStatsTag,
+          getThreadStatsUid = { TrafficStats.UNSUPPORTED },
+        )
+      assertThat(upload).isEqualTo(RequestResponseConverter.ConfiguredUpload.None)
+    } finally {
+      TrafficStats.setThreadStatsTag(previousTag)
+    }
+
+    assertThat(builder.trafficStatsTags).isEmpty()
+    assertThat(builder.trafficStatsUids).isEmpty()
+  }
+
+  @Test
+  fun configureRequest_threadStatsUidSetWithoutTag_forwardsUidOnly() {
+    val builder = FakeUrlRequestBuilderHandle()
+
+    val upload =
+      configureRequest(
+        builder = builder,
+        getThreadStatsTag = { TrafficStats.UNSUPPORTED },
+        getThreadStatsUid = { 10042 },
+      )
+
+    assertThat(upload).isEqualTo(RequestResponseConverter.ConfiguredUpload.None)
+    assertThat(builder.trafficStatsTags).isEmpty()
+    assertThat(builder.trafficStatsUids).containsExactly(10042)
+  }
+
+  @Test
+  fun configureRequest_threadStatsUidZero_forwardsZeroUid() {
+    val builder = FakeUrlRequestBuilderHandle()
+
+    val upload =
+      configureRequest(
+        builder = builder,
+        getThreadStatsTag = { TrafficStats.UNSUPPORTED },
+        getThreadStatsUid = { 0 },
+      )
+
+    assertThat(upload).isEqualTo(RequestResponseConverter.ConfiguredUpload.None)
+    assertThat(builder.trafficStatsTags).isEmpty()
+    assertThat(builder.trafficStatsUids).containsExactly(0)
+  }
+
+  @Test
+  fun configureRequest_bothThreadStatsTagAndUidSet_forwardsBoth() {
+    val builder = FakeUrlRequestBuilderHandle()
+
+    val upload =
+      configureRequest(
+        builder = builder,
+        getThreadStatsTag = { 0x12345678 },
+        getThreadStatsUid = { 10042 },
+      )
+
+    assertThat(upload).isEqualTo(RequestResponseConverter.ConfiguredUpload.None)
+    assertThat(builder.trafficStatsTags).containsExactly(0x12345678)
+    assertThat(builder.trafficStatsUids).containsExactly(10042)
+  }
+
+  @Test
+  fun configureRequest_withRequestBody_forwardsMethodHeadersBodyAndTrafficStats() {
+    val builder = FakeUrlRequestBuilderHandle()
+    val request =
+      Request.Builder()
+        .url(TEST_URL)
+        .post("hello".toRequestBody(TEXT_PLAIN))
+        .header("X-Custom", "value")
+        .build()
+
+    val upload =
+      configureRequest(
+        builder = builder,
+        request = request,
+        getThreadStatsTag = { 0x12345678 },
+        getThreadStatsUid = { 10042 },
+      )
+
+    assertThat(upload).isInstanceOf(RequestResponseConverter.ConfiguredUpload.Streaming::class.java)
+    assertThat(builder.recordedHttpMethod).isEqualTo("POST")
+    assertThat(builder.trafficStatsTags).containsExactly(0x12345678)
+    assertThat(builder.trafficStatsUids).containsExactly(10042)
+    assertThat(builder.headers).contains("X-Custom" to "value")
+    assertThat(builder.recordedUploadDataProvider).isNotNull()
+  }
+
+  @Test
+  fun configureRequest_defaultUidGetterWithUnsetThreadState_doesNotSetTagOrUid() {
+    val builder = FakeUrlRequestBuilderHandle()
+    withThreadStatsTag(TrafficStats.UNSUPPORTED) {
+      val upload =
+        RequestResponseConverter.configureRequest(
+          builder = builder,
+          okHttpRequest = Request.Builder().url(TEST_URL).get().build(),
+          writeTimeout = 10.seconds,
+          eventQueue = CallbackEventQueue(),
+          callTimeout = CallTimeout.NONE,
+        )
+      assertThat(upload).isEqualTo(RequestResponseConverter.ConfiguredUpload.None)
+    }
+
+    assertThat(builder.trafficStatsTags).isEmpty()
+    assertThat(builder.trafficStatsUids).isEmpty()
+  }
+
+  private fun configureRequest(
+    builder: FakeUrlRequestBuilderHandle,
+    request: Request = Request.Builder().url(TEST_URL).get().build(),
+    getThreadStatsTag: () -> Int,
+    getThreadStatsUid: () -> Int,
+  ): RequestResponseConverter.ConfiguredUpload =
+    RequestResponseConverter.configureRequest(
+      builder = builder,
+      okHttpRequest = request,
+      writeTimeout = 10.seconds,
+      eventQueue = CallbackEventQueue(),
+      callTimeout = CallTimeout.NONE,
+      getThreadStatsTag = getThreadStatsTag,
+      getThreadStatsUid = getThreadStatsUid,
+    )
+
+  private fun withThreadStatsTag(tag: Int, block: () -> Unit) {
+    val previousTag = TrafficStats.getThreadStatsTag()
+    try {
+      TrafficStats.setThreadStatsTag(tag)
+      block()
+    } finally {
+      TrafficStats.setThreadStatsTag(previousTag)
+    }
+  }
+
+  private class FakeUrlRequestBuilderHandle : UrlRequestBuilderHandle {
+    var recordedHttpMethod: String? = null
+    val headers = mutableListOf<Pair<String, String>>()
+    var recordedUploadDataProvider: UploadDataProvider? = null
+    val trafficStatsTags = mutableListOf<Int>()
+    val trafficStatsUids = mutableListOf<Int>()
+
+    override fun setHttpMethod(httpMethod: String) {
+      recordedHttpMethod = httpMethod
+    }
+
+    override fun addHeader(header: String, value: String) {
+      headers += header to value
+    }
+
+    override fun setUploadDataProvider(uploadDataProvider: UploadDataProvider, executor: Executor) {
+      recordedUploadDataProvider = uploadDataProvider
+    }
+
+    override fun setTrafficStatsTag(tag: Int) {
+      trafficStatsTags += tag
+    }
+
+    override fun setTrafficStatsUid(uid: Int) {
+      trafficStatsUids += uid
+    }
   }
 
   private fun buildRequestHeaders(request: Request): Headers {

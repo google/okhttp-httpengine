@@ -179,6 +179,22 @@ import okhttp3.Response
  *     interruptions throw [InterruptedIOException][java.io.InterruptedIOException], and
  *     interceptor-detected protocol/redirect-limit violations throw
  *     [ProtocolException][java.net.ProtocolException].
+ * 11. **[TrafficStats][android.net.TrafficStats] tagging and connection sharing.** Active
+ *     thread-local tags and UIDs
+ *     ([TrafficStats.getThreadStatsTag][android.net.TrafficStats.getThreadStatsTag] and
+ *     [TrafficStats.getThreadStatsUid][android.net.TrafficStats.getThreadStatsUid] when not
+ *     [TrafficStats.UNSUPPORTED][android.net.TrafficStats.UNSUPPORTED]) are forwarded to
+ *     [UrlRequest.Builder.setTrafficStatsTag][android.net.http.UrlRequest.Builder.setTrafficStatsTag]
+ *     and
+ *     [UrlRequest.Builder.setTrafficStatsUid][android.net.http.UrlRequest.Builder.setTrafficStatsUid]
+ *     on the thread executing [intercept] (covering synchronous
+ *     [Call.execute][okhttp3.Call.execute] calls, upstream interceptors, and follow-up requests).
+ *     Unlike standard OkHttp, which ignores socket tags when pooling connections, HttpEngine
+ *     prevents concurrent HTTP/2 multiplexing across different tags or UIDs and never shares
+ *     QUIC/HTTP/3 sessions across different tags or UIDs — avoid high-cardinality tags (such as
+ *     thread IDs). Additionally, mixing tagged and untagged requests to the same host on the shared
+ *     global HttpEngine can cause reused idle sockets to retain the previous tag and UID or trigger
+ *     [StrictMode.VmPolicy.Builder.detectUntaggedSockets][android.os.StrictMode.VmPolicy.Builder.detectUntaggedSockets].
  */
 class HttpEngineInterceptor private constructor(private val onIntercept: OnInterceptCallback?) :
   Interceptor {
